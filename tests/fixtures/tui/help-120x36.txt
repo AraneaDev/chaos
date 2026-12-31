@@ -11,10 +11,10 @@
               ▌  pgup pgdn  one page                        v          verify what was missed
               ▌  home end   first and last                  x          stop what runs
               ▌  tab        next part of the screen
-              ▌  enter      open
-              ▌  esc        back, or close
-              ▌  /          search
-              ▌
+              ▌  enter      open                            IGNORE
+              ▌  esc        back, or close                  i          ignore, with a reason
+              ▌  /          search                          u          bring it back
+              ▌                                             space      choose more than one
               ▌  APP
               ▌  p          progress of the audit
               ▌  r          read the results again

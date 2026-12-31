@@ -268,6 +268,10 @@ fn place(
         return;
     }
     c.number(y, x + 6, place.line as usize, quiet(is_selected));
+    let picked = state.open.as_ref().map(|open| &open.picked);
+    if picked.is_some_and(|picked| place.changes.iter().any(|c| picked.contains(&c.number))) {
+        c.put(x + 1, y, end, "▸", super::ACCENT);
+    }
     let is_open = matches!(place.kind, Kind::Survived | Kind::NotReached);
     let ink = if is_open {
         bold_if(is_selected)
@@ -378,7 +382,7 @@ fn about(state: &State, view: &FileView, c: &mut Canvas, place: &Place, change: 
         )
     });
     let next: Shown = match place.kind {
-        Kind::Ignored => Shown::default(),
+        Kind::Ignored => "Press u to bring it back.".into(),
         Kind::Gone => Shown::default(),
         _ if said == Some(&Checked::Caught) => "Press a to audit again, for the new score.".into(),
         _ => "Add a test, then press v to verify.".into(),
@@ -414,7 +418,12 @@ fn about(state: &State, view: &FileView, c: &mut Canvas, place: &Place, change: 
         if is_selected && place.changes.len() > 1 {
             c.select(Rect::new(x - 2, y, area.right() - x + 2, 1), has_focus);
         }
-        let number = shown(format!("#{}", row.number));
+        let sign = if view.picked.contains(&row.number) {
+            "▸"
+        } else {
+            ""
+        };
+        let number = shown(format!("{sign}#{}", row.number));
         let at = c.put(x, y, end, number, if is_selected { KEY } else { QUIET }) + 2;
         let mut room = end;
         if let Some(checked) = state

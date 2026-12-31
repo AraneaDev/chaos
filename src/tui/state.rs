@@ -1,7 +1,7 @@
 //! What the app knows, and what a key or a message changes. Nothing here touches the terminal or a
 //! file: what has to happen outside comes back as an `Action`.
 
-use super::data::{Detail, Listing, Place, Row};
+use super::data::{ChangeRow, Detail, Kind, Listing, Place, Row};
 use super::input::Field;
 use super::job::{Checked, Ended, Job, Phase, Task, Wishes, checked, verified};
 use super::look::Look;
@@ -9,7 +9,7 @@ use super::text::Shown;
 use super::work::Order;
 use crate::runs::RunId;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -32,6 +32,8 @@ pub enum Event {
         done: usize,
         total: usize,
     },
+    /// What was asked with `Order::Ignore`: what to say of it, or why it did not work.
+    Ignored(Result<Shown, Shown>),
     /// The job has ended, and its copy of the project is gone.
     Ended(Ended),
 }
@@ -86,6 +88,8 @@ pub struct FileView {
     pub panel: FilePanel,
     /// How many lines the code is moved from where the place is.
     pub scrolled: isize,
+    /// The numbers of the changes that `i` and `u` are about, when more than the one here.
+    pub picked: BTreeSet<u32>,
 }
 
 impl FileView {
@@ -96,6 +100,7 @@ impl FileView {
             change: 0,
             panel: FilePanel::Places,
             scrolled: 0,
+            picked: BTreeSet::new(),
         }
     }
 }
@@ -104,6 +109,23 @@ impl FileView {
 #[derive(Debug)]
 pub enum Dialog {
     StopAndQuit,
+    Ignore(Asking),
+    BringBack(Asking),
+}
+
+/// The changes of a run that are about to be ignored or brought back.
+#[derive(Debug)]
+pub struct Asking {
+    pub run: RunId,
+    pub changes: Vec<ChangeRow>,
+    /// The reason that is being typed.
+    pub reason: Field,
+    /// The reasons they are ignored for.
+    pub reasons: Vec<Shown>,
+    /// Why it did not work.
+    pub error: Option<Shown>,
+    /// The file is being written.
+    pub is_sent: bool,
 }
 
 #[derive(Debug)]
@@ -275,6 +297,9 @@ impl State {
                 self.key(key)
             }
             Event::Paste(text) => {
+                if let Some(Dialog::Ignore(asking)) = &mut self.dialog {
+                    asking.reason.insert(&text);
+                }
                 let is_open = self.open.is_some() || self.shows_job || self.help.is_some();
                 if self.files.is_searching && !is_open && self.dialog.is_none() {
                     self.files.search.insert(&text);
@@ -303,6 +328,7 @@ impl State {
                 Vec::new()
             }
             Event::Ended(ended) => self.ended(ended),
+            Event::Ignored(result) => self.ignored(result),
         }
     }
 
@@ -464,21 +490,15 @@ impl State {
             return match key.code {
                 KeyCode::Char('c') => self.leave(0),
                 KeyCode::Char('z') => self.sleep(),
+                _ if self.dialog.is_some() => self.dialog_key(key),
                 _ => Vec::new(),
             };
         }
         if self.leaving.is_some() {
             return Vec::new();
         }
-        if let Some(dialog) = &self.dialog {
-            return match (dialog, key.code) {
-                (Dialog::StopAndQuit, KeyCode::Char('y')) => self.leave(0),
-                (Dialog::StopAndQuit, KeyCode::Char('n' | 'q') | KeyCode::Esc) => {
-                    self.dialog = None;
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            };
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
         }
         if let Some(scrolled) = &mut self.help {
             match moved(key.code) {
@@ -511,6 +531,137 @@ impl State {
             _ => self.files_key(key),
         }
         Vec::new()
+    }
+
+    fn dialog_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(dialog) = &mut self.dialog else {
+            return Vec::new();
+        };
+        let is_control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match dialog {
+            Dialog::Ignore(asking) | Dialog::BringBack(asking) if asking.is_sent => Vec::new(),
+            Dialog::Ignore(asking) => match key.code {
+                KeyCode::Esc => {
+                    self.dialog = None;
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let reason = asking.reason.text().trim().to_string();
+                    if reason.is_empty() {
+                        asking.error =
+                            Some("It needs a reason, for whoever reads this later.".into());
+                        return Vec::new();
+                    }
+                    vec![asking.send(Some(reason))]
+                }
+                _ => {
+                    asking.error = None;
+                    asking.reason.key(key);
+                    Vec::new()
+                }
+            },
+            _ if is_control => Vec::new(),
+            Dialog::BringBack(asking) if key.code == KeyCode::Char('y') => vec![asking.send(None)],
+            Dialog::StopAndQuit if key.code == KeyCode::Char('y') => self.leave(0),
+            _ => {
+                if matches!(key.code, KeyCode::Char('n' | 'q') | KeyCode::Esc) {
+                    self.dialog = None;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// The changes that `i` or `u` is about: those that are chosen, or else the one here.
+    fn chosen(&self, is_wanted: impl Fn(Kind) -> bool) -> Option<Asking> {
+        let open = self.open.as_ref()?;
+        let detail = self.open_detail()?;
+        let run = self.row_of(&open.file)?.known.as_ref()?.run.clone();
+        let mut changes: Vec<ChangeRow> = Vec::new();
+        let mut reasons: Vec<Shown> = Vec::new();
+        for (at, place) in detail
+            .places
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| is_wanted(p.kind))
+        {
+            for (index, change) in place.changes.iter().enumerate() {
+                let is_one = index == open.change || open.panel != FilePanel::Changes;
+                let is_here = at == open.place && is_one;
+                let is_chosen = match open.picked.is_empty() {
+                    true => is_here,
+                    false => open.picked.contains(&change.number),
+                };
+                if is_chosen {
+                    changes.push(change.clone());
+                    if place.kind == Kind::Ignored && !reasons.contains(&place.words[0]) {
+                        reasons.push(place.words[0].clone());
+                    }
+                }
+            }
+        }
+        (!changes.is_empty()).then(|| Asking {
+            run,
+            changes,
+            reason: Field::default(),
+            reasons,
+            error: None,
+            is_sent: false,
+        })
+    }
+
+    fn pick(&mut self) {
+        let numbers: Vec<u32> = match (self.place(), &self.open) {
+            (Some(place), Some(open)) if place.kind <= Kind::Ignored => {
+                let changes = place.changes.iter().enumerate();
+                let here = changes
+                    .filter(|(at, _)| open.panel != FilePanel::Changes || *at == open.change);
+                here.map(|(_, change)| change.number).collect()
+            }
+            _ => return self.say("This cannot be chosen: there is no change here."),
+        };
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if numbers.iter().all(|number| open.picked.contains(number)) {
+            open.picked.retain(|number| !numbers.contains(number));
+        } else {
+            open.picked.extend(numbers);
+        }
+        let text = match open.picked.len() {
+            0 => "No change is chosen.".to_string(),
+            count => format!(
+                "{} chosen. i ignores them, u brings them back, esc chooses none.",
+                super::text::many(count, "change")
+            ),
+        };
+        self.say(super::text::shown(text));
+    }
+
+    fn ignored(&mut self, result: Result<Shown, Shown>) -> Vec<Action> {
+        match result {
+            Ok(says) => {
+                self.dialog = None;
+                if let Some(open) = &mut self.open {
+                    open.picked.clear();
+                    open.change = 0;
+                }
+                self.say(says);
+                // Its counts have changed, also when a list is being read just now.
+                self.is_reading = false;
+                self.read_again()
+            }
+            Err(error) => {
+                match &mut self.dialog {
+                    Some(Dialog::Ignore(asking) | Dialog::BringBack(asking)) => {
+                        asking.is_sent = false;
+                        asking.error = Some(error);
+                    }
+                    _ => self.say_wrong(error),
+                }
+                Vec::new()
+            }
+        }
     }
 
     fn search_key(&mut self, key: KeyEvent) {
@@ -602,7 +753,20 @@ impl State {
             return;
         }
         match key.code {
+            KeyCode::Esc if !open.picked.is_empty() => {
+                open.picked.clear();
+                self.say("No change is chosen.");
+            }
             KeyCode::Esc => self.open = None,
+            KeyCode::Char(' ') => self.pick(),
+            KeyCode::Char('i') => match self.chosen(|kind| kind <= Kind::NotReached) {
+                Some(asking) => self.dialog = Some(Dialog::Ignore(asking)),
+                None => self.say("Only a change that survived or was not reached can be ignored."),
+            },
+            KeyCode::Char('u') => match self.chosen(|kind| kind == Kind::Ignored) {
+                Some(asking) => self.dialog = Some(Dialog::BringBack(asking)),
+                None => self.say("This is not ignored, so there is nothing to bring back."),
+            },
             KeyCode::Tab | KeyCode::Enter => {
                 open.panel = match open.panel {
                     FilePanel::Places => FilePanel::Changes,
@@ -633,6 +797,18 @@ impl State {
             text: text.into(),
             is_wrong: false,
         });
+    }
+}
+
+impl Asking {
+    fn send(&mut self, reason: Option<String>) -> Action {
+        self.is_sent = true;
+        self.error = None;
+        Action::Order(Order::Ignore {
+            run: self.run.clone(),
+            numbers: self.changes.iter().map(|change| change.number).collect(),
+            reason,
+        })
     }
 }
 

@@ -40,8 +40,9 @@ fn screen(state: &State, c: &mut Canvas) {
                 ("esc", "back"),
                 ("a", "audit"),
                 ("v", "verify"),
+                ("i", "ignore"),
+                ("space", "choose"),
                 ("tab", "next panel"),
-                ("r", "read again"),
             ]
         }
         None => {

@@ -47,4 +47,4 @@
                                                                 ▌
                                                                 ▌
 
-↑↓ move   esc back   a audit   v verify   tab next panel   r read again                                                                                                                  ? help   q quit
+↑↓ move   esc back   a audit   v verify   i ignore   space choose   tab next panel                                                                                                       ? help   q quit

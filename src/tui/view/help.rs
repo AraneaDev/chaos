@@ -31,14 +31,24 @@ const LEFT: &[(&str, &[Hint])] = &[
     ),
 ];
 
-const RIGHT: &[(&str, &[Hint])] = &[(
-    "TEST",
-    &[
-        ("a", "audit this file"),
-        ("v", "verify what was missed"),
-        ("x", "stop what runs"),
-    ],
-)];
+const RIGHT: &[(&str, &[Hint])] = &[
+    (
+        "TEST",
+        &[
+            ("a", "audit this file"),
+            ("v", "verify what was missed"),
+            ("x", "stop what runs"),
+        ],
+    ),
+    (
+        "IGNORE",
+        &[
+            ("i", "ignore, with a reason"),
+            ("u", "bring it back"),
+            ("space", "choose more than one"),
+        ],
+    ),
+];
 
 const LAST: &str = "With an audit running, q asks first. ctrl+c stops it, cleans up and quits.";
 

@@ -21,4 +21,4 @@
 
   No test notices what happens exactly on this limit.
 
-↑↓ move   esc back   a audit   v verify   tab next panel         ? help   q quit
+↑↓ move   esc back   a audit   v verify   i ignore               ? help   q quit

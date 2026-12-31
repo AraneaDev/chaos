@@ -10,15 +10,30 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// How long a test waits for anything before it fails.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Held from the making of a terminal until the app has started in it: an app that another test
+/// starts in between would keep our side open, and then its end would never be seen.
+static STARTS: Mutex<()> = Mutex::new(());
+
+/// Each run of these tests takes a while, so an audit is still busy.
+const SLOW: &str = "import time\nfrom price import discount\n\n\ndef test_slow():\n    time.sleep(0.7)\n    assert discount(200) == 190\n";
 
 const LEAVES: &str = "\x1b[?1049l";
 const ENTERS: &str = "\x1b[?1049h";
 
 struct App {
     child: Child,
-    keys: File,
+    /// Our side of the terminal. Nothing once the app has lost it.
+    keys: Option<File>,
+    reader: Option<JoinHandle<()>>,
+    is_lost: Arc<AtomicBool>,
     /// Kept open, so that the mode can still be asked for when the app is gone.
     terminal: OwnedFd,
     before: libc::termios,
@@ -36,6 +51,7 @@ fn mode(terminal: &OwnedFd) -> libc::termios {
 
 impl App {
     fn start(project: &Project, vars: &[(&str, &str)]) -> App {
+        let one_at_a_time = STARTS.lock().unwrap_or_else(|lock| lock.into_inner());
         let (mut ours, mut theirs) = (0, 0);
         let size = libc::winsize {
             ws_row: 36,
@@ -53,6 +69,9 @@ impl App {
                 (&raw const size).cast_mut(),
             );
             assert_eq!(made, 0);
+            for end in [ours, theirs] {
+                assert_eq!(libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
             (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
         };
         let before = mode(&terminal);
@@ -76,17 +95,34 @@ impl App {
             });
         }
         let child = command.spawn().unwrap();
+        drop(one_at_a_time);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (mut from, into) = (ours.try_clone().unwrap(), Arc::clone(&seen));
-        std::thread::spawn(move || {
+        let is_lost = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&is_lost);
+        let reader = std::thread::spawn(move || {
             let mut part = [0; 4096];
-            while let Ok(length @ 1..) = from.read(&mut part) {
+            while !stop.load(Ordering::SeqCst) {
+                let mut input = libc::pollfd {
+                    fd: from.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: it gets one valid entry, and says that it is one.
+                if unsafe { libc::poll(&raw mut input, 1, 20) } <= 0 {
+                    continue;
+                }
+                let Ok(length @ 1..) = from.read(&mut part) else {
+                    return;
+                };
                 into.lock().unwrap().extend(&part[..length]);
             }
         });
         App {
             child,
-            keys: ours,
+            keys: Some(ours),
+            reader: Some(reader),
+            is_lost,
             terminal,
             before,
             seen,
@@ -100,7 +136,7 @@ impl App {
     /// Waits for a text after the first `from` bytes, and says where the output ends then.
     #[track_caller]
     fn wait_for(&self, from: usize, text: &str) -> usize {
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + PATIENCE;
         loop {
             let output = self.output();
             if output.get(from..).is_some_and(|new| new.contains(text)) {
@@ -116,7 +152,8 @@ impl App {
     }
 
     fn press(&mut self, keys: &str) {
-        self.keys.write_all(keys.as_bytes()).unwrap();
+        let ours = self.keys.as_mut().unwrap();
+        ours.write_all(keys.as_bytes()).unwrap();
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -124,10 +161,30 @@ impl App {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
 
+    /// Closes our side everywhere, as a terminal does that is closed.
+    fn hang_up(&mut self) {
+        self.is_lost.store(true, Ordering::SeqCst);
+        self.reader.take().unwrap().join().unwrap();
+        self.keys = None;
+    }
+
+    /// Nothing when it takes too long.
+    fn wait(&mut self) -> Option<ExitStatus> {
+        let until = Instant::now() + PATIENCE;
+        while Instant::now() < until {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
     /// Waits for the end, and checks that the terminal is as it was.
     #[track_caller]
     fn end(mut self) -> (ExitStatus, String) {
-        let status = self.child.wait().unwrap();
+        let status = self.wait();
+        let status = status.expect("the app did not end by itself");
         self.is_given_back();
         (status, self.output())
     }
@@ -148,6 +205,23 @@ impl App {
             output.rfind("\x1b[?2004l") > output.rfind("\x1b[?2004h"),
             "{output:?}"
         );
+    }
+}
+
+/// No app outlives its test, also when the test fails. It gets the chance to stop its audit.
+impl Drop for App {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        for signal in [libc::SIGCONT, libc::SIGTERM] {
+            // SAFETY: the child has not been waited for, so its number is still its own.
+            unsafe { libc::kill(self.child.id() as i32, signal) };
+        }
+        if self.wait().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -188,10 +262,13 @@ fn the_shell_has_the_terminal_while_the_app_sleeps() {
     let mut app = App::start(&project, &[]);
     app.wait_for(0, "quit");
     app.press("\x1a");
-    let mut status = 0;
+    let (mut status, until) = (0, Instant::now() + PATIENCE);
+    let options = libc::WUNTRACED | libc::WNOHANG;
     // SAFETY: waits for our own child, and only to see it stop.
-    let pid = unsafe { libc::waitpid(app.child.id() as i32, &raw mut status, libc::WUNTRACED) };
-    assert_eq!(pid, app.child.id() as i32);
+    while unsafe { libc::waitpid(app.child.id() as i32, &raw mut status, options) } == 0 {
+        assert!(Instant::now() < until, "it does not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(libc::WIFSTOPPED(status), "{status}");
     app.is_given_back();
     let seen = app.output().len();
@@ -222,12 +299,54 @@ fn an_audit_runs_and_its_places_open() {
 }
 
 #[test]
+fn a_change_is_ignored_and_comes_back() {
+    let project = Project::priced();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    // Its places are there once the run has been read.
+    app.wait_for(0, "WHAT THE TESTS MISS");
+    app.press("i");
+    app.wait_for(0, "IGNORE CHANGE");
+    app.press("Nobody orders for exactly 100.\r");
+    let seen = app.wait_for(0, "Ignored 1 change");
+    let file = project.repo.join(".chaos/ignored.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("Nobody orders for exactly 100."), "{text}");
+    app.wait_for(seen, "IGNORED");
+    app.press("\x1b[Fu");
+    app.wait_for(seen, "BRING BACK");
+    app.press("y");
+    app.wait_for(seen, "Brought back 1 change");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(!text.contains("Nobody orders"), "{text}");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// An app without a terminal must not stay, whatever it was doing.
+#[test]
+fn the_app_ends_when_its_terminal_is_gone() {
+    // The last one leaves it in the middle of a key.
+    for (keys, seen) in [("", ""), ("a", "TESTING CHANGES"), ("\x1b[", "")] {
+        let project = Project::priced();
+        project.write("tests/test_price.py", SLOW);
+        let mut app = App::start(&project, &[]);
+        app.wait_for(0, "no audit yet");
+        app.press(keys);
+        app.wait_for(0, seen);
+        app.hang_up();
+        let status = app.wait().expect("the app stays without its terminal");
+        assert_eq!(status.code(), Some(1), "{keys:?}: {status}");
+        assert_eq!(project.sandboxes(), 0, "{keys:?}");
+    }
+}
+
+#[test]
 fn leaving_during_an_audit_deletes_the_copy() {
-    // Each run of the tests takes a while, so the audit is still busy.
-    let slow = "import time\nfrom price import discount\n\n\ndef test_slow():\n    time.sleep(0.7)\n    assert discount(200) == 190\n";
     for by_key in [true, false] {
         let project = Project::priced();
-        project.write("tests/test_price.py", slow);
+        project.write("tests/test_price.py", SLOW);
         let mut app = App::start(&project, &[]);
         app.wait_for(0, "no audit yet");
         app.press("a");

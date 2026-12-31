@@ -344,3 +344,95 @@ fn what_cannot_be_tested_says_why() {
     assert_eq!(press(&mut state, KeyCode::Char('v')), []);
     assert!(said(&state).starts_with("Nothing was missed"));
 }
+
+fn asked(state: &State) -> Vec<u32> {
+    match &state.dialog {
+        Some(Dialog::Ignore(a) | Dialog::BringBack(a)) => {
+            a.changes.iter().map(|c| c.number).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_change_is_ignored_with_a_reason() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(asked(&state), [17]);
+    assert_eq!(press(&mut state, KeyCode::Enter), [], "it needs a reason");
+    // Every letter is text here, also those that are keys elsewhere.
+    type_in(&mut state, "quit? ");
+    state.update(Event::Paste("no\n".into()));
+    let order = |reason: &str| {
+        Action::Order(Order::Ignore {
+            run: run_of(2),
+            numbers: vec![17],
+            reason: Some(reason.into()),
+        })
+    };
+    assert_eq!(press(&mut state, KeyCode::Enter), [order("quit? no")]);
+    assert_eq!(press(&mut state, KeyCode::Enter), [], "once is enough");
+    state.update(Event::Ignored(Err("The file is read-only.".into())));
+    assert!(matches!(&state.dialog, Some(Dialog::Ignore(a)) if a.error.is_some()));
+    assert_eq!(press(&mut state, KeyCode::Enter), [order("quit? no")]);
+    let read = state.update(Event::Ignored(Ok("Ignored 1 change.".into())));
+    assert_eq!(read, [Action::Order(Order::Read)]);
+    assert!(state.dialog.is_none());
+}
+
+#[test]
+fn several_changes_go_at_once() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char(' '));
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Tab);
+    press(&mut state, KeyCode::Down);
+    // In the list of changes it is one, in the list of places all of the place.
+    press(&mut state, KeyCode::Char(' '));
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(asked(&state), [17, 22]);
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::BackTab);
+    press(&mut state, KeyCode::Char(' '));
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(asked(&state), [17, 21, 22]);
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::Char(' '));
+    press(&mut state, KeyCode::Char('i'));
+    assert_eq!(asked(&state), [17]);
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::Esc);
+    assert!(state.open.as_ref().unwrap().picked.is_empty());
+    press(&mut state, KeyCode::Esc);
+    assert!(state.open.is_none());
+}
+
+#[test]
+fn only_what_is_ignored_comes_back() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char('u'));
+    assert!(state.dialog.is_none() && said(&state).starts_with("This is not ignored"));
+    for _ in 0..5 {
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Char('i'));
+    assert!(state.dialog.is_none() && said(&state).starts_with("Only a change that"));
+    press(&mut state, KeyCode::Char('u'));
+    assert_eq!(asked(&state), [25]);
+    assert_eq!(press(&mut state, KeyCode::Enter), []);
+    let order = Order::Ignore {
+        run: run_of(2),
+        numbers: vec![25],
+        reason: None,
+    };
+    assert_eq!(
+        press(&mut state, KeyCode::Char('y')),
+        [Action::Order(order)]
+    );
+    // What is gone or a note cannot be chosen.
+    state.update(Event::Ignored(Ok("Done.".into())));
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::End);
+    press(&mut state, KeyCode::Char(' '));
+    assert!(said(&state).starts_with("This cannot be chosen"));
+}

@@ -4,9 +4,10 @@
 use super::data::{Listing, read_detail, read_listing};
 use super::job::{Ended, Wishes};
 use super::state::Event;
-use super::text::{Shown, shown};
+use super::text::{Shown, many, shown};
 use crate::audit::{AuditError, AuditRequest, audit};
 use crate::config::UserSettings;
+use crate::ignored::{IgnoreReport, ignore};
 use crate::mcp::panic_message;
 use crate::report::Report;
 use crate::runs::{self, RunId};
@@ -29,6 +30,12 @@ pub enum Order {
     Open(RunId),
     Audit(PathBuf, Wishes),
     Verify(RunId),
+    /// Ignores changes of a run for this reason. Without one it brings them back.
+    Ignore {
+        run: RunId,
+        numbers: Vec<u32>,
+        reason: Option<String>,
+    },
     /// The job, which cleans up before it says that it has ended.
     Stop,
 }
@@ -93,6 +100,15 @@ fn audited(report: &Report) -> Ended {
     }
 }
 
+fn ignored(report: &IgnoreReport) -> Shown {
+    let changes = many(report.changes.len(), "change");
+    let what = match report.removed {
+        true => format!("Brought back {changes}. .chaos/ignored.json is written."),
+        false => format!("Ignored {changes}, in .chaos/ignored.json."),
+    };
+    shown(what + " " + &report.notes.join(" "))
+}
+
 impl Work {
     pub fn start(
         folder: PathBuf,
@@ -144,10 +160,19 @@ impl Shop {
         let mut job: Option<Running> = None;
         let mut look = tokio::time::interval(LOOK_EVERY);
         let mut seen = runs::changed_at();
+        let (mut was_gone, mut is_stuck) = (false, false);
         loop {
             let order = tokio::select! {
                 order = inbox.recv() => order,
                 _ = look.tick() => {
+                    // The screen leaves at once when its terminal goes. When it is still here the
+                    // next time, it hangs in a read, and everything has to end without it.
+                    let is_gone = super::term::wait(Duration::ZERO).is_err();
+                    if is_gone && was_gone {
+                        is_stuck = true;
+                        break;
+                    }
+                    was_gone = is_gone;
                     let now = runs::changed_at();
                     if now != std::mem::replace(&mut seen, now) {
                         let _ = self.events.send(Event::NewRuns);
@@ -157,6 +182,21 @@ impl Shop {
             };
             match order {
                 None => break,
+                Some(Order::Ignore {
+                    run,
+                    numbers,
+                    reason,
+                }) => {
+                    let lost =
+                        Err("This stopped unexpectedly. Press r to see what was written.".into());
+                    self.read(Event::Ignored(lost), move |user| {
+                        let report = ignore(&run, &numbers, reason.as_deref(), user);
+                        Event::Ignored(match report {
+                            Ok(report) => Ok(ignored(&report)),
+                            Err(error) => Err(shown(error.to_string())),
+                        })
+                    });
+                }
                 Some(Order::Stop) => {
                     if let Some(job) = &job {
                         job.stop.cancel();
@@ -209,6 +249,9 @@ impl Shop {
         if let Some(job) = job {
             job.stop.cancel();
             let _ = job.end.await;
+        }
+        if is_stuck {
+            std::process::exit(1);
         }
     }
 

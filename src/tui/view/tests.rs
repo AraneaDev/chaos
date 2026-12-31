@@ -58,7 +58,7 @@ fn the_help_shows_every_key() {
     state.help = Some(usize::MAX);
     let last = rows(&drawn(&state, (60, 16)));
     assert!(
-        last.iter().any(|row| row.contains("stop what runs")),
+        last.iter().any(|row| row.contains("choose more than one")),
         "{last:#?}"
     );
 }
@@ -150,6 +150,15 @@ fn states() -> Vec<State> {
         all.push(with_open(name));
     }
     all.extend(jobs());
+    for keys in [" i", "    i", " u"] {
+        let mut state = with_open("src/Cart/Discount.php");
+        for key in keys.chars() {
+            press(&mut state, KeyCode::Char(key));
+            press(&mut state, KeyCode::Down);
+        }
+        super::super::samples::type_in(&mut state, &"a reason that is quite long ".repeat(9));
+        all.push(state);
+    }
     // Names and code that are long, wide, empty or dangerous.
     let mut odd = with_files();
     let mut other = listing();
@@ -312,4 +321,19 @@ fn a_job_shows_how_far_it_is_and_how_it_ended() {
     for size in SIZES {
         assert!(rows(&drawn(&state, size))[0].contains("testing 29/48 (p)"));
     }
+}
+
+#[test]
+fn ignoring_asks_why_and_bringing_back_says_why() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Char('i'));
+    super::super::samples::type_in(&mut state, "Nobody is exactly 65");
+    same_as_saved("ignore", &state, SIZES[0]);
+    same_as_saved("ignore", &state, SIZES[1]);
+    press(&mut state, KeyCode::Esc);
+    for _ in 0..5 {
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Char('u'));
+    same_as_saved("bring-back", &state, SIZES[1]);
 }

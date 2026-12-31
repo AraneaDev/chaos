@@ -11,9 +11,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::cell::UnsafeCell;
 use std::io::{self, IsTerminal, Stdout, stdout};
+use std::mem::ManuallyDrop;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 pub type Screen = Terminal<CrosstermBackend<Stdout>>;
 
@@ -36,9 +38,34 @@ pub fn is_there() -> bool {
     io::stdin().is_terminal() && stdout().is_terminal() && !is_dumb
 }
 
+/// Waits until there is something to read, at most this long. A terminal that is gone is an error.
+/// This has to be asked before crossterm reads: at the end of its input it would read for ever.
+pub fn wait(time: Duration) -> io::Result<bool> {
+    let mut input = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let time = i32::try_from(time.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: it gets one valid entry, and says that it is one.
+    if unsafe { libc::poll(&raw mut input, 1, time) } < 0 {
+        let error = io::Error::last_os_error();
+        return match error.kind() {
+            io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(error),
+        };
+    }
+    match input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) {
+        0 => Ok(input.revents != 0),
+        _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, "it is gone")),
+    }
+}
+
 /// Gives the terminal back when it is dropped.
 pub struct Guard {
-    pub screen: Screen,
+    /// Never dropped: ratatui would then show the cursor, which `give_back` does as well, and tell
+    /// with `eprintln!` that it could not, which panics when the terminal is gone.
+    pub screen: ManuallyDrop<Screen>,
 }
 
 impl Guard {
@@ -47,7 +74,9 @@ impl Guard {
         watch_for_the_worst();
         take()?;
         match Terminal::new(CrosstermBackend::new(stdout())) {
-            Ok(screen) => Ok(Guard { screen }),
+            Ok(screen) => Ok(Guard {
+                screen: ManuallyDrop::new(screen),
+            }),
             Err(error) => {
                 give_back();
                 Err(error)
@@ -65,7 +94,7 @@ impl Guard {
         // A new one draws every cell again. `clear` of the old one would ask the terminal where its
         // cursor is, and fail when that gives no answer.
         execute!(stdout(), Clear(ClearType::All))?;
-        self.screen = Terminal::new(CrosstermBackend::new(stdout()))?;
+        self.screen = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(stdout()))?);
         Ok(())
     }
 }

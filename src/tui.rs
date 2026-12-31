@@ -22,6 +22,7 @@ use crate::cli::{fail, user_with_host};
 use crossterm::event::{Event as Input, KeyEventKind, poll, read};
 use look::Look;
 use state::{Action, Event, State};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -80,7 +81,14 @@ pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
     }
     match code {
         Ok(code) => ExitCode::from(code),
-        Err(error) => fail(&format!("cannot use this terminal any more: {error}")),
+        Err(error) => {
+            // There can be nobody to tell it, which `eprintln!` would panic on.
+            let _ = writeln!(
+                std::io::stderr(),
+                "chaos: cannot use this terminal any more: {error}"
+            );
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -93,6 +101,7 @@ fn turn(
 ) -> std::io::Result<u8> {
     let mut actions = state.start();
     let mut is_old = true;
+    let mut has_more = false;
     loop {
         for action in std::mem::take(&mut actions) {
             match action {
@@ -106,7 +115,10 @@ fn turn(
             guard.screen.draw(|frame| view::draw(state, frame))?;
             is_old = false;
         }
-        if poll(WAIT)? {
+        // Of what was read at once, the rest is with crossterm and not in the terminal any more.
+        term::wait(if has_more { Duration::ZERO } else { WAIT })?;
+        has_more = poll(Duration::ZERO)?;
+        if has_more {
             let event = match read()? {
                 Input::Key(key) if key.kind != KeyEventKind::Release => Event::Key(key),
                 Input::Paste(text) => Event::Paste(text),
