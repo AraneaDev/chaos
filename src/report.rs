@@ -13,6 +13,7 @@ use crate::mutant::{
 use crate::project::Language;
 use crate::rust::build::is_of_build;
 use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
+use crate::skips::SkippedTests;
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
 use patterns::{NAMED, UnusedInPattern, UnusedValue, short};
@@ -376,6 +377,9 @@ pub struct Report {
     /// Those of `notes` that are about this file and not about the project, for a triage.
     #[serde(skip)]
     pub notes_of_file: Vec<String>,
+    /// What one of `notes` says of skipped tests, for a triage to say it once for all of its files.
+    #[serde(skip)]
+    pub skipped: Option<SkippedTests>,
     /// Its fields are beside the others. They are absent for another language.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub of_rust: Option<RustReport>,
@@ -694,6 +698,7 @@ impl Report {
             sandbox_left_behind: None,
             notes: vec![],
             notes_of_file: vec![],
+            skipped: None,
             of_rust: (results.and_then(|r| r.of_rust.as_ref()))
                 .map(|of| RustReport::new(of, &by_id)),
         }
@@ -1714,6 +1719,7 @@ pub(crate) mod tests {
             sandbox_left_behind: None,
             notes: vec![],
             notes_of_file: vec![],
+            skipped: None,
             of_rust: None,
         }
     }

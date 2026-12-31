@@ -731,6 +731,7 @@ async fn audit_located(
         report.notes.push(note);
     }
     report.notes_of_file = notes_of_file;
+    report.skipped = skipped.clone();
     if !all_looked_at {
         return Ok(report);
     }

@@ -106,6 +106,52 @@ fn triage_reuse_and_verify_tell_it_too() {
 }
 
 #[test]
+fn triage_tells_it_once_for_all_files() {
+    let project = python();
+    // Another file with a skipped test of its own, and one that both files have.
+    project.write("tax.py", "def tax(a):\n    return a * 2\n");
+    project.write(
+        "tests/test_tax.py",
+        "import pytest\nimport price\nfrom tax import tax\n\n\
+         @pytest.mark.skipif(True, reason='needs a rate')\ndef test_tax():\n    assert tax(3) == 6\n",
+    );
+    project.write("full.py", "def full(a):\n    return a - 1\n");
+    project.write(
+        "tests/test_full.py",
+        "from full import full\n\ndef test_full():\n    assert full(4) == 3\n    assert full(3) == 2\n",
+    );
+    let files = ["price.py", "tax.py", "full.py"];
+    let expected = "4 tests were skipped in the audits of 2 files, and changes that only they \
+                    would reach count as not reached, so the score can be too low: \
+                    tests/test_price.py::test_inside (no network here), \
+                    tests/test_price.py::test_net (needs the firewall package), \
+                    tests/test_tax.py::test_tax (needs a rate) and 1 more.";
+    // Also when all results are used again.
+    for fresh in [&["triage", "--fresh"][..], &["triage"]] {
+        let text = run(&project, &[fresh, &files].concat());
+        let about: Vec<&str> = text.lines().filter(|l| l.contains("skipped")).collect();
+        assert_eq!(about, [expected], "{text}");
+        let json = run(&project, &[fresh, &["--json"], &files].concat());
+        let json: Value = serde_json::from_str(&json).unwrap();
+        let notes = json["notes"].as_array().unwrap().iter();
+        let about: Vec<&Value> = notes
+            .filter(|note| note.as_str().unwrap().contains("skipped"))
+            .collect();
+        assert_eq!(about, [expected], "{json}");
+        // The data still tells which files it is about.
+        for row in json["files"].as_array().unwrap() {
+            let count = match row["file"].as_str().unwrap() {
+                "price.py" => serde_json::json!(4),
+                // With two of the other file, that may start a program that uses this one.
+                "tax.py" => serde_json::json!(3),
+                _ => Value::Null,
+            };
+            assert_eq!(row["skipped_tests"], count, "{row}");
+        }
+    }
+}
+
+#[test]
 fn without_a_missed_change_nothing_is_said() {
     let project = python();
     project.write(
@@ -231,10 +277,10 @@ fn a_mark_that_a_hook_adds_can_depend_on_the_machine() {
                 item.add_marker(pytest.mark.skip(reason='no tool'))\n";
     project.write("tests/conftest.py", hook);
     let note = note_of(&project, "price.py");
-    assert!(note.contains("only it notices count as survived"), "{note}");
-    assert!(
-        note.ends_with("tests/test_weak.py::test_good (no tool)."),
-        "{note}"
+    assert_eq!(
+        note,
+        "1 of 2 tests was skipped here, which can be why a change survived: \
+         tests/test_weak.py::test_good (no tool)."
     );
 
     // In the file itself it is off everywhere, in each of the ways to write it.

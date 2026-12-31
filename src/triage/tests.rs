@@ -75,6 +75,7 @@ fn row(file: &str, score: Option<u8>, survived: usize, not_reached: usize) -> Tr
         ignored: 0,
         reused: 0,
         partial: false,
+        skipped_tests: None,
         worst: None,
     }
 }

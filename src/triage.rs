@@ -13,6 +13,7 @@ use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
 use crate::sandbox::Rules;
 use crate::schedule::{Failure, ONE_AT_A_TIME, Progress};
+use crate::skips::SkippedTests;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -271,6 +272,10 @@ pub struct TriageRow {
     pub reused: usize,
     /// The audit stopped before every result was in.
     pub partial: bool,
+    /// How many tests were skipped that can have cost this file something, as one of the notes says
+    /// for all files together. Absent when that is not so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_tests: Option<usize>,
     /// The worst place with survivors.
     pub worst: Option<Survivor>,
 }
@@ -464,6 +469,7 @@ async fn triage_with(
     let mut not_run_reason = stopped.then(|| STOPPED.to_string());
     let mut error = None;
     let mut repeated = Repeated::new();
+    let mut skipped = Vec::new();
     // The Rust packages that do not build, also without a change, with what cargo said.
     let mut not_built: HashMap<PathBuf, AuditError> = HashMap::new();
     for (index, name) in chosen.iter().enumerate() {
@@ -504,6 +510,7 @@ async fn triage_with(
             }
             Ok(report) => {
                 take_notes(&mut notes, &mut repeated, &report, name);
+                skipped.extend((report.skipped.clone()).map(|tests| (name.clone(), tests)));
                 let row = row_of(name, &report);
                 tell(TriageEvent::Audited(&row));
                 rows.push(row);
@@ -567,6 +574,7 @@ async fn triage_with(
     }
 
     notes.extend(told_by_runs(repeated));
+    notes.extend(SkippedTests::told_of_files(skipped));
     let failed = told_once(failures);
     let all_failed = rows.is_empty() && not_run.is_empty() && nothing_to_change == 0;
     if all_failed && !failed.is_empty() && error.is_none() {
@@ -615,20 +623,25 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         not_measured: report.not_scored.not_measured,
         reused: report.reused,
         partial: report.partial,
+        skipped_tests: report.skipped.as_ref().map(SkippedTests::count),
         worst: report.survivors.first().cloned(),
     }
 }
 
 /// What the audit of a file had to say that the row does not. What is about this file alone begins
 /// with its name. The same note about the project from several files is told once. What an earlier run
-/// has said goes to `repeated`.
+/// has said goes to `repeated`. What was skipped is told of all files together, so not here.
 fn take_notes(notes: &mut Vec<String>, repeated: &mut Repeated, report: &Report, name: &str) {
     let mut add = |note: String| {
         if !notes.contains(&note) {
             notes.push(note);
         }
     };
+    let of_skipped = report.skipped.as_ref().map(|skipped| &skipped.note);
     for note in &report.notes {
+        if Some(note) == of_skipped {
+            continue;
+        }
         if let Some((run, said)) = said_by_a_run(note) {
             let (files, runs) = repeated.entry(said.to_string()).or_default();
             files.insert(name.to_string());

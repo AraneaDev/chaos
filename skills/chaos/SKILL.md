@@ -104,7 +104,9 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   without any change, or which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems. When it says that tests were skipped, look at the reasons before
   you write a test for what is not reached: the test can be there and miss a program or a package.
-  Tell the user what is missing, and use `fresh` once it is installed.
+  Tell the user what is missing, and use `fresh` once it is installed. A short note that this can be
+  why a change survived is only a possibility: when those tests have nothing to do with the file, go
+  on. A triage says it once for all files, with `skipped_tests` for each file it is about.
   A note about tests that do not seem to load the file is a hint and no fact: they may have nothing
   to do with it, so look at what they start.
 - **`reused`**: results taken from an earlier audit of the same code, tests and settings, listed
