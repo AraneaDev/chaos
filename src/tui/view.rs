@@ -1,6 +1,7 @@
 //! Draws the state. The same state and size always give the same cells.
 
 mod code;
+mod connect;
 mod dialogs;
 mod file;
 mod files;
@@ -39,6 +40,7 @@ fn screen(state: &State, c: &mut Canvas) {
     }
     let hints: &[Hint] = match &state.open {
         _ if state.settings.is_some() => settings::draw(state, c),
+        _ if state.connect.is_some() => connect::draw(state, c),
         _ if state.shows_job => progress::draw(state, c),
         Some(view) => {
             file::draw(state, view, c);
@@ -64,6 +66,7 @@ fn screen(state: &State, c: &mut Canvas) {
                     ("v", "verify"),
                     ("/", "search"),
                     ("s", "settings"),
+                    ("m", "connect"),
                 ],
             }
         }
@@ -78,7 +81,7 @@ fn screen(state: &State, c: &mut Canvas) {
             said.text.clone(),
             wrong_if(said.is_wrong),
         );
-    } else if state.open.is_none() && !state.shows_job && state.settings.is_none() {
+    } else if state.shows_files() {
         files::notes(state, c);
     }
     if let Some(dialog) = &state.dialog {

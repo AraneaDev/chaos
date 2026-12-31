@@ -1,3 +1,4 @@
+use super::super::connect::Setup;
 use super::super::data::{Detail, Listing};
 use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Mode};
@@ -153,6 +154,7 @@ fn states() -> Vec<State> {
     }
     all.extend(jobs());
     all.push(several());
+    all.extend(connecting());
     for keys in ["", "\t", "\n", "\t\n"] {
         let (_, mut state) = with_settings();
         for key in keys.chars() {
@@ -507,6 +509,12 @@ fn notes_show_beside_the_files() {
         let text = rows(&drawn(&state, size)).join("\n");
         assert!(text.contains("ignored.json: not JSON"), "{text}");
     }
+    // Only there: the other screens have their own text on that row.
+    state.connect = Some(super::super::connect::ConnectView::default());
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        assert!(!text.contains("ignored.json: not JSON"), "{text}");
+    }
 }
 
 #[test]
@@ -522,4 +530,47 @@ fn a_change_far_on_a_long_line_is_on_the_screen() {
         let has = |what: &str| text.iter().any(|row| row.contains(what));
         assert!(has("a > b, 'x')") && has("a >= b, 'x')"), "{text:#?}");
     }
+}
+
+/// Setup before it runs, with a question, with a line to type, and at its end.
+fn connecting() -> Vec<State> {
+    let start = || {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char('m'));
+        let check = [
+            "Python: on, Python 3.14.2 at /usr/bin/python3.",
+            "TypeScript and JavaScript: on, Node 24.11.0 at /usr/bin/node.",
+            "PHP: off. There is no `php` on your path.",
+        ];
+        state.update(Event::Checked(check.map(Shown::from).to_vec()));
+        state
+    };
+    let mut asks = start();
+    press(&mut asks, KeyCode::Enter);
+    let says = "Claude Code: the plugin is there already. Nothing to do.\n\nCursor: add the MCP server `chaos` to /home/sam/.cursor/mcp.json under \"mcpServers\":\n  \"chaos\": {\n    \"args\": [\n      \"mcp\"\n    ],\n    \"command\": \"/home/sam/.local/bin/chaos\"\n  }\nEvery other byte of the file stays as it is, and the file as it was is kept in /home/sam/.cursor/mcp.json.bak.\n";
+    asks.update(Event::Setup(Setup::Says(says.into())));
+    asks.update(Event::Setup(Setup::AsksYes("Add it? [y/N] ".into())));
+    let mut line = start();
+    press(&mut line, KeyCode::Enter);
+    line.update(Event::Setup(Setup::Says(says.repeat(20))));
+    line.update(Event::Setup(Setup::AsksLine(
+        "The folder that holds your code (Enter to skip): ".into(),
+    )));
+    let mut failed = start();
+    press(&mut failed, KeyCode::Enter);
+    failed.update(Event::Setup(Setup::Ended(Err(
+        "the record cannot be written".into(),
+    ))));
+    vec![start(), asks, line, failed]
+}
+
+#[test]
+fn setup_is_on_the_screen() {
+    for (name, state) in ["ready", "asks", "line", "failed"]
+        .into_iter()
+        .zip(connecting())
+    {
+        same_as_saved(&format!("connect-{name}"), &state, SIZES[1]);
+    }
+    same_as_saved("connect-asks", &connecting()[1], SIZES[0]);
 }

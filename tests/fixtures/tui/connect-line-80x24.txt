@@ -1,0 +1,24 @@
+乱 chaos   ▸ connect                            nothing is done without your yes
+
+
+  WHAT SETUP SAYS                                            ↑ 231 lines above
+
+  "mcpServers":
+    "chaos": {
+      "args": [
+        "mcp"
+      ],
+      "command": "/home/sam/.local/bin/chaos"
+    }
+  Every other byte of the file stays as it is, and the file as it was is kept
+  in /home/sam/.cursor/mcp.json.bak.
+
+
+▌
+▌ YOUR ANSWER
+▌
+▌ The folder that holds your code (Enter to skip):
+▌ ▌
+▌
+
+enter answer   esc skip                                          ? help   q quit

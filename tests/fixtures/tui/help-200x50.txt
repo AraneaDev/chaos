@@ -23,11 +23,12 @@
                                                       ▌                                             i          ignore, with a reason
                                                       ▌  APP                                        u          bring it back
                                                       ▌  s          settings                        space      choose more than one
-                                                      ▌  p          progress of the audit
-                                                      ▌  r          read the results again          SETTINGS
-                                                      ▌  n          notes about the files           d          back to the default
-                                                      ▌  t          dark or light                   w          write the file
-                                                      ▌  ?          this help                       z          undo what is not written
+                                                      ▌  m          connect to Claude and others
+                                                      ▌  p          progress of the audit           SETTINGS
+                                                      ▌  r          read the results again          d          back to the default
+                                                      ▌  n          notes about the files           w          write the file
+                                                      ▌  t          dark or light                   z          undo what is not written
+                                                      ▌  ?          this help
                                                       ▌  q          quit
                                                       ▌  ctrl+c     quit at once
                                                       ▌  ctrl+z     back to the shell for now
@@ -35,7 +36,6 @@
                                                       ▌  With an audit running, q asks first. ctrl+c stops it, cleans up and quits.
                                                       ▌
                                                       ▌
-
 
 
 

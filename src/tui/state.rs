@@ -1,6 +1,7 @@
 //! What the app knows, and what a key or a message changes. Nothing here touches the terminal or a
 //! file: what has to happen outside comes back as an `Action`.
 
+use super::connect::{self, ConnectView, Setup};
 use super::data::{ChangeRow, Detail, Fresh, Kind, Listing, Place, Row, weakest_first};
 use super::input::Field;
 use super::job::{
@@ -46,6 +47,9 @@ pub enum Event {
     Settings(Box<[Read; 2]>),
     /// Where the copy of the old file is, when there is one, or why nothing was written.
     Written(Scope, Result<(Box<Draft>, Option<PathBuf>), Shown>),
+    /// What `chaos check` says.
+    Checked(Vec<Shown>),
+    Setup(Setup),
     /// Of one of several files.
     News(News),
     /// What was asked with `Order::Ignore`: what to say of it and what to know besides, or why it
@@ -232,6 +236,8 @@ pub struct State {
     pub open: Option<FileView>,
     /// When they are open, they have the screen.
     pub settings: Option<SettingsView>,
+    /// The same for connecting to clients.
+    pub connect: Option<ConnectView>,
     /// The one that runs, or the last one.
     pub job: Option<Job>,
     /// Whether the job has the screen.
@@ -272,6 +278,7 @@ impl State {
             },
             open: None,
             settings: None,
+            connect: None,
             job: None,
             shows_job: false,
             dialog: None,
@@ -408,11 +415,15 @@ impl State {
                 if let (Some(settings), None) = (&mut self.settings, &self.dialog) {
                     settings.insert(&text);
                 }
+                if let (Some(connect), None) = (&mut self.connect, &self.dialog) {
+                    connect.insert(&text);
+                }
                 if let Some(Dialog::Options(_, options)) = &mut self.dialog {
                     options.insert(&text);
                 }
                 let is_open = self.open.is_some()
                     || self.settings.is_some()
+                    || self.connect.is_some()
                     || self.shows_job
                     || self.help.is_some();
                 if self.files.is_searching && !is_open && self.dialog.is_none() {
@@ -471,6 +482,26 @@ impl State {
                 Vec::new()
             }
             Event::Written(scope, result) => self.written(scope, result),
+            Event::Checked(lines) => {
+                if let Some(connect) = &mut self.connect {
+                    connect.check = Some(lines);
+                }
+                Vec::new()
+            }
+            Event::Setup(setup) => {
+                let is_end = matches!(setup, Setup::Ended(_));
+                if let Some(connect) = &mut self.connect {
+                    connect.hear(setup);
+                }
+                // It can have changed which folders may run.
+                match is_end {
+                    true => {
+                        self.is_reading = true;
+                        vec![Action::Order(Order::Reload)]
+                    }
+                    false => Vec::new(),
+                }
+            }
             Event::Ended(ended) => self.ended(ended),
             Event::News(news) => {
                 let now = self.now;
@@ -655,7 +686,7 @@ impl State {
         if let Some(code) = self.leaving {
             return vec![Action::Leave(code)];
         }
-        if self.shows_job && opens && self.settings.is_none() {
+        if self.shows_job && opens && self.settings.is_none() && self.connect.is_none() {
             // The result is worth more than a full bar.
             self.shows_job = false;
             let is_open = self.open.as_ref().is_some_and(|open| open.file == file);
@@ -845,7 +876,13 @@ impl State {
         {
             return self.settings_key(key);
         }
-        let is_list = self.open.is_none() && !self.shows_job && self.settings.is_none();
+        if self.connect.as_ref().is_some_and(ConnectView::is_typing) {
+            return self.connect_key(key);
+        }
+        let is_list = self.open.is_none()
+            && !self.shows_job
+            && self.settings.is_none()
+            && self.connect.is_none();
         if is_list && self.files.is_searching {
             self.search_key(key);
             return Vec::new();
@@ -865,6 +902,12 @@ impl State {
                 }
             }
             _ if self.settings.is_some() => return self.settings_key(key),
+            _ if self.connect.is_some() => return self.connect_key(key),
+            KeyCode::Char('m') => {
+                self.connect = Some(ConnectView::default());
+                self.shows_job = false;
+                return vec![Action::Order(Order::Check)];
+            }
             KeyCode::Char('s') => {
                 self.settings = Some(SettingsView::default());
                 self.shows_job = false;
@@ -999,6 +1042,8 @@ impl State {
             .is_some_and(SettingsView::has_changes)
         {
             self.dialog = Some(Dialog::Unwritten { quits: true });
+        } else if self.connect.as_ref().is_some_and(ConnectView::is_busy) {
+            self.say("Setup is not done yet. Answer n to what is left, or press ctrl+c.");
         } else if self.is_busy() {
             self.dialog = Some(Dialog::StopAndQuit);
         } else {
@@ -1041,6 +1086,23 @@ impl State {
             }
             false => Vec::new(),
         }
+    }
+
+    fn connect_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(connect) = &mut self.connect else {
+            return Vec::new();
+        };
+        match connect.key(key, moved(key.code)) {
+            connect::Asks::Nothing => {}
+            connect::Asks::Say(text) => self.say(text),
+            connect::Asks::Close if connect.is_busy() => {
+                self.say("A step of setup runs. Wait for its end.")
+            }
+            connect::Asks::Close => self.connect = None,
+            connect::Asks::Start => return vec![Action::Order(Order::Setup)],
+            connect::Asks::Answer(answer) => return vec![Action::Order(Order::Answer(answer))],
+        }
+        Vec::new()
     }
 
     fn settings_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -1096,6 +1158,12 @@ impl State {
             is_sent: false,
             scrolled: 0,
         })
+    }
+
+    /// The list of files is the whole screen.
+    pub fn shows_files(&self) -> bool {
+        let has_other = self.settings.is_some() || self.connect.is_some();
+        self.open.is_none() && !self.shows_job && !has_other
     }
 
     /// The part of an open file that the keys are for. A small terminal has no list of changes.

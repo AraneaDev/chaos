@@ -1,0 +1,24 @@
+乱 chaos   ▸ connect                            nothing is done without your yes
+
+
+  THIS MACHINE
+
+  ● Python       Python 3.14.2                                              on
+  ● TypeScript   Node 24.11.0                                               on
+  ✕ PHP                                                                    off
+
+  PHP is off. There is no `php` on your path.
+
+
+
+
+  SETUP
+
+  Setup connects Chaos to Claude Code, Claude Desktop and Cursor, and can name
+  the folder with your code in your own settings.
+  It shows each file and what it adds first, and does it only when you press
+  y. A file that it changes keeps a copy beside it.
+  Undoing it is a command: chaos uninstall.
+
+
+enter start setup   esc back                                     ? help   q quit

@@ -771,3 +771,60 @@ fn a_small_screen_has_no_panel_of_changes_to_go_to() {
 fn run_of_row(state: &State) -> RunId {
     state.row().unwrap().known.as_ref().unwrap().run.clone()
 }
+
+#[test]
+fn setup_asks_here_and_only_y_is_a_yes() {
+    let mut state = with_files();
+    assert_eq!(
+        press(&mut state, KeyCode::Char('m')),
+        [Action::Order(Order::Check)]
+    );
+    assert_eq!(
+        press(&mut state, KeyCode::Enter),
+        [Action::Order(Order::Setup)]
+    );
+    assert_eq!(press(&mut state, KeyCode::Enter), [], "it runs already");
+    let ask = Setup::AsksYes("It runs this:\n  claude mcp add\nDo it? [y/N] ".into());
+    state.update(Event::Setup(ask));
+    let question = |state: &State| match &state.connect.as_ref().unwrap().phase {
+        connect::Phase::Asks(question) => question.text.as_str().to_string(),
+        phase => format!("{phase:?}"),
+    };
+    assert_eq!(question(&state), "Do it?");
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char(' ')] {
+        assert_eq!(press(&mut state, code), []);
+    }
+    assert_eq!(press(&mut state, KeyCode::Char('q')), []);
+    let yes = Order::Answer(Some("yes".into()));
+    assert_eq!(press(&mut state, KeyCode::Char('y')), [Action::Order(yes)]);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('y')),
+        [],
+        "one answer to one question"
+    );
+    state.update(Event::Setup(Setup::AsksLine("The folder: ".into())));
+    type_in(&mut state, "/shop qy");
+    let line = Order::Answer(Some("/shop qy".into()));
+    assert_eq!(press(&mut state, KeyCode::Enter), [Action::Order(line)]);
+    let end = Event::Setup(Setup::Ended(Ok(())));
+    assert_eq!(state.update(end), [Action::Order(Order::Reload)]);
+    let lines: Vec<&str> = state
+        .connect
+        .as_ref()
+        .unwrap()
+        .lines
+        .iter()
+        .map(Shown::as_str)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "It runs this:",
+            "  claude mcp add",
+            "Do it?  yes",
+            "The folder:  /shop qy"
+        ]
+    );
+    press(&mut state, KeyCode::Esc);
+    assert!(state.connect.is_none());
+}

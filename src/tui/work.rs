@@ -1,6 +1,7 @@
 //! The work beside the screen. One thread with one runtime for as long as the app lives, because
 //! on Linux the tests end with the thread that started them.
 
+use super::connect::Setup;
 use super::data::{Bare, Listing, Memory, read_detail, read_fresh, read_listing};
 use super::job::{Ended, News, Wishes, Worst};
 use super::state::Event;
@@ -14,10 +15,12 @@ use crate::mcp::panic_message;
 use crate::report::{Report, name};
 use crate::runs::{self, RunId};
 use crate::schedule::{Failure, Progress};
+use crate::setup::{self, Answers, Ask, SetupOptions};
 use crate::triage::{
     MAX_FILES, TIME_LIMIT, TriageEvent, TriageProgress, TriageReport, TriageRequest, triage_told,
 };
 use crate::verify::verify;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +51,12 @@ pub enum Order {
     Write(Box<Draft>),
     /// The settings of the user, and then the files.
     Reload,
+    /// What `chaos check` says of this machine.
+    Check,
+    /// What `chaos setup` does.
+    Setup,
+    /// To the question that setup asks now. Nothing is a no.
+    Answer(Option<String>),
     /// The job, which cleans up before it says that it has ended.
     Stop,
 }
@@ -84,6 +93,60 @@ type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
 struct Running {
     stop: CancellationToken,
     end: tokio::task::JoinHandle<()>,
+}
+
+/// A setup that runs, and where its answers go.
+struct Connecting {
+    answers: Sender<Option<String>>,
+    end: tokio::task::JoinHandle<()>,
+}
+
+/// Asks what setup asks on the screen, and waits for the answer.
+struct FromScreen {
+    events: Sender<Event>,
+    answers: std::sync::mpsc::Receiver<Option<String>>,
+}
+
+impl Ask for FromScreen {
+    fn yes(&mut self, question: &str) -> bool {
+        let asked = self
+            .events
+            .send(Event::Setup(Setup::AsksYes(question.to_string())));
+        asked.is_ok() && self.answers.recv().is_ok_and(|answer| answer.is_some())
+    }
+
+    fn line(&mut self, prompt: &str) -> Option<String> {
+        self.events
+            .send(Event::Setup(Setup::AsksLine(prompt.to_string())))
+            .ok()?;
+        self.answers.recv().ok()?
+    }
+}
+
+/// Sends what setup prints to the screen, a line at a time.
+struct ToScreen {
+    events: Sender<Event>,
+    line: Vec<u8>,
+}
+
+impl Write for ToScreen {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.line.extend(bytes);
+        if let Some(end) = self.line.iter().rposition(|byte| *byte == b'\n') {
+            let lines: Vec<u8> = self.line.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&lines).into_owned();
+            let _ = self.events.send(Event::Setup(Setup::Says(text)));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.line.is_empty() {
+            let text = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+            let _ = self.events.send(Event::Setup(Setup::Says(text)));
+        }
+        Ok(())
+    }
 }
 
 /// An error that says no more than that it was stopped, as was asked.
@@ -244,6 +307,7 @@ impl Shop {
         self.listen();
         drop(ready);
         let mut job: Option<Running> = None;
+        let mut connecting: Option<Connecting> = None;
         let mut look = tokio::time::interval(LOOK_EVERY);
         let mut seen = runs::changed_at();
         let (mut was_gone, mut is_stuck) = (false, false);
@@ -307,6 +371,24 @@ impl Shop {
                         self.user = Arc::new(user);
                     }
                     self.list();
+                }
+                Some(Order::Check) => {
+                    let lost = vec!["The check stopped unexpectedly.".into()];
+                    // As it is now, and not as it was at the start.
+                    self.read(Event::Checked(lost), move |_| {
+                        Event::Checked(match user_with_host() {
+                            Ok(user) => lines(&user.host.text()),
+                            Err(error) => lines(&error),
+                        })
+                    });
+                }
+                Some(Order::Setup) if connecting.as_ref().is_some_and(|c| !c.end.is_finished()) => {
+                }
+                Some(Order::Setup) => connecting = Some(self.set_up()),
+                Some(Order::Answer(answer)) => {
+                    if let Some(connecting) = &connecting {
+                        let _ = connecting.answers.send(answer);
+                    }
                 }
                 Some(Order::Stop) => {
                     if let Some(job) = &job {
@@ -374,6 +456,11 @@ impl Shop {
             }
         }
         self.end.cancel();
+        // Without answers all that is left is a no, so this only waits for the step that runs.
+        if let Some(Connecting { answers, end }) = connecting {
+            drop(answers);
+            let _ = end.await;
+        }
         // The tests stop and the copy goes before the app does.
         if let Some(job) = job {
             job.stop.cancel();
@@ -422,6 +509,36 @@ impl Shop {
     }
 
     /// The files first, then what their runs say, and at last which have nothing to change.
+    fn set_up(&self) -> Connecting {
+        let (answers, inbox) = std::sync::mpsc::channel();
+        let events = self.events.clone();
+        let mut ask = FromScreen {
+            events: events.clone(),
+            answers: inbox,
+        };
+        let mut out = ToScreen {
+            events: events.clone(),
+            line: Vec::new(),
+        };
+        let setting_up = tokio::task::spawn_blocking(move || {
+            let context = setup::Context::of_this_process()?;
+            let options = SetupOptions { code_folder: None };
+            let result = setup::setup(&context, &options, &mut Answers::Ask(&mut ask), &mut out);
+            let _ = out.flush();
+            result
+        });
+        let end = tokio::spawn(async move {
+            let result = setting_up.await.unwrap_or_else(|error| {
+                Err(format!(
+                    "Setup stopped unexpectedly: {}",
+                    panic_message(error)
+                ))
+            });
+            let _ = events.send(Event::Setup(Setup::Ended(result)));
+        });
+        Connecting { answers, end }
+    }
+
     fn list(&self) {
         let (folder, end) = (self.folder.clone(), self.end.clone());
         let (memory, events) = (Arc::clone(&self.memory), self.events.clone());

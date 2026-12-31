@@ -3,6 +3,7 @@
 //! thread of its own.
 
 mod canvas;
+mod connect;
 mod data;
 mod input;
 mod job;

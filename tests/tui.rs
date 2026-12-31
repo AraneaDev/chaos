@@ -414,6 +414,28 @@ fn a_setting_is_written_only_after_a_yes() {
     assert_eq!(app.end().0.code(), Some(0));
 }
 
+/// In an empty home folder, so that nothing of the person who runs this is touched.
+#[test]
+fn setup_changes_nothing_on_a_no() {
+    let project = Project::new();
+    let home = project.base().join("home");
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    let home = home.to_str().unwrap();
+    let mut app = App::start(&project, &[("HOME", home), ("PATH", "/usr/bin:/bin")]);
+    app.wait_for(0, "quit");
+    app.press("m");
+    app.wait_for(0, "THIS MACHINE");
+    app.press("\r");
+    // One question for Cursor, and one for the folder with code.
+    app.wait_for(0, "Add it?");
+    app.press("n");
+    app.wait_for(0, "Enter to skip");
+    app.press("\x03");
+    assert_eq!(app.end().0.code(), Some(0));
+    let left = std::fs::read_dir(std::path::Path::new(home).join(".cursor")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
 #[test]
 fn leaving_during_an_audit_deletes_the_copy() {
     for by_key in [true, false] {

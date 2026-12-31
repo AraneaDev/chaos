@@ -12,10 +12,10 @@
             ▌
             ▌  APP
             ▌  s          settings
+            ▌  m          connect to Claude and others
             ▌  p          progress of the audit
             ▌  r          read the results again
             ▌  n          notes about the files
-            ▌  t          dark or light
             ▌
             ▌  With an audit running, q asks first. ctrl+c stops
             ▌  it, cleans up and quits.

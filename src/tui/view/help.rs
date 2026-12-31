@@ -21,6 +21,7 @@ const LEFT: &[(&str, &[Hint])] = &[
         "APP",
         &[
             ("s", "settings"),
+            ("m", "connect to Claude and others"),
             ("p", "progress of the audit"),
             ("r", "read the results again"),
             ("n", "notes about the files"),
