@@ -42,6 +42,7 @@ use crate::sandbox::{Runtime, Sandbox};
 use crate::schedule::signals::sent_by_machines;
 use crate::schedule::{stopped_by, stopped_note};
 use crate::typescript::instrument::Instrumented;
+use crate::typescript::own_cache;
 use crate::typescript::runner::{Runner, RunnerKind, ScriptStart};
 use node::Node;
 use results::{LastErrors, short};
@@ -59,9 +60,10 @@ use wire::{Answer, Extra, Live, Message, Named, Request, Run, Spec};
 
 /// The folder in that of the session where everything writes down what it reaches in a job.
 const REACHED: &str = "reached";
-const FILES: [(&str, &str); 11] = [
+const FILES: [(&str, &str); 12] = [
     ("chaos_runtime.js", include_str!("js/chaos_runtime.js")),
     ("chaos_copy.mjs", include_str!("js/chaos_copy.mjs")),
+    ("chaos_compiled.mjs", include_str!("js/chaos_compiled.mjs")),
     ("chaos_modules.mjs", include_str!("js/chaos_modules.mjs")),
     ("chaos_tests.mjs", include_str!("js/chaos_tests.mjs")),
     ("chaos_driver.mjs", include_str!("js/chaos_driver.mjs")),
@@ -223,6 +225,8 @@ struct Start<'a> {
     folder: &'a Path,
     /// Where the runner keeps what it has compiled, for every session in this copy.
     modules: &'a Path,
+    /// The same for Node itself. Not when the project works with that itself.
+    compiled: Option<&'a Path>,
     /// The copy of everything that can change during an audit.
     copy: &'a Path,
     /// What that is the copy of. A runner can match a pattern against a whole path.
@@ -275,11 +279,16 @@ impl Session {
         let socket = s.socket_path(&format!("{name}.sock"))?;
         let modules = s.runtime_dir().join("modules");
         private_folder(&modules)?;
+        let compiled = s.runtime_dir().join("compiled");
+        private_folder(&compiled)?;
+        // Only the driver of vitest has a use for it.
+        let keeps_compiled = runner.kind == RunnerKind::Vitest && !own_cache::is_used_in(s);
         let copy = s.path_of(&copy_root).canonicalize()?;
         let start = Start {
             socket: &socket,
             folder: &folder,
             modules: &modules,
+            compiled: keeps_compiled.then_some(&compiled),
             copy: &copy,
             original: &copy_root,
             left_out: s.left_out(),

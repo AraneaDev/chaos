@@ -1357,7 +1357,8 @@ async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
 }
 
 /// The text in the command of a worker of vitest, and in that of a session.
-const WORKER: &str = "workers/forks.js";
+/// The file that Chaos starts it with, which then loads that of vitest.
+const WORKER: &str = "/worker-";
 const SESSION: &str = "vitest_driver.mjs";
 
 /// Sends this signal to the workers of vitest as soon as they start, when `hit` says so for their
@@ -1697,6 +1698,167 @@ async fn what_a_global_setup_has_in_the_temporary_folder_stays() {
         let results = world.audit().await.unwrap();
         assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
         assert!(results.unreliable_tests.is_empty(), "{:?}", world.notes);
+    }
+}
+
+fn letters(results: &Results) -> String {
+    results.outcomes.values().map(letter).collect()
+}
+
+/// What code of the project can see of the processes in which it runs, noted from everywhere that
+/// it can run: the config, a global setup, an environment, a setup file, a test, and a program
+/// that a test starts. The name of the function is in two parts, or Chaos would leave the cache off.
+fn onlookers() -> Vec<(&'static str, String)> {
+    let look = "import fs from 'node:fs';\n\
+                export const look = (from) => fs.appendFileSync('OUTSIDE/seen', JSON.stringify({ from,\n\
+                  variables: Object.keys(process.env).filter((name) => /COMPILE/.test(name)),\n\
+                  flags: process.execArgv.join(' '), options: process.env.NODE_OPTIONS ?? '',\n\
+                  main: (process.argv[1] ?? '').split('/').slice(from === 'program' ? -1 : -2).join('/') }) + '\\n');\n";
+    let environment = "import { look } from './look.mjs';\n\
+                       export default { name: 'own', viteEnvironment: 'ssr', transformMode: 'ssr',\n\
+                         setup() { look('environment'); return { teardown() {} }; } };\n";
+    let test = "import { execFileSync } from 'node:child_process'; import fs from 'node:fs';\n\
+                import module from 'node:module'; import { expect, test } from 'vitest';\n\
+                import { discount, total } from '../src/price'; import { look } from '../look.mjs';\n\
+                const kept = module['getCompile' + 'CacheDir']?.();\n\
+                const count = kept ? fs.readdirSync(kept).length : 0;\n\
+                fs.appendFileSync('OUTSIDE/kept', `${kept} ${count}\\n`);\n\
+                look('test');\n\
+                test('all', () => {\n\
+                  expect(total(1, 2)).toBe(3); expect(discount(200)).toBe(190);\n\
+                  execFileSync(process.execPath, ['program.mjs']);\n\
+                });\n";
+    vec![
+        ("look.mjs", look.to_string()),
+        (
+            "vitest.config.mjs",
+            "import { look } from './look.mjs'; look('config');\n\
+             export default { test: { globalSetup: './global.mjs', setupFiles: './setup.mjs',\n\
+               environment: './environment.mjs' } };\n"
+                .to_string(),
+        ),
+        (
+            "global.mjs",
+            "import { look } from './look.mjs'; look('global setup'); export default () => {};\n"
+                .to_string(),
+        ),
+        ("environment.mjs", environment.to_string()),
+        (
+            "setup.mjs",
+            "import { look } from './look.mjs'; look('setup');\n".to_string(),
+        ),
+        (
+            "program.mjs",
+            "import { look } from './look.mjs'; look('program');\n".to_string(),
+        ),
+        ("tests/price.test.ts", test.to_string()),
+    ]
+}
+
+/// What `onlookers` have seen, each thing once.
+fn seen(world: &World) -> BTreeSet<String> {
+    let text = fs::read_to_string(world.base().join("seen")).unwrap();
+    text.lines().map(str::to_string).collect()
+}
+
+/// Runs the tests of the project as a person does.
+fn plain_vitest(world: &World) {
+    let done = std::process::Command::new("node")
+        .args(["node_modules/vitest/vitest.mjs", "run"])
+        .current_dir(&world.repo)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[tokio::test]
+async fn no_code_of_the_project_sees_that_node_keeps_what_it_compiles() {
+    for major in VERSIONS {
+        let files = onlookers();
+        let files: Vec<(&str, &str)> = files.iter().map(|(name, text)| (*name, &**text)).collect();
+        let world = World::new(major, &files).await;
+        plain_vitest(&world);
+        let plain = seen(&world);
+        assert_eq!(plain.len(), 6, "{plain:#?}");
+        fs::remove_file(world.base().join("seen")).unwrap();
+        fs::remove_file(world.base().join("kept")).unwrap();
+        let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
+        let results = world.audit().await.unwrap();
+        assert_eq!(letters(&results), "KK", "vitest {major}: {results:?}");
+        assert_eq!(seen(&world), plain, "vitest {major}");
+        let kept = fs::read_to_string(world.base().join("kept")).unwrap();
+        let in_cache = format!("{}/.cache/chaos/sandboxes/", world.base().display());
+        for line in kept.lines() {
+            assert!(line.starts_with(&in_cache), "vitest {major}: {line}");
+            assert!(!line.contains("/repo/"), "vitest {major}: {line}");
+        }
+        assert!(
+            !kept.lines().last().unwrap().ends_with(" 0"),
+            "vitest {major}: {kept}"
+        );
+    }
+}
+
+/// Someone who has set this up already keeps what they have.
+#[tokio::test]
+async fn a_folder_of_the_user_for_what_node_compiles_stays_in_use() {
+    let test = "import fs from 'node:fs'; import module from 'node:module';\n\
+                import { expect, test } from 'vitest'; import { total } from '../src/price';\n\
+                const kept = module['getCompile' + 'CacheDir']?.();\n\
+                const files = () => fs.readdirSync(kept, { recursive: true }).length;\n\
+                const before = kept ? files() : 0;\n\
+                fs.appendFileSync('OUTSIDE/kept', kept + '\\n');\n\
+                test('t', () => { expect(total(1, 2)).toBe(3);\n\
+                  if (kept) fs.appendFileSync('OUTSIDE/written', files() - before + '\\n'); });\n";
+    let world = World::new(5, &[("tests/price.test.ts", test)]).await;
+    for (name, value) in [
+        ("NODE_COMPILE_CACHE", world.base().join("own")),
+        ("NODE_DISABLE_COMPILE_CACHE", "1".into()),
+    ] {
+        let args = ["audit", "src/price.ts", "--lines", "2"];
+        let (code, _, err) = chaos_with(&world, &args, |command| {
+            command.env(name, &value);
+        });
+        assert_eq!(code, 0, "{err}");
+        let kept = fs::read_to_string(world.base().join("kept")).unwrap();
+        assert!(!kept.contains("sandboxes"), "{name}: {kept}");
+        // Node writes there when a process ends, and Chaos does not make it do so earlier.
+        let written = fs::read_to_string(world.base().join("written")).unwrap_or_default();
+        assert!(written.lines().all(|line| line == "0"), "{name}: {written}");
+        fs::remove_file(world.base().join("kept")).unwrap();
+    }
+}
+
+/// Code that turns this on itself finds it off, as it does without Chaos.
+#[tokio::test]
+async fn code_that_turns_the_cache_of_node_on_itself_finds_it_off() {
+    let fast = "import module from 'node:module';\n\
+                export const fast = (at) => module.getCompileCacheDir()\n\
+                  ? 'was on' : String(module.enableCompileCache(at).status);\n";
+    let manifest = r#"{"name": "fast", "type": "module", "main": "index.js"}"#;
+    for (at, from) in [
+        ("src/fast.js", "../src/fast.js"),
+        ("packages/fast/index.js", "fast"),
+    ] {
+        for major in VERSIONS {
+            let test = format!(
+                "import {{ expect, test }} from 'vitest'; import {{ fast }} from '{from}';\n\
+                 import {{ discount, total }} from '../src/price';\n\
+                 test('all', () => {{ expect(fast('OUTSIDE/own')).toBe('1');\n\
+                   expect(total(1, 2)).toBe(3); expect(discount(200)).toBe(190); }});\n"
+            );
+            let files = [
+                ("tests/price.test.ts", &*test),
+                (at, fast),
+                ("packages/fast/package.json", manifest),
+            ];
+            let world = World::new(major, &files).await;
+            let link = world.repo.join("node_modules/fast");
+            std::os::unix::fs::symlink(world.repo.join("packages/fast"), link).unwrap();
+            let mut world = world.only(&[("a + b", "a - b"), ("amount - 10", "amount + 10")]);
+            let results = world.audit().await.unwrap();
+            assert_eq!(letters(&results), "KK", "vitest {major}, {at}: {results:?}");
+        }
     }
 }
 

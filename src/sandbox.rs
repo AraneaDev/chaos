@@ -38,7 +38,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 pub(crate) use vendor::{Packages, PhpLink, package_has};
 
 /// Never copied, wherever they are in the project. A virtual environment (a folder with
@@ -80,6 +80,8 @@ pub struct Sandbox {
     /// Folders of a Node project that a runner could find test files in and the copy does not
     /// have, in the project. Those of `exclude` are not in here, because the user left them out.
     left_out: Vec<PathBuf>,
+    /// What `works_with_node_cache` has found.
+    node_cache: OnceLock<bool>,
     /// Held while the sandbox exists. Whoever can take it knows nobody uses this sandbox.
     _lock: fs::File,
     /// Set once `delete` has tried, so that `drop` does not report the same failure again.
@@ -189,6 +191,7 @@ impl Sandbox {
             cache: cache.to_path_buf(),
             contents: CopySize::default(),
             left_out: Vec::new(),
+            node_cache: OnceLock::new(),
             states: CopyStates(Arc::default()),
             _lock: lock,
             deleted: false,
@@ -298,6 +301,11 @@ impl Sandbox {
     /// As `large_copy_note`, for a copy above `limit` bytes. Tests lower the limit.
     pub fn copy_note_over(&self, limit: u64) -> Option<String> {
         self.contents.note(limit)
+    }
+
+    /// What `look` says of the copy, which is asked once.
+    pub fn works_with_node_cache(&self, look: impl FnOnce(&Path) -> bool) -> bool {
+        *self.node_cache.get_or_init(|| look(&self.copy))
     }
 
     pub fn states(&self) -> CopyStates {

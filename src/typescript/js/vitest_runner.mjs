@@ -8,6 +8,7 @@
 // What is measured goes to the driver in `meta` of a test and of a file, so in the message of
 // vitest with the result itself. There is no result without it that looks complete.
 import fs from "node:fs";
+import module from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
@@ -19,6 +20,8 @@ const HELD = Symbol.for("chaos.held");
 if (!process[HELD]) {
   const { openSync, writeSync, closeSync, renameSync } = fs;
   const value = { openSync, writeSync, closeSync, renameSync, pid: process.pid, began: Date.now() };
+  // Only used when `chaos_compiled.mjs` has turned it on.
+  value.writeCompiled = module.flushCompileCache;
   Object.defineProperty(process, HELD, { value });
 }
 const held = process[HELD];
@@ -59,6 +62,8 @@ export function withChaos(Base) {
     async onCollected(files) {
       await super.onCollected?.(files);
       const { job, project } = this.__chaos;
+      // By now all that the tests need is loaded. vitest kills this process at the end.
+      if (job.active === 0 && job.keeps) held.writeCompiled();
       for (const file of files) {
         const chosen = job.files[fileKey(project, file.filepath)];
         if (chosen) select(file, chosen);

@@ -41,6 +41,7 @@ import {
   start,
   strongest,
 } from "./chaos_driver.mjs";
+import { entryFor, isKept, keepCompiled, writeCompiled } from "./chaos_compiled.mjs";
 import { Modules } from "./chaos_modules.mjs";
 import { fileKey, keyOf, testsOf } from "./chaos_tests.mjs";
 
@@ -69,6 +70,8 @@ ChildProcess.prototype.kill = function (...args) {
 };
 ChildProcess.prototype.spawn = function (options) {
   if (options?.args?.some((arg) => WORKER.test(arg))) {
+    const own = (arg) => (WORKER.test(arg) ? entryFor(arg, { here, own: folder }) : arg);
+    options.args = options.args.map(own);
     this.prependOnceListener("exit", (_, signal) => {
       if (!signal || ended.has(this) || !current) return;
       stoppedBy = signals[signal];
@@ -87,6 +90,7 @@ let current;
 let teardownCounts;
 
 async function open() {
+  keepCompiled(start.compiled);
   // As its command does.
   process.env.VITEST = "true";
   process.env.TEST = "true";
@@ -147,6 +151,7 @@ async function open() {
   compiled.watch(vitest, everyProject());
   keepOrder();
   const own = [vitest, ...vitest.projects].flatMap((one) => [one._tmpDir, one.tmpDir]);
+  writeCompiled();
   return { setup: hasSetup(), own: own.filter((one) => typeof one === "string") };
 }
 
@@ -446,7 +451,7 @@ async function run(specs, { active, loading, bail, files, doubtful, last }) {
   Object.assign(job, { reached: reachedPath, now: nowPath, audited: start.audited });
   // Chaos has deleted the one of the job before, and what that left in the temporary folder.
   mkdirSync(reachedPath, { recursive: true });
-  Object.assign(job, { outside: [start.active, outsidePath] });
+  Object.assign(job, { outside: [start.active, outsidePath], keeps: isKept() });
   // The runner writes there what is on, once a worker is there.
   noTestRuns();
   vitest.provide("__chaos", job);
