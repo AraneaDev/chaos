@@ -1,5 +1,5 @@
 use super::super::connect::Setup;
-use super::super::data::{Detail, Listing};
+use super::super::data::{Detail, Kind, Listing};
 use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Look, Mode};
 use super::super::samples::{
@@ -687,5 +687,91 @@ fn several_files_that_fail_together_say_why() {
     for size in SIZES {
         let text = rows(&drawn(&state, size)).join("\n");
         assert!(text.contains("folder for its files"), "{text}");
+    }
+}
+
+#[test]
+fn every_reason_shows_before_a_change_comes_back() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = state.row().unwrap().known.clone().unwrap().run;
+    let mut detail = detail();
+    let at = detail.places.iter().position(|p| p.kind == Kind::Ignored);
+    let ignored = detail.places[at.unwrap()].clone();
+    for (number, reason) in [(51, "Reason two."), (52, "Reason three.")] {
+        let mut place = ignored.clone();
+        place.changes[0].number = number;
+        place.words = vec![reason.into()];
+        detail.places.insert(at.unwrap() + 1, place);
+    }
+    state.update(Event::Opened(run, Ok(detail)));
+    for _ in 0..5 {
+        press(&mut state, KeyCode::Down);
+    }
+    for _ in 0..3 {
+        press(&mut state, KeyCode::Char(' '));
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Char('u'));
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        for part in [
+            "#25",
+            "#51",
+            "#52",
+            "only read by people",
+            "Reason two.",
+            "Reason three.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_failed_before_the_first_audit_is_in_the_list() {
+    let mut state = several();
+    let failed = News::Failed("src/Broken.php".into(), "Syntax error on line 3.".into());
+    state.update(Event::News(failed));
+    state.update(Event::Ended(Ended::Triaged("Audited 4 files.".into())));
+    press(&mut state, KeyCode::End);
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        for part in [
+            "audit of 7 files",
+            "src/Broken.php",
+            "failed",
+            "Syntax error on line 3.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_step_of_setup_that_did_not_work_is_not_green() {
+    let text = |says: &str, end: Result<(), String>| {
+        let mut state = connecting().swap_remove(1);
+        press(&mut state, KeyCode::Char('y'));
+        state.update(Event::Setup(Setup::Says(says.into())));
+        state.update(Event::Setup(Setup::Ended(end)));
+        let rows = rows(&drawn(&state, SIZES[0]));
+        rows.into_iter()
+            .find(|row| row.contains("Cursor  "))
+            .unwrap()
+    };
+    let error = "cannot write /home/sam/.cursor/mcp.json: no access";
+    assert!(text("", Err(error.into())).contains("not done"));
+    let changed = "/home/sam/.cursor/mcp.json has changed while this question was open.\n";
+    assert!(text(changed, Ok(())).contains("not done"));
+    assert!(text("Added.\n", Ok(())).contains("you said yes"));
+}
+
+#[test]
+fn setup_that_has_said_nothing_yet_says_what_it_does() {
+    let mut state = connecting().swap_remove(0);
+    press(&mut state, KeyCode::Enter);
+    for size in SIZES {
+        let text = rows(&drawn(&state, size)).join("\n");
+        assert!(text.contains("Looks which clients are here"), "{text}");
     }
 }

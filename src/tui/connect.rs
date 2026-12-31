@@ -14,8 +14,15 @@ pub struct ConnectView {
     pub phase: Phase,
     /// How many lines the text is moved up from its end.
     pub scrolled: usize,
-    /// The step each answer belongs to, and whether it was a yes.
-    answers: Vec<(usize, bool)>,
+    answers: Vec<Answered>,
+}
+
+#[derive(Debug)]
+struct Answered {
+    step: usize,
+    is_yes: bool,
+    /// How many lines setup had said by then. What it did comes after them.
+    lines: usize,
 }
 
 #[derive(Debug, Default)]
@@ -62,12 +69,18 @@ const STEPS: [(&str, &str); 4] = [
     ("Folder with your code", "Settings:"),
 ];
 
+/// How setup starts to say that a step is done, or that it was already.
+const DONE: [&str; 3] = ["Added.", "Registered.", "Installed the plugin"];
+const NOTHING_TO_DO: &str = "Nothing to do.";
+
 /// How far a step of setup is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     Waits,
     Now,
     Yes,
+    /// It did not work out after a yes. What setup says tells why.
+    NotDone,
     No,
     /// Setup had something to say, and nothing to ask.
     NoQuestion,
@@ -93,17 +106,29 @@ impl ConnectView {
             let index = at;
             at += 1;
             let was_named = (self.lines.iter()).any(|line| line.as_str().starts_with(start));
-            let answer = self.answers.iter().rev().find(|(step, _)| *step == index);
+            let answer = self
+                .answers
+                .iter()
+                .rev()
+                .find(|answer| answer.step == index);
             let step = match (answer, last) {
                 _ if self.is_busy() && last == Some(index) => Step::Now,
-                (Some((_, true)), _) => Step::Yes,
-                (Some((_, false)), _) => Step::No,
+                (Some(answer), _) if answer.is_yes && self.is_done(answer) => Step::Yes,
+                (Some(answer), _) if answer.is_yes => Step::NotDone,
+                (Some(_), _) => Step::No,
                 _ if was_named => Step::NoQuestion,
                 (_, Some(last)) if index < last => Step::Passed,
                 _ if matches!(self.phase, Phase::Ended(_)) => Step::Passed,
                 _ => Step::Waits,
             };
             (name, step)
+        })
+    }
+
+    fn is_done(&self, answer: &Answered) -> bool {
+        let mut lines = self.lines.iter().skip(answer.lines).map(Shown::as_str);
+        lines.any(|line| {
+            DONE.iter().any(|done| line.starts_with(done)) || line.ends_with(NOTHING_TO_DO)
         })
     }
 
@@ -181,7 +206,12 @@ impl ConnectView {
             self.phase = Phase::Works;
             if let Some(step) = self.step() {
                 let is_yes = answer.as_ref().is_some_and(|text| !text.is_empty());
-                self.answers.push((step, is_yes));
+                let lines = self.lines.len();
+                self.answers.push(Answered {
+                    step,
+                    is_yes,
+                    lines,
+                });
             }
             return Asks::Answer(answer);
         }

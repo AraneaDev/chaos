@@ -301,7 +301,10 @@ fn a_reason_that_nobody_has_seen_is_told_before_it_goes() {
     ignored.set(Entry::new("a.py", &there.key, "Theirs."));
     let numbers: Vec<u32> = run.mutants.iter().map(|m| m.number).collect();
     let others = |reason, is_seen| {
-        let is_seen = |_: &str| is_seen;
+        let is_seen = |at: u32, reason: &str| {
+            assert_eq!((at, reason), (there.number, "Theirs."));
+            is_seen
+        };
         other_reasons(&run, "a.py", &numbers, reason, &ignored, &is_seen)
     };
     let theirs = vec![(there.number, "Theirs.".to_string())];

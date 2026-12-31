@@ -82,17 +82,10 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
             }
         }
         Dialog::BringBack(asking) => {
-            let at = changes(c, asking, "BRING BACK", 3 + ANSWER);
-            let reasons = asking
-                .reasons
-                .iter()
-                .flat_map(|reason| reason.wrap(at.width));
-            for (y, line) in (at.y..at.y + 2).zip(reasons) {
-                c.put(at.x, y, at.right(), line, TEXT);
-            }
+            let at = changes(c, asking, "BRING BACK", 1 + ANSWER);
             let below: Shown =
                 "Bring it back? It counts again. Without a result in this run it waits for the next audit.   y  yes     n  no".into();
-            answer(c, asking, below, at.x, at.y + 3, at.right());
+            answer(c, asking, below, at.x, at.y + 1, at.right());
             match asking.is_sent {
                 true => &[],
                 false => &[("y", "yes"), ("n", "no")],
@@ -110,12 +103,19 @@ const ANSWER: u16 = 3;
 /// than fit.
 fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
     let width = 76.min(c.area().width - 4) - 6;
-    // The change, and below it the reason that something else has written for it.
-    let mut lines: Vec<(Option<&ChangeRow>, Shown)> = Vec::new();
-    for change in &asking.changes {
-        lines.push((Some(change), Shown::default()));
-        if let Some(reason) = asking.others.get(&change.number) {
-            lines.extend(reason.wrap(width).into_iter().map(|line| (None, line)));
+    // The change, and below it the reason it has, or the one that something else has written.
+    let mut lines: Vec<(Option<&ChangeRow>, Shown, Ink)> = Vec::new();
+    for (at, change) in asking.changes.iter().enumerate() {
+        lines.push((Some(change), Shown::default(), BOLD));
+        let reason = |change: &ChangeRow| {
+            let other = asking.others.get(&change.number).map(|text| (text, LOOK));
+            other.or_else(|| Some((asking.reasons.get(&change.number)?, TEXT)))
+        };
+        let next = asking.changes.get(at + 1).and_then(reason);
+        let next = next.map(|(text, _)| text);
+        // Changes with the same reason have it once, below the last of them.
+        if let Some((text, ink)) = reason(change).filter(|(text, _)| Some(*text) != next) {
+            lines.extend(text.wrap(width).into_iter().map(|line| (None, line, ink)));
         }
     }
     let count = lines.len();
@@ -130,9 +130,9 @@ fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
     let at = dialog(c, 76, height, shown(title), "");
     let from = asking.scrolled.min(count - listed);
     let shows = lines.into_iter().skip(from).take(listed);
-    for (y, (change, reason)) in (at.y..).zip(shows) {
+    for (y, (change, reason, ink)) in (at.y..).zip(shows) {
         let Some(change) = change else {
-            c.put(at.x, y, at.right(), reason, LOOK);
+            c.put(at.x, y, at.right(), reason, ink);
             continue;
         };
         let number = shown(format!("#{}", change.number));

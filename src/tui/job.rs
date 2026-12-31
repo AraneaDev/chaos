@@ -180,6 +180,14 @@ impl Job {
                 self.row = at;
             }
             self.parts[at].part = part;
+        } else if let Part::Failed(_) = part {
+            // Its code could not be read, so it was not chosen.
+            self.parts.push(FilePart {
+                name,
+                total: 0,
+                part,
+            });
+            self.name = shown(many(self.parts.len(), "file"));
         }
     }
 

@@ -10,11 +10,11 @@
   ▌  #25  100  ->  101
   ▌  The price list is only read by people.
   ▌
-  ▌
   ▌  Bring it back? It counts again. Without a result in this run it waits
   ▌  for the next audit.   y  yes     n  no
   ▌
   ▌
+  33 -         return range(0, 100, 10);
      +         return range(0, 101, 10);
   34       }
   35

@@ -334,6 +334,7 @@ pub enum TriageEvent<'a> {
     Started(&'a str),
     Audited(&'a TriageRow),
     NothingToChange(&'a str),
+    /// Also for a file that is not among the chosen ones, as its code could not be read.
     Failed {
         file: &'a str,
         reason: &'a str,
@@ -444,6 +445,9 @@ async fn triage_with(
         .zip(planned_counts.iter().copied())
         .collect();
     tell(TriageEvent::Chosen(&with_counts));
+    for Failed { file, reason, .. } in &failures {
+        tell(TriageEvent::Failed { file, reason });
+    }
     let tell_failed = |file: &str, error: &AuditError| {
         tell(TriageEvent::Failed {
             file,

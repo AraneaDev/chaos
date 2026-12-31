@@ -253,7 +253,19 @@ impl Draft {
         match typed {
             None => take_out(&mut now, key.name),
             Some(typed) => {
-                let mut value = value_of(key.form, typed.trim())?;
+                let typed = typed.trim();
+                if value_in(&now, key.name).is_some_and(|now| now.trim() == typed) {
+                    return Ok(());
+                }
+                let mut value = value_of(key.form, typed)?;
+                if let (Some(Value::Array(old)), Value::Array(new)) =
+                    (now.get(key.name).and_then(Item::as_value), &mut value)
+                {
+                    if !old.iter().all(can_be_typed) {
+                        return Err("An entry of this list has a comma in it or a space at its edge, so it cannot be typed here. Change it in the file itself, or press esc and then d for the default.".to_string());
+                    }
+                    *new = like(old, new);
+                }
                 match now.get_mut(key.name) {
                     Some(Item::Value(old)) => {
                         // What stands around the value, such as a comment behind it, stays.
@@ -406,6 +418,120 @@ fn value_in(document: &DocumentMut, key: &str) -> Option<String> {
         }
         other => other.clone().decorated("", "").to_string(),
     })
+}
+
+/// Whether an entry is the same after it has been typed with commas around it.
+fn can_be_typed(entry: &Value) -> bool {
+    let text = entry.as_str();
+    text.is_some_and(|text| !text.is_empty() && text.trim() == text && !text.contains(','))
+}
+
+/// Two pieces of what stands between entries, with the comments of both.
+fn joined(before: &str, after: &str) -> String {
+    let before = match before.contains('#') {
+        true => before.trim_end(),
+        false => return after.to_string(),
+    };
+    let starts_a_line = after
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['\n', '\r']);
+    let between = if starts_a_line { "" } else { "\n" };
+    format!("{before}{between}{after}")
+}
+
+/// A comment behind an entry that went must not stand behind the one before it.
+fn on_its_own_line(gap: &str, line: Option<&str>) -> String {
+    let is_behind = gap.split('\n').next().is_some_and(|row| row.contains('#'));
+    match is_behind {
+        true => line.unwrap_or("\n").to_string() + gap.trim_start(),
+        false => gap.to_string(),
+    }
+}
+
+/// `new` laid out as `old`, with every comment of it. What stood before an entry goes along with
+/// it, and a comment behind an entry stays behind it.
+fn like(old: &Array, new: &Array) -> Array {
+    let raw = |text: Option<&toml_edit::RawString>, without: &str| {
+        let text = text.and_then(|text| text.as_str());
+        text.unwrap_or(without).to_string()
+    };
+    // What stands before each entry, and at last what stands behind them all.
+    let mut gaps: Vec<String> = Vec::new();
+    let mut behind = String::new();
+    for (at, entry) in old.iter().enumerate() {
+        let decor = entry.decor();
+        let before = raw(decor.prefix(), if at == 0 { "" } else { " " });
+        gaps.push(behind.clone() + &before);
+        behind = raw(decor.suffix(), "");
+    }
+    gaps.push(behind + &raw(Some(old.trailing()), ""));
+    let first = gaps[0].clone();
+    let is_plain = |gap: &str| gap.trim_matches([' ', '\t']).is_empty();
+    let second = gaps[1..old.len().max(1)].first();
+    let between = second.filter(|gap| is_plain(gap));
+    let between = between.cloned().unwrap_or(" ".to_string());
+    let lines = gaps[..old.len()]
+        .iter()
+        .find_map(|gap| gap.rsplit_once('\n'));
+    let line = lines.map(|(_, indent)| format!("\n{indent}"));
+
+    let (before, after): (Vec<&str>, Vec<&str>) = (
+        old.iter().filter_map(Value::as_str).collect(),
+        new.iter().filter_map(Value::as_str).collect(),
+    );
+    let mut list = Array::new();
+    // The comments of what went, for what comes next.
+    let mut kept = String::new();
+    let mut at = 0;
+    let mut is_replaced = false;
+    for (sign, text) in compared(&before, &after) {
+        let mut gap = match sign {
+            '-' => {
+                if gaps[at].contains('#') {
+                    kept = joined(&kept, &gaps[at]);
+                }
+                at += 1;
+                is_replaced = true;
+                continue;
+            }
+            '+' => {
+                let none = if list.is_empty() { "" } else { &between };
+                let new_line = line.as_deref();
+                // With an entry before this one, a comment behind that is about that one. In the
+                // place of an entry, this one takes its comment over.
+                if !std::mem::take(&mut is_replaced)
+                    && kept.is_empty()
+                    && let Some((behind, rest)) = gaps[at].split_once('\n')
+                    && behind.contains('#')
+                {
+                    kept = behind.to_string();
+                    gaps[at] = format!("\n{rest}");
+                }
+                joined(&kept, new_line.unwrap_or(none))
+            }
+            _ => {
+                at += 1;
+                if std::mem::take(&mut is_replaced) {
+                    gaps[at - 1] = on_its_own_line(&gaps[at - 1], line.as_deref());
+                }
+                if !list.is_empty() && at == 1 && is_plain(&gaps[0]) {
+                    gaps[0].clone_from(&between);
+                }
+                joined(&kept, &gaps[at - 1])
+            }
+        };
+        kept.clear();
+        if list.is_empty() && is_plain(&gap) && !first.contains('#') {
+            gap.clone_from(&first);
+        }
+        list.push_formatted(Value::from(text).decorated(gap, ""));
+    }
+    if is_replaced {
+        gaps[at] = on_its_own_line(&gaps[at], line.as_deref());
+    }
+    list.set_trailing(joined(&kept, &gaps[at]));
+    list.set_trailing_comma(old.trailing_comma() && !list.is_empty());
+    list
 }
 
 fn value_of(form: Form, typed: &str) -> Result<Value, String> {
@@ -629,5 +755,97 @@ mod tests {
         assert_eq!(new.write(), Ok(None));
         let mode = fs::metadata(&new.file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// The text of the file after `exclude` has become `typed`.
+    fn excluding(text: &str, typed: &str) -> String {
+        let (_tmp, mut draft) = draft(Scope::Project, Some(text));
+        draft.set(key(&draft, "exclude"), Some(typed)).unwrap();
+        assert_eq!(draft.value("exclude").as_deref(), Some(typed));
+        draft.write().unwrap();
+        fs::read_to_string(&draft.file).unwrap()
+    }
+
+    const LONG: &str = "exclude = [\n    # Made by the build\n    \"a\",\n    \"b\", # why b\n    # Others\n    \"c\", # why c\n]\nstrings = true\n";
+
+    #[test]
+    fn comments_in_a_list_stay_with_their_entries() {
+        let changed = |from: &str, to: &str| LONG.replacen(from, to, 1);
+        assert_eq!(excluding(LONG, "a, b, c"), LONG);
+        assert_eq!(
+            excluding(LONG, "a, b, c, d"),
+            changed("# why c\n", "# why c\n    \"d\",\n")
+        );
+        assert_eq!(
+            excluding(LONG, "a, b, d, c"),
+            changed("# why b\n", "# why b\n    \"d\",\n")
+        );
+        assert_eq!(
+            excluding(LONG, "a, b2, c"),
+            changed("\"b\", # why b", "\"b2\", # why b")
+        );
+        // The comment of what goes stays, as with a whole setting.
+        assert_eq!(excluding(LONG, "b, c"), changed("    \"a\",\n", ""));
+        assert_eq!(
+            excluding(LONG, "a, c"),
+            changed("    \"b\", # why b\n", "    # why b\n")
+        );
+        for typed in ["", "x", "c", "c, b, a", "x, a, y, c, z"] {
+            let (_tmp, mut draft) = draft(Scope::Project, Some(LONG));
+            draft.set(key(&draft, "exclude"), Some(typed)).unwrap();
+            assert_eq!(draft.value("exclude").as_deref(), Some(typed));
+            let text = draft.now.to_string();
+            for comment in ["# Made by", "# why b", "# Others", "# why c", "strings"] {
+                assert_eq!(text.matches(comment).count(), 1, "{typed}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_on_one_line_stays_on_it() {
+        let text = "exclude = [\"a\", \"b\"] # both\n";
+        assert_eq!(
+            excluding(text, "a, b, c"),
+            "exclude = [\"a\", \"b\", \"c\"] # both\n"
+        );
+        assert_eq!(excluding(text, "b"), "exclude = [\"b\"] # both\n");
+        assert_eq!(excluding(text, "a"), "exclude = [\"a\"] # both\n");
+        assert_eq!(excluding(text, "c, a"), "exclude = [\"c\", \"a\"] # both\n");
+        assert_eq!(
+            excluding("exclude = [\n  \"a\" # why\n]\n", "a, b"),
+            "exclude = [\n  \"a\", # why\n  \"b\"\n]\n"
+        );
+        assert_eq!(
+            excluding(&LONG.replace('\n', "\r\n"), "a, b, c, d"),
+            LONG.replacen("# why c\n", "# why c\n    \"d\",\n", 1)
+                .replace('\n', "\r\n")
+        );
+        // Twice before it is written.
+        let (_tmp, mut draft) = draft(Scope::Project, Some(text));
+        draft.set(key(&draft, "exclude"), Some("x, y")).unwrap();
+        draft.set(key(&draft, "exclude"), Some("x, y, z")).unwrap();
+        assert_eq!(
+            draft.now.to_string(),
+            "exclude = [\"x\", \"y\", \"z\"] # both\n"
+        );
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_typed_is_not_changed() {
+        for entry in ["a,b.py", " a"] {
+            let text = format!("exclude = [\"{entry}\", \"c\"]\n");
+            let (_tmp, mut draft) = draft(Scope::Project, Some(&text));
+            let shown = draft.value("exclude").unwrap();
+            let error = draft
+                .set(key(&draft, "exclude"), Some(&format!("{shown}, d")))
+                .unwrap_err();
+            assert!(error.contains("in the file itself"), "{error}");
+            assert!(!draft.has_changes());
+            // Without a change nothing is lost, and it can still go as a whole.
+            draft.set(key(&draft, "exclude"), Some(&shown)).unwrap();
+            assert!(!draft.has_changes());
+            draft.set(key(&draft, "exclude"), None).unwrap();
+            assert_eq!(draft.value("exclude"), None);
+        }
     }
 }

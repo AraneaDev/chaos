@@ -563,3 +563,40 @@ fn without_a_terminal_it_says_what_to_use() {
         "{text}"
     );
 }
+
+/// It is not among the files that are audited, and still named.
+#[test]
+fn a_file_that_cannot_be_read_as_code_is_named_with_its_reason() {
+    let project = Project::priced();
+    project.write("broken.py", "def total(:\n");
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("A");
+    app.wait_for(0, "AUDIT 2 FILES?");
+    app.press("y");
+    let seen = app.wait_for(0, "could not be audited");
+    app.press("\x1b[F");
+    app.wait_for(seen, "WHY IT FAILED");
+    app.wait_for(seen, "broken.py");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// The app can wait until it is repaired.
+#[test]
+fn a_broken_settings_file_is_on_the_screen() {
+    let project = Project::priced();
+    let file = project.base().join("cfg/chaos/config.toml");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{good}\nnode = \n")).unwrap();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "config.toml");
+    app.wait_for(0, "press r");
+    app.press("r");
+    std::fs::write(&file, good).unwrap();
+    let seen = app.output().len();
+    app.press("r");
+    app.wait_for(seen, "price.py");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}

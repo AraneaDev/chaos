@@ -46,6 +46,11 @@ pub fn draw(state: &State, c: &mut Canvas) {
     };
     search(state, c, &[(files, QUIET), (last, QUIET)]);
     if let Some(error) = &listing.error {
+        if listing.is_refused {
+            let next = "Nothing is read or tested until they can. Repair the file and press r.";
+            let lines = [error.clone(), next.into()];
+            return text(c, 3, "Your settings cannot be read", &lines);
+        }
         return text(
             c,
             3,

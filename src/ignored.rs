@@ -484,7 +484,7 @@ pub fn ignore(
     reason: Option<&str>,
     user: &UserSettings,
 ) -> Result<IgnoreReport, AuditError> {
-    ignore_seen(id, numbers, reason, &|_| true, user)
+    ignore_seen(id, numbers, reason, &|_, _| true, user)
 }
 
 /// The same, but writes nothing when it would take away a reason that nobody has seen. That is
@@ -493,7 +493,7 @@ pub(crate) fn ignore_seen(
     id: &RunId,
     numbers: &[u32],
     reason: Option<&str>,
-    is_seen: &dyn Fn(&str) -> bool,
+    is_seen: &dyn Fn(u32, &str) -> bool,
     user: &UserSettings,
 ) -> Result<IgnoreReport, AuditError> {
     let reason = reason.map(checked_reason).transpose()?;
@@ -577,7 +577,7 @@ fn other_reasons(
     numbers: &[u32],
     reason: Option<&str>,
     ignored: &Ignored,
-    is_seen: &dyn Fn(&str) -> bool,
+    is_seen: &dyn Fn(u32, &str) -> bool,
 ) -> Vec<(u32, String)> {
     let mutants = run.mutants.iter().filter(|m| numbers.contains(&m.number));
     let entries = mutants.filter_map(|m| {
@@ -586,7 +586,7 @@ fn other_reasons(
         Some((m.number, entry.reason.clone()))
     });
     entries
-        .filter(|(_, there)| Some(there.as_str()) != reason && !is_seen(there))
+        .filter(|(at, there)| Some(there.as_str()) != reason && !is_seen(*at, there))
         .collect()
 }
 

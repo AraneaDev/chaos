@@ -120,6 +120,7 @@ fn steps(view: &ConnectView, c: &mut Canvas, area: Rect) {
             Step::Now if matches!(view.phase, Phase::Asks(_)) => ("▸", ACCENT, "your answer"),
             Step::Now => ("▸", ACCENT, "working"),
             Step::Yes => ("●", GOOD, "you said yes"),
+            Step::NotDone => ("✕", WRONG, "not done"),
             Step::No => ("-", QUIET, "you said no"),
             Step::NoQuestion => ("●", QUIET, "nothing to ask"),
             Step::Passed => ("-", QUIET, "not asked"),
@@ -198,6 +199,12 @@ fn transcript(view: &ConnectView, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
     let (x, end) = (area.x + 2, area.right() - 2);
     c.put(x, area.y + 1, end, "WHAT SETUP SAYS", TITLE);
+    if view.lines.is_empty() && matches!(view.phase, Phase::Works) {
+        let text = "Looks which clients are here. Claude Code can take a while to answer.";
+        for (y, line) in (area.y + 3..area.bottom() - 1).zip(shown(text).wrap(end - x)) {
+            c.put(x, y, end, line, QUIET);
+        }
+    }
     // What is moved in is text for a file, or a command.
     let lines: Vec<(bool, Shown)> = view
         .lines

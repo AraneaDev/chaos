@@ -428,7 +428,7 @@ fn only_what_is_ignored_comes_back() {
         run: run_of(2),
         numbers: vec![25],
         reason: None,
-        seen: vec!["The price list is only read by people.".into()],
+        seen: vec![(25, "The price list is only read by people.".into())],
     };
     assert_eq!(
         press(&mut state, KeyCode::Char('y')),
@@ -883,7 +883,7 @@ fn a_reason_that_was_not_on_the_screen_is_asked_about_first() {
         panic!("{actions:?}");
     };
     assert_eq!(reason.as_deref(), Some("Mine"));
-    assert_eq!(seen[..], ["Theirs".into()]);
+    assert_eq!(seen[..], [(number, "Theirs".into())]);
 }
 
 #[test]

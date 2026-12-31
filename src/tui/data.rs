@@ -31,6 +31,8 @@ pub struct Listing {
     pub is_early: bool,
     /// Why there is no list.
     pub error: Option<Shown>,
+    /// That error is about the settings of the user.
+    pub is_refused: bool,
 }
 
 #[derive(Debug, Clone)]

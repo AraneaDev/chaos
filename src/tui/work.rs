@@ -10,8 +10,10 @@ use crate::audit::{AuditError, AuditRequest, audit};
 use crate::cli::user_with_host;
 use crate::config::UserSettings;
 use crate::config::edit::{Draft, Scope};
+use crate::host::HostCheck;
 use crate::ignored::{IgnoreReport, IgnoredError, ignore_seen};
 use crate::mcp::panic_message;
+use crate::project::Language;
 use crate::report::{Report, name};
 use crate::runs::{self, RunId};
 use crate::schedule::{Failure, Progress};
@@ -46,8 +48,8 @@ pub enum Order {
         run: RunId,
         numbers: Vec<u32>,
         reason: Option<String>,
-        /// The reasons that were on the screen. Another one is not taken away.
-        seen: Vec<Shown>,
+        /// The reasons that were on the screen, each with its change. Another one is not taken away.
+        seen: Vec<(u32, Shown)>,
     },
     ReadSettings,
     Write(Box<Draft>),
@@ -76,6 +78,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 struct Shop {
     folder: PathBuf,
     user: Arc<UserSettings>,
+    /// Why the settings of the user cannot be read. Until they can, nothing is read or tested.
+    refused: Option<String>,
     events: Sender<Event>,
     /// Ends the reading that is still going on when the app ends.
     end: CancellationToken,
@@ -148,6 +152,21 @@ impl Write for ToScreen {
             let _ = self.events.send(Event::Setup(Setup::Says(text)));
         }
         Ok(())
+    }
+}
+
+/// For as long as the settings of the user cannot be read.
+fn nothing_allowed() -> UserSettings {
+    UserSettings {
+        allowed_folders: Vec::new(),
+        allow_project_commands: false,
+        languages_off: vec![
+            Language::Python,
+            Language::TypeScript,
+            Language::Php,
+            Language::Rust,
+        ],
+        host: HostCheck::default(),
     }
 }
 
@@ -254,7 +273,7 @@ fn ignored(report: &IgnoreReport) -> (Shown, Vec<Shown>) {
 impl Work {
     pub fn start(
         folder: PathBuf,
-        user: UserSettings,
+        user: Result<UserSettings, String>,
         events: Sender<Event>,
     ) -> Result<Work, String> {
         let (orders, inbox) = unbounded_channel();
@@ -262,9 +281,14 @@ impl Work {
             .enable_all()
             .build()
             .map_err(|error| format!("cannot start the runtime: {error}"))?;
+        let (user, refused) = match user {
+            Ok(user) => (user, None),
+            Err(error) => (nothing_allowed(), Some(error)),
+        };
         let shop = Shop {
             folder,
             user: Arc::new(user),
+            refused,
             events,
             end: CancellationToken::new(),
             memory: Arc::default(),
@@ -342,7 +366,7 @@ impl Shop {
                     let lost =
                         Err("This stopped unexpectedly. Press r to see what was written.".into());
                     self.read(Event::Ignored(lost), move |user| {
-                        let is_seen = |reason: &str| seen.contains(&shown(reason));
+                        let is_seen = |at: u32, reason: &str| seen.contains(&(at, shown(reason)));
                         match ignore_seen(&run, &numbers, reason.as_deref(), &is_seen, user) {
                             Ok(report) => Event::Ignored(Ok(ignored(&report))),
                             Err(AuditError::Ignored(IgnoredError::OtherReasons(others))) => {
@@ -372,12 +396,24 @@ impl Shop {
                         Event::Written(scope, result.map(|copy| (draft, copy)))
                     });
                 }
-                Some(Order::Reload) => {
+                Some(Order::Read) if self.refused.is_none() => self.list(),
+                Some(Order::Read | Order::Reload) => {
                     // An audit that runs keeps the settings it began with.
-                    if let Ok(Ok(user)) = tokio::task::spawn_blocking(user_with_host).await {
-                        self.user = Arc::new(user);
+                    match tokio::task::spawn_blocking(user_with_host).await {
+                        Ok(Ok(user)) => (self.user, self.refused) = (Arc::new(user), None),
+                        Ok(Err(error)) if self.refused.is_some() => self.refused = Some(error),
+                        _ => {}
                     }
-                    self.list();
+                    match &self.refused {
+                        None => self.list(),
+                        Some(error) => {
+                            let _ = self.events.send(Event::Listed(Listing {
+                                error: Some(shown(error)),
+                                is_refused: true,
+                                ..Listing::default()
+                            }));
+                        }
+                    }
                 }
                 Some(Order::Check) => {
                     let lost = vec!["The check stopped unexpectedly.".into()];
@@ -451,7 +487,6 @@ impl Shop {
                         Ok(Ended::Verified(Box::new(report)))
                     })
                 }
-                Some(Order::Read) => self.list(),
                 Some(Order::Refresh(files)) => self.refresh(Some(files)),
                 Some(Order::Open(run)) => {
                     let lost = Err("Reading this run stopped unexpectedly.".into());
@@ -515,7 +550,7 @@ impl Shop {
         *job = Some(Running { stop, end });
     }
 
-    /// The files first, then what their runs say, and at last which have nothing to change.
+    /// Setup, which asks its questions on the screen.
     fn set_up(&self) -> Connecting {
         let (answers, inbox) = std::sync::mpsc::channel();
         let events = self.events.clone();
@@ -546,6 +581,7 @@ impl Shop {
         Connecting { answers, end }
     }
 
+    /// The files first, then what their runs say, and at last which have nothing to change.
     fn list(&self) {
         let (folder, end) = (self.folder.clone(), self.end.clone());
         let (memory, events) = (Arc::clone(&self.memory), self.events.clone());

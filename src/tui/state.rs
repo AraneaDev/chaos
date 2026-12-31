@@ -210,8 +210,8 @@ pub struct Asking {
     pub changes: Vec<ChangeRow>,
     /// The reason that is being typed.
     pub reason: Field,
-    /// The reasons they are ignored for.
-    pub reasons: Vec<Shown>,
+    /// The reasons they are ignored for, by number.
+    pub reasons: BTreeMap<u32, Shown>,
     /// The reasons that something else has written for some of them, by number.
     pub others: BTreeMap<u32, Shown>,
     /// Why it did not work.
@@ -1156,7 +1156,7 @@ impl State {
         let detail = self.open_detail()?;
         let run = self.row_of(&open.file)?.known.as_ref()?.run.clone();
         let mut changes: Vec<ChangeRow> = Vec::new();
-        let mut reasons: Vec<Shown> = Vec::new();
+        let mut reasons: BTreeMap<u32, Shown> = BTreeMap::new();
         for (at, place) in detail
             .places
             .iter()
@@ -1172,8 +1172,8 @@ impl State {
                 };
                 if is_chosen {
                     changes.push(change.clone());
-                    if place.kind == Kind::Ignored && !reasons.contains(&place.words[0]) {
-                        reasons.push(place.words[0].clone());
+                    if place.kind == Kind::Ignored {
+                        reasons.insert(change.number, place.words[0].clone());
                     }
                 }
             }
@@ -1469,7 +1469,8 @@ impl Asking {
     fn scroll(&mut self, code: KeyCode) {
         let by = moved(code).unwrap_or(0);
         // The reasons take rows too. How many is known where they are drawn.
-        let rows = self.others.values().map(|reason| 1 + reason.width() / 20);
+        let reasons = self.reasons.values().chain(self.others.values());
+        let rows = reasons.map(|reason| 1 + reason.width() / 20);
         let rows = self.changes.len() + usize::from(rows.sum::<u16>());
         self.scrolled = stepped(self.scrolled, by, rows);
     }
@@ -1481,8 +1482,8 @@ impl Asking {
             run: self.run.clone(),
             numbers: self.changes.iter().map(|change| change.number).collect(),
             reason,
-            seen: (self.reasons.iter().chain(self.others.values()))
-                .cloned()
+            seen: (self.reasons.iter().chain(&self.others))
+                .map(|(number, reason)| (*number, reason.clone()))
                 .collect(),
         })
     }

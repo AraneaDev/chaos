@@ -50,10 +50,7 @@ pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
             folder.display()
         ));
     }
-    let user = match user_with_host() {
-        Ok(user) => user,
-        Err(error) => return fail(&error),
-    };
+    let user = user_with_host();
     let folder = match std::env::current_dir().and_then(|folder| folder.canonicalize()) {
         Ok(folder) => folder,
         Err(error) => return fail(&format!("cannot find the current folder: {error}")),
