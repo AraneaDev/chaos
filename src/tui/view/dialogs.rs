@@ -1,13 +1,15 @@
 //! Questions on top of the screen.
 
-use super::super::canvas::{BOLD, Canvas, Ink, KEY, QUIET, TEXT, WRONG, quiet};
+use super::super::canvas::{BOLD, Canvas, Ink, KEY, LOOK, QUIET, TEXT, WRONG, quiet};
 use super::super::input::Field;
-use super::super::look::Ground;
+use super::super::look::{Ground, Role};
 use super::super::options::{Options, ROWS};
+use super::super::settings::is_guarded;
 use super::super::state::{Asking, Dialog};
 use super::super::text::{Shown, many, shown};
 use super::file::change_text;
 use super::{Hint, dialog};
+use crate::config::edit::Draft;
 use ratatui::layout::Rect;
 
 /// Draws it and says which keys answer it.
@@ -34,6 +36,12 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
             let title = format!("AUDIT {}?", many(files.len(), "file").to_uppercase());
             question(c, shown(title), &lines)
         }
+        Dialog::Unwritten { .. } => question(
+            c,
+            "LEAVE WITHOUT WRITING?".into(),
+            &["The changes you made to the settings are lost then. Press n, and then w to write them.".into()],
+        ),
+        Dialog::Write(draft) => write_box(c, draft),
         Dialog::Options(name, options) => options_box(c, name, options),
         Dialog::Ignore(asking) => {
             let at = changes(c, asking, "IGNORE", 5);
@@ -176,6 +184,55 @@ fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> &'static [Hin
         c.put(at.x, y, at.right(), line, ink);
     }
     &[("enter", "start"), ("↑↓", "move"), ("esc", "cancel")]
+}
+
+/// The file and the lines that will change in it.
+fn write_box(c: &mut Canvas, draft: &Draft) -> &'static [Hint] {
+    const MOST: usize = 6;
+    let lines = draft.lines();
+    let changed: Vec<_> = lines.iter().filter(|(sign, _)| *sign != ' ').collect();
+    let listed = changed.len().min(MOST) as u16 + u16::from(changed.len() > MOST);
+    let warning: &[&str] = match is_guarded(draft) {
+        true => &["This changes what Chaos may copy and run here, for every project."],
+        false => &[],
+    };
+    let rows = listed + warning.len() as u16;
+    let at = dialog(c, 76, rows + 9, "WRITE THIS FILE?".into(), "");
+    let file = shown(draft.file.to_string_lossy());
+    c.put(at.x, at.y, at.right(), file.cut_path(at.width), BOLD);
+    let mut y = at.y + 2;
+    for (sign, line) in changed.iter().take(MOST) {
+        let (ground, ink) = changed_line(*sign);
+        c.fill(Rect::new(at.x, y, at.width, 1), ground);
+        let line = shown(format!("{sign} {line}"));
+        c.put(at.x, y, at.right(), line, ink);
+        y += 1;
+    }
+    if changed.len() > MOST {
+        let more = shown(format!("and {} more", many(changed.len() - MOST, "line")));
+        c.put(at.x, y, at.right(), more, QUIET);
+        y += 1;
+    }
+    for line in warning {
+        c.put(at.x, y, at.right(), *line, LOOK);
+        y += 1;
+    }
+    c.put(
+        at.x,
+        y + 1,
+        at.right(),
+        "The rest of the file stays as it is.",
+        QUIET,
+    );
+    c.put(at.x, y + 2, at.right(), "y  yes     n  no", QUIET);
+    &[("y", "yes"), ("n", "no")]
+}
+
+fn changed_line(sign: char) -> (Ground, Ink) {
+    match sign {
+        '-' => (Ground::Removed, Ink(Role::RemovedText, false)),
+        _ => (Ground::Added, Ink(Role::AddedText, false)),
+    }
 }
 
 fn question(c: &mut Canvas, title: Shown, lines: &[Shown]) -> &'static [Hint] {

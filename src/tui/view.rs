@@ -6,6 +6,7 @@ mod file;
 mod files;
 mod help;
 mod progress;
+mod settings;
 
 use super::canvas::{ACCENT, BOLD, Canvas, Ink, KEY, QUIET, TEXT, TITLE, WRONG};
 use super::kit::colours::marks;
@@ -32,6 +33,7 @@ fn screen(state: &State, c: &mut Canvas) {
         return too_small(c);
     }
     let hints: &[Hint] = match &state.open {
+        _ if state.settings.is_some() => settings::draw(state, c),
         _ if state.shows_job => progress::draw(state, c),
         Some(view) => {
             file::draw(state, view, c);
@@ -56,7 +58,7 @@ fn screen(state: &State, c: &mut Canvas) {
                     ("A", "audit all"),
                     ("v", "verify"),
                     ("/", "search"),
-                    ("tab", "folders"),
+                    ("s", "settings"),
                 ],
             }
         }

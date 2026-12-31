@@ -6,16 +6,16 @@
             ▌  pgup pgdn  one page
             ▌  home end   first and last
             ▌  tab        next part of the screen
-            ▌  enter      open
+            ▌  enter      open, or change
             ▌  esc        back, or close
             ▌  /          search
             ▌
             ▌  APP
+            ▌  s          settings
             ▌  p          progress of the audit
             ▌  r          read the results again
             ▌  t          dark or light
             ▌  ?          this help
-            ▌  q          quit
             ▌
             ▌  With an audit running, q asks first. ctrl+c stops
             ▌  it, cleans up and quits.

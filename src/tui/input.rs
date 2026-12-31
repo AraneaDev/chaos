@@ -13,7 +13,6 @@ pub struct Field {
 }
 
 impl Field {
-    #[allow(dead_code)]
     pub fn of(text: &str) -> Field {
         Field {
             text: text.to_string(),

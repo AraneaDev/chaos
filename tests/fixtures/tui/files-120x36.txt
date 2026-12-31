@@ -33,4 +33,4 @@
                          No test notices what happens exactly on this limit.
 
 
-↑↓ move   enter open   a audit   A audit all   v verify   / search   tab folders                         ? help   q quit
+↑↓ move   enter open   a audit   A audit all   v verify   / search   s settings                          ? help   q quit

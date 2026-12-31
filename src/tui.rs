@@ -11,6 +11,7 @@ mod look;
 mod options;
 #[cfg(test)]
 mod samples;
+mod settings;
 mod state;
 mod term;
 mod text;

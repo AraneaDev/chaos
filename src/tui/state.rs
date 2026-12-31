@@ -6,8 +6,10 @@ use super::input::Field;
 use super::job::{Checked, Ended, Job, News, Part, Phase, Task, Wishes, checked, verified};
 use super::look::Look;
 use super::options::Options;
+use super::settings::{Asks, Read, SettingsView};
 use super::text::Shown;
 use super::work::Order;
+use crate::config::edit::{Draft, Scope};
 use crate::runs::RunId;
 use crate::triage::MAX_FILES;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -34,6 +36,10 @@ pub enum Event {
         done: usize,
         total: usize,
     },
+    /// The settings of the project and of the user.
+    Settings(Box<[Read; 2]>),
+    /// Where the copy of the old file is, when there is one, or why nothing was written.
+    Written(Scope, Result<(Box<Draft>, Option<PathBuf>), Shown>),
     /// Of one of several files.
     News(News),
     /// What was asked with `Order::Ignore`: what to say of it, or why it did not work.
@@ -119,6 +125,12 @@ pub enum Dialog {
     AuditAll(Vec<PathBuf>, usize),
     /// How to audit this file.
     Options(Shown, Options),
+    /// Leave the settings, or the app, with changes that are not written.
+    Unwritten {
+        quits: bool,
+    },
+    /// Write settings that decide what may run.
+    Write(Box<Draft>),
 }
 
 /// The changes of a run that are about to be ignored or brought back.
@@ -150,6 +162,8 @@ pub struct State {
     pub listing: Option<Listing>,
     pub files: FilesView,
     pub open: Option<FileView>,
+    /// When they are open, they have the screen.
+    pub settings: Option<SettingsView>,
     /// The one that runs, or the last one.
     pub job: Option<Job>,
     /// Whether the job has the screen.
@@ -184,6 +198,7 @@ impl State {
                 is_searching: false,
             },
             open: None,
+            settings: None,
             job: None,
             shows_job: false,
             dialog: None,
@@ -308,10 +323,16 @@ impl State {
                 if let Some(Dialog::Ignore(asking)) = &mut self.dialog {
                     asking.reason.insert(&text);
                 }
+                if let (Some(settings), None) = (&mut self.settings, &self.dialog) {
+                    settings.insert(&text);
+                }
                 if let Some(Dialog::Options(_, options)) = &mut self.dialog {
                     options.insert(&text);
                 }
-                let is_open = self.open.is_some() || self.shows_job || self.help.is_some();
+                let is_open = self.open.is_some()
+                    || self.settings.is_some()
+                    || self.shows_job
+                    || self.help.is_some();
                 if self.files.is_searching && !is_open && self.dialog.is_none() {
                     self.files.search.insert(&text);
                     self.files.row = 0;
@@ -338,6 +359,13 @@ impl State {
                 }
                 Vec::new()
             }
+            Event::Settings(files) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.files = Some(*files);
+                }
+                Vec::new()
+            }
+            Event::Written(scope, result) => self.written(scope, result),
             Event::Ended(ended) => self.ended(ended),
             Event::News(news) => {
                 let now = self.now;
@@ -511,7 +539,7 @@ impl State {
         if let Some(code) = self.leaving {
             return vec![Action::Leave(code)];
         }
-        if self.shows_job && opens {
+        if self.shows_job && opens && self.settings.is_none() {
             // The result is worth more than a full bar.
             self.shows_job = false;
             let is_open = self.open.as_ref().is_some_and(|open| open.file == file);
@@ -574,13 +602,38 @@ impl State {
             }
             return Vec::new();
         }
-        if self.open.is_none() && !self.shows_job && self.files.is_searching {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.typing.is_some())
+        {
+            return self.settings_key(key);
+        }
+        let is_list = self.open.is_none() && !self.shows_job && self.settings.is_none();
+        if is_list && self.files.is_searching {
             self.search_key(key);
             return Vec::new();
         }
         match key.code {
-            KeyCode::Char('q') if self.is_busy() => self.dialog = Some(Dialog::StopAndQuit),
-            KeyCode::Char('q') => return vec![Action::Leave(0)],
+            KeyCode::Char('q') => return self.quit(),
+            KeyCode::Char('r') if self.settings.is_some() => {
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(SettingsView::has_changes)
+                {
+                    self.say("There are changes that are not written. Press z first to undo them.");
+                } else {
+                    self.say("The settings are read again.");
+                    return vec![Action::Order(Order::ReadSettings)];
+                }
+            }
+            _ if self.settings.is_some() => return self.settings_key(key),
+            KeyCode::Char('s') => {
+                self.settings = Some(SettingsView::default());
+                self.shows_job = false;
+                return vec![Action::Order(Order::ReadSettings)];
+            }
             KeyCode::Char('a') => return self.audit(Wishes::default()),
             KeyCode::Char('v') => return self.verify(),
             KeyCode::Char('A') => self.ask_for_all(),
@@ -652,6 +705,20 @@ impl State {
                 }
             },
             _ if is_control => Vec::new(),
+            Dialog::Unwritten { quits } if key.code == KeyCode::Char('y') => {
+                let quits = *quits;
+                self.dialog = None;
+                self.settings = None;
+                match quits {
+                    true => self.quit(),
+                    false => Vec::new(),
+                }
+            }
+            Dialog::Write(draft) if key.code == KeyCode::Char('y') => {
+                let draft = draft.clone();
+                self.dialog = None;
+                self.write(draft)
+            }
             Dialog::BringBack(asking) if key.code == KeyCode::Char('y') => vec![asking.send(None)],
             Dialog::StopAndQuit if key.code == KeyCode::Char('y') => self.leave(0),
             Dialog::AuditAll(files, _) if key.code == KeyCode::Char('y') => {
@@ -669,6 +736,74 @@ impl State {
                 Vec::new()
             }
         }
+    }
+
+    /// Asks first when something would be lost.
+    fn quit(&mut self) -> Vec<Action> {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(SettingsView::has_changes)
+        {
+            self.dialog = Some(Dialog::Unwritten { quits: true });
+        } else if self.is_busy() {
+            self.dialog = Some(Dialog::StopAndQuit);
+        } else {
+            return vec![Action::Leave(0)];
+        }
+        Vec::new()
+    }
+
+    fn write(&mut self, draft: Box<Draft>) -> Vec<Action> {
+        if let Some(settings) = &mut self.settings {
+            settings.is_sent = true;
+        }
+        vec![Action::Order(Order::Write(draft))]
+    }
+
+    fn written(
+        &mut self,
+        scope: Scope,
+        result: Result<(Box<Draft>, Option<PathBuf>), Shown>,
+    ) -> Vec<Action> {
+        let result = result.map(|(draft, copy)| {
+            let mut says = format!("{} is written.", draft.file.display());
+            if let Some(copy) = copy {
+                says += &format!(" The old one is kept as {}.", copy.display());
+            }
+            self.say(super::text::shown(says));
+            *draft
+        });
+        let is_written = result.is_ok();
+        match (&mut self.settings, result) {
+            (Some(settings), result) => settings.written(scope, result),
+            (None, Err(error)) => self.say_wrong(error),
+            _ => {}
+        }
+        match is_written && scope == Scope::User {
+            // What may run has changed for all that follows, and so may the list.
+            true => {
+                self.is_reading = true;
+                vec![Action::Order(Order::Reload)]
+            }
+            false => Vec::new(),
+        }
+    }
+
+    fn settings_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(settings) = &mut self.settings else {
+            return Vec::new();
+        };
+        match settings.key(key, moved(key.code)) {
+            Asks::Nothing => {}
+            Asks::Say(text) => self.say(text),
+            Asks::Close if settings.has_changes() => {
+                self.dialog = Some(Dialog::Unwritten { quits: false });
+            }
+            Asks::Close => self.settings = None,
+            Asks::Write(draft) => self.dialog = Some(Dialog::Write(draft)),
+        }
+        Vec::new()
     }
 
     /// The changes that `i` or `u` is about: those that are chosen, or else the one here.

@@ -296,3 +296,21 @@ fn place_of_note(text: &'static str) -> Place {
         words: vec![text.into()],
     }
 }
+
+/// With the settings open, of files in a folder that goes with the first value.
+pub fn with_settings() -> (tempfile::TempDir, State) {
+    use crate::config::edit::{Draft, Scope};
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().canonicalize().unwrap();
+    let text = "# Tests that need the shop\nexclude = [\"build\", \"docs\"]\nrunner = \"phpunit\"\n\n# CI is slow\ntime_limit = 900\n";
+    std::fs::write(folder.join("chaos.toml"), text).unwrap();
+    let read = |scope, name| Draft::read_at(scope, &folder.join(name), &folder).map_err(shown);
+    let files = [
+        read(Scope::Project, "chaos.toml"),
+        read(Scope::User, "config.toml"),
+    ];
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('s'));
+    state.update(Event::Settings(Box::new(files)));
+    (tmp, state)
+}

@@ -343,6 +343,30 @@ fn the_app_ends_when_its_terminal_is_gone() {
 }
 
 #[test]
+fn a_setting_is_written_only_after_a_yes() {
+    let project = Project::priced();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("s");
+    app.wait_for(0, "mutations_off");
+    app.press("jj\r");
+    app.wait_for(0, "not written yet");
+    let file = project.repo.join("chaos.toml");
+    let before = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(!before.contains("strings"), "{before}");
+    app.press("w");
+    app.wait_for(0, "WRITE THIS FILE?");
+    let still = std::fs::read_to_string(&file).unwrap_or_default();
+    assert_eq!(still, before);
+    app.press("y");
+    app.wait_for(0, "is written.");
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(after, before + "strings = true\n");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+#[test]
 fn leaving_during_an_audit_deletes_the_copy() {
     for by_key in [true, false] {
         let project = Project::priced();

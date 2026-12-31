@@ -12,7 +12,7 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("pgup pgdn", "one page"),
             ("home end", "first and last"),
             ("tab", "next part of the screen"),
-            ("enter", "open"),
+            ("enter", "open, or change"),
             ("esc", "back, or close"),
             ("/", "search"),
         ],
@@ -20,6 +20,7 @@ const LEFT: &[(&str, &[Hint])] = &[
     (
         "APP",
         &[
+            ("s", "settings"),
             ("p", "progress of the audit"),
             ("r", "read the results again"),
             ("t", "dark or light"),
@@ -48,6 +49,14 @@ const RIGHT: &[(&str, &[Hint])] = &[
             ("i", "ignore, with a reason"),
             ("u", "bring it back"),
             ("space", "choose more than one"),
+        ],
+    ),
+    (
+        "SETTINGS",
+        &[
+            ("d", "back to the default"),
+            ("w", "write the file"),
+            ("z", "undo what is not written"),
         ],
     ),
 ];

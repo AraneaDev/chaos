@@ -11,6 +11,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod edit;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub exclude: Vec<String>,
@@ -149,15 +151,25 @@ fn check_relative(file: &Path, key: &'static str, entries: &[String]) -> Result<
 /// Reads `chaos.toml` in the project root. No file means the defaults.
 pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
     let file = project_root.join("chaos.toml");
+    match project_text(project_root, &file)? {
+        Some(text) => check_text(&file, &text),
+        None => Ok(Settings::default()),
+    }
+}
+
+fn project_text(project_root: &Path, file: &Path) -> Result<Option<String>, SetupError> {
     let root = project_root
         .canonicalize()
         .map_err(|source| SetupError::ReadFile {
             file: project_root.to_path_buf(),
             source,
         })?;
-    let Some(text) = read_optional(&file, Some(&root))? else {
-        return Ok(Settings::default());
-    };
+    read_optional(file, Some(&root))
+}
+
+/// The settings that this text of a `chaos.toml` gives. `file` is only for the messages.
+pub fn check_text(file: &Path, text: &str) -> Result<Settings, SetupError> {
+    let file = file.to_path_buf();
     let table: toml::Table = text
         .parse()
         .map_err(|e: toml::de::Error| bad_file(&file, &e))?;
@@ -169,7 +181,7 @@ pub fn load_settings(project_root: &Path) -> Result<Settings, SetupError> {
             });
         }
     }
-    let raw: RawSettings = toml::from_str(&text).map_err(|e| bad_file(&file, &e))?;
+    let raw: RawSettings = toml::from_str(text).map_err(|e| bad_file(&file, &e))?;
     let mut settings = Settings {
         exclude: raw.exclude.unwrap_or_default(),
         ..Settings::default()
@@ -428,10 +440,20 @@ fn load_user_program_at(
     key: &'static str,
     entry: impl FnOnce(RawUserSettings) -> Option<String>,
 ) -> Result<Option<PathBuf>, SetupError> {
-    let Some(text) = read_optional(file, None)? else {
-        return Ok(None);
-    };
-    let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
+    match read_optional(file, None)? {
+        Some(text) => program_of(file, &text, home, key, entry),
+        None => Ok(None),
+    }
+}
+
+fn program_of(
+    file: &Path,
+    text: &str,
+    home: Option<&Path>,
+    key: &'static str,
+    entry: impl FnOnce(RawUserSettings) -> Option<String>,
+) -> Result<Option<PathBuf>, SetupError> {
+    let raw: RawUserSettings = toml::from_str(text).map_err(|e| bad_file(file, &e))?;
     let Some(entry) = entry(raw) else {
         return Ok(None);
     };
@@ -488,10 +510,21 @@ fn load_user_settings_with(
     home: Option<&Path>,
     lookup: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<UserSettings, SetupError> {
-    let Some(text) = read_optional(file, None)? else {
-        return default_user_settings(working_dir, home, lookup);
-    };
-    let raw: RawUserSettings = toml::from_str(&text).map_err(|e| bad_file(file, &e))?;
+    match read_optional(file, None)? {
+        Some(text) => user_settings_of(working_dir, file, &text, home, lookup),
+        None => default_user_settings(working_dir, home, lookup),
+    }
+}
+
+/// What this text of the user's own settings file gives.
+fn user_settings_of(
+    working_dir: &Path,
+    file: &Path,
+    text: &str,
+    home: Option<&Path>,
+    lookup: impl FnOnce() -> Option<PathBuf>,
+) -> Result<UserSettings, SetupError> {
+    let raw: RawUserSettings = toml::from_str(text).map_err(|e| bad_file(file, &e))?;
     let allowed_folders = match raw.allowed_folders {
         None => default_user_settings(working_dir, home, lookup)?.allowed_folders,
         Some(entries) => entries
@@ -505,6 +538,20 @@ fn load_user_settings_with(
         languages_off: languages_of(file, raw.languages_off.unwrap_or_default())?,
         host: HostCheck::default(),
     })
+}
+
+/// Checks a text of the user's own settings file by every rule that reading it has.
+fn check_user_text(
+    working_dir: &Path,
+    file: &Path,
+    text: &str,
+    home: Option<&Path>,
+) -> Result<(), SetupError> {
+    user_settings_of(working_dir, file, text, home, passwd_home)?;
+    program_of(file, text, home, "node", |raw| raw.node)?;
+    program_of(file, text, home, "php", |raw| raw.php)?;
+    program_of(file, text, home, "cargo", |raw| raw.cargo)?;
+    Ok(())
 }
 
 /// `python`, `typescript`, which covers JavaScript too, `php` and `rust`.

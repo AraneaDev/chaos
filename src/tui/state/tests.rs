@@ -522,3 +522,69 @@ fn an_audit_can_have_options() {
     press(&mut state, KeyCode::Char('o'));
     assert!(state.dialog.is_none() && said(&state).contains("runs already"));
 }
+
+use super::super::samples::with_settings;
+
+#[test]
+fn settings_are_changed_and_then_written() {
+    let (_tmp, mut state) = with_settings();
+    for _ in 0..4 {
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Enter);
+    // The keys are text now.
+    press(&mut state, KeyCode::Backspace);
+    type_in(&mut state, "q");
+    press(&mut state, KeyCode::Enter);
+    assert!(state.settings.as_ref().unwrap().error.is_some());
+    press(&mut state, KeyCode::Backspace);
+    press(&mut state, KeyCode::Enter);
+    let draft = |state: &State| state.settings.as_ref().unwrap().draft().unwrap().clone();
+    assert_eq!(draft(&state).value("time_limit").as_deref(), Some("90"));
+    // Neither leaving nor quitting loses it without a question.
+    press(&mut state, KeyCode::Esc);
+    assert!(matches!(
+        state.dialog,
+        Some(Dialog::Unwritten { quits: false })
+    ));
+    press(&mut state, KeyCode::Char('n'));
+    assert_eq!(press(&mut state, KeyCode::Char('q')), []);
+    press(&mut state, KeyCode::Char('n'));
+    // Nothing is written before a yes.
+    assert_eq!(press(&mut state, KeyCode::Char('w')), []);
+    assert_eq!(press(&mut state, KeyCode::Enter), []);
+    press(&mut state, KeyCode::Char('n'));
+    assert!(state.dialog.is_none() && state.settings.as_ref().unwrap().has_changes());
+    press(&mut state, KeyCode::Char('w'));
+    let actions = press(&mut state, KeyCode::Char('y'));
+    let written = Box::new(draft(&state));
+    assert_eq!(actions, [Action::Order(Order::Write(written.clone()))]);
+    assert_eq!(press(&mut state, KeyCode::Char('w')), [], "once is enough");
+    let mut on_disk = written;
+    on_disk.write().unwrap();
+    let done = Event::Written(Scope::Project, Ok((on_disk, None)));
+    assert_eq!(state.update(done), []);
+    assert!(said(&state).ends_with("chaos.toml is written."));
+    press(&mut state, KeyCode::Esc);
+    assert!(state.settings.is_none() && state.dialog.is_none());
+}
+
+#[test]
+fn what_may_run_asks_once_more_and_is_read_again() {
+    let (_tmp, mut state) = with_settings();
+    press(&mut state, KeyCode::Tab);
+    press(&mut state, KeyCode::Down);
+    press(&mut state, KeyCode::Enter);
+    assert_eq!(press(&mut state, KeyCode::Char('w')), []);
+    assert_eq!(press(&mut state, KeyCode::Enter), []);
+    let actions = press(&mut state, KeyCode::Char('y'));
+    let [Action::Order(Order::Write(draft))] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(
+        draft.value("allow_project_commands").as_deref(),
+        Some("true")
+    );
+    let done = Event::Written(Scope::User, Ok((draft.clone(), None)));
+    assert_eq!(state.update(done), [Action::Order(Order::Reload)]);
+}

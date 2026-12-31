@@ -1,7 +1,9 @@
 use super::super::data::{Detail, Kind, Listing};
 use super::super::job::{Ended, News, Worst};
 use super::super::look::{Depth, Mode};
-use super::super::samples::{LOOK, detail, listing, press, state, with_files, with_open};
+use super::super::samples::{
+    LOOK, detail, listing, press, state, with_files, with_open, with_settings,
+};
 use super::super::state::Event;
 use super::super::text::shown;
 use super::*;
@@ -58,7 +60,7 @@ fn the_help_shows_every_key() {
     state.help = Some(usize::MAX);
     let last = rows(&drawn(&state, (60, 16)));
     assert!(
-        last.iter().any(|row| row.contains("choose more than one")),
+        last.iter().any(|row| row.contains("undo what is not")),
         "{last:#?}"
     );
 }
@@ -151,6 +153,22 @@ fn states() -> Vec<State> {
     }
     all.extend(jobs());
     all.push(several());
+    for keys in ["", "\t", "\n", "\t\n"] {
+        let (_, mut state) = with_settings();
+        for key in keys.chars() {
+            press(
+                &mut state,
+                if key == '\t' {
+                    KeyCode::Tab
+                } else {
+                    KeyCode::Enter
+                },
+            );
+        }
+        state.update(Event::Paste("../a".repeat(60)));
+        press(&mut state, KeyCode::Enter);
+        all.push(state);
+    }
     for key in ['A', 'o'] {
         let mut state = with_files();
         press(&mut state, KeyCode::Char(key));
@@ -427,4 +445,37 @@ fn the_other_questions() {
         press(&mut state, KeyCode::Char(key));
         same_as_saved(name, &state, SIZES[1]);
     }
+}
+
+#[test]
+fn settings_show_what_will_be_written() {
+    let (_tmp, mut state) = with_settings();
+    for _ in 0..4 {
+        press(&mut state, KeyCode::Down);
+    }
+    press(&mut state, KeyCode::Enter);
+    state.update(Event::Paste("0".into()));
+    press(&mut state, KeyCode::Enter);
+    let text = rows(&drawn(&state, SIZES[0])).join("\n");
+    for part in [
+        "1 change not written yet",
+        "- time_limit = 900",
+        "+ time_limit = 9000",
+        "exclude = [",
+        "FROM",
+    ] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+    let small = rows(&drawn(&state, SIZES[1])).join("\n");
+    assert!(
+        small.contains("max_survivors") && small.contains("9000"),
+        "{small}"
+    );
+    press(&mut state, KeyCode::Char('z'));
+    press(&mut state, KeyCode::Tab);
+    let text = rows(&drawn(&state, SIZES[0])).join("\n");
+    assert!(
+        text.contains("There is no such file yet.") && text.contains("allowed_folders"),
+        "{text}"
+    );
 }

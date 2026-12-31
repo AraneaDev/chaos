@@ -6,7 +6,9 @@ use super::job::{Ended, News, Wishes, Worst};
 use super::state::Event;
 use super::text::{Shown, many, shown};
 use crate::audit::{AuditError, AuditRequest, audit};
+use crate::cli::user_with_host;
 use crate::config::UserSettings;
+use crate::config::edit::{Draft, Scope};
 use crate::ignored::{IgnoreReport, ignore};
 use crate::mcp::panic_message;
 use crate::report::{Report, name};
@@ -40,6 +42,10 @@ pub enum Order {
         numbers: Vec<u32>,
         reason: Option<String>,
     },
+    ReadSettings,
+    Write(Box<Draft>),
+    /// The settings of the user, and then the files.
+    Reload,
     /// The job, which cleans up before it says that it has ended.
     Stop,
 }
@@ -205,7 +211,7 @@ impl Work {
 
 impl Shop {
     /// Until the screen drops its end.
-    async fn run(self, mut inbox: UnboundedReceiver<Order>, ready: Sender<()>) {
+    async fn run(mut self, mut inbox: UnboundedReceiver<Order>, ready: Sender<()>) {
         self.listen();
         drop(ready);
         let mut job: Option<Running> = None;
@@ -247,6 +253,29 @@ impl Shop {
                             Err(error) => Err(shown(error.to_string())),
                         })
                     });
+                }
+                Some(Order::ReadSettings) => {
+                    let folder = self.folder.clone();
+                    let lost = || Err("Reading this file stopped unexpectedly.".into());
+                    self.read(Event::Settings(Box::new([lost(), lost()])), move |_| {
+                        let read = |scope| Draft::read(scope, &folder).map_err(shown);
+                        Event::Settings(Box::new([read(Scope::Project), read(Scope::User)]))
+                    });
+                }
+                Some(Order::Write(mut draft)) => {
+                    let scope = draft.scope;
+                    let lost = Err("Writing this file stopped unexpectedly.".into());
+                    self.read(Event::Written(scope, lost), move |_| {
+                        let result = draft.write().map_err(shown);
+                        Event::Written(scope, result.map(|copy| (draft, copy)))
+                    });
+                }
+                Some(Order::Reload) => {
+                    // An audit that runs keeps the settings it began with.
+                    if let Ok(Ok(user)) = tokio::task::spawn_blocking(user_with_host).await {
+                        self.user = Arc::new(user);
+                    }
+                    self.list();
                 }
                 Some(Order::Stop) => {
                     if let Some(job) = &job {
@@ -302,16 +331,7 @@ impl Shop {
                         Ok(Ended::Verified(Box::new(report)))
                     })
                 }
-                Some(Order::Read) => {
-                    let (folder, end) = (self.folder.clone(), self.end.clone());
-                    let lost = Listing {
-                        error: Some("Reading this folder stopped unexpectedly.".into()),
-                        ..Listing::default()
-                    };
-                    self.read(Event::Listed(lost), move |user| {
-                        Event::Listed(read_listing(&folder, user, &end))
-                    });
-                }
+                Some(Order::Read) => self.list(),
                 Some(Order::Open(run)) => {
                     let lost = Err("Reading this run stopped unexpectedly.".into());
                     self.read(Event::Opened(run.clone(), lost), move |user| {
@@ -367,6 +387,17 @@ impl Shop {
             let _ = events.send(Event::Ended(ended));
         });
         *job = Some(Running { stop, end });
+    }
+
+    fn list(&self) {
+        let (folder, end) = (self.folder.clone(), self.end.clone());
+        let lost = Listing {
+            error: Some("Reading this folder stopped unexpectedly.".into()),
+            ..Listing::default()
+        };
+        self.read(Event::Listed(lost), move |user| {
+            Event::Listed(read_listing(&folder, user, &end))
+        });
     }
 
     /// Reads beside everything else, and always gives an answer: `lost` after a panic.

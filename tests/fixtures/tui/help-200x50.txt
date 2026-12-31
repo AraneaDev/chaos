@@ -18,23 +18,23 @@
                                                       ▌  pgup pgdn  one page                        A          audit all files in the list
                                                       ▌  home end   first and last                  o          audit with options
                                                       ▌  tab        next part of the screen         v          verify what was missed
-                                                      ▌  enter      open                            x          stop what runs
+                                                      ▌  enter      open, or change                 x          stop what runs
                                                       ▌  esc        back, or close
                                                       ▌  /          search                          IGNORE
                                                       ▌                                             i          ignore, with a reason
                                                       ▌  APP                                        u          bring it back
-                                                      ▌  p          progress of the audit           space      choose more than one
-                                                      ▌  r          read the results again
-                                                      ▌  t          dark or light
-                                                      ▌  ?          this help
-                                                      ▌  q          quit
+                                                      ▌  s          settings                        space      choose more than one
+                                                      ▌  p          progress of the audit
+                                                      ▌  r          read the results again          SETTINGS
+                                                      ▌  t          dark or light                   d          back to the default
+                                                      ▌  ?          this help                       w          write the file
+                                                      ▌  q          quit                            z          undo what is not written
                                                       ▌  ctrl+c     quit at once
                                                       ▌  ctrl+z     back to the shell for now
                                                       ▌
                                                       ▌  With an audit running, q asks first. ctrl+c stops it, cleans up and quits.
                                                       ▌
                                                       ▌
-
 
 
 
