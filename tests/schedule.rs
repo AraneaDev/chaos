@@ -15,6 +15,7 @@ use chaos::schedule::{Context, Failure, ONE_AT_A_TIME, Progress, Results, test_m
 use chaos::select::Selection;
 use chaos::switches::LeftOut;
 use common::expected::{Rows, rows_of};
+use common::told::Told;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -460,11 +461,13 @@ impl Sample {
             deadline: began + settings.time_limit,
             machine: run.machine,
         };
-        let result = test_mutants(&context, stop, |progress| {
+        let told = Told::new(|progress| {
             seen.borrow_mut().push(progress);
             on_progress(progress);
-        })
-        .await;
+        });
+        let result = test_mutants(&context, stop, &told).await;
+        told.check(&result);
+        drop(told);
         let took = began.elapsed();
         assert_eq!(self.left_running(), [0; 0], "after {result:?}");
         assert_eq!(self.sandboxes(), sandboxes, "after {result:?}");
@@ -2134,7 +2137,11 @@ fn the_work_can_move_between_threads() {
     // Compiled only. The MCP server runs an audit in a task of its own.
     fn is_send(_: impl Send) {}
     fn _check(context: &'static Context<'static>) {
-        is_send(test_mutants(context, CancellationToken::new(), |_| {}));
+        is_send(test_mutants(
+            context,
+            CancellationToken::new(),
+            |_: Progress| {},
+        ));
     }
     let _ = _check;
 }

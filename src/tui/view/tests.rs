@@ -1,14 +1,16 @@
 use super::super::connect::Setup;
 use super::super::data::{Detail, Kind, Listing};
-use super::super::job::{Ended, News, Worst};
+use super::super::job::{Ended, News};
+use super::super::live::{Heard, Seen};
 use super::super::look::{Depth, Look, Mode};
 use super::super::paint::Tones;
 use super::super::samples::{
-    LOOK, detail, listing, press, state, with_files, with_open, with_settings,
+    LOOK, begun, detail, listing, press, running, state, with_files, with_open, with_settings,
 };
 use super::super::state::Event;
 use super::super::text::shown;
 use super::*;
+use crate::mutant::Mutator;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -98,6 +100,8 @@ fn a_file_shows_its_places_and_the_code() {
     press(&mut state, KeyCode::Down);
     press(&mut state, KeyCode::Right);
     same_as_saved("file-second", &state, SIZES[0]);
+    // Here each part is a screen of its own.
+    state.size = SIZES[1];
     press(&mut state, KeyCode::Tab);
     same_as_saved("file-code", &state, SIZES[1]);
     press(&mut state, KeyCode::Tab);
@@ -331,7 +335,7 @@ fn the_next_step_fits_the_file_that_is_selected() {
     let cases: [(State, &str, &str); 11] = [
         (
             with_files(),
-            "Coupon.php is the weakest file: only 0 of 14 mistakes are caught.",
+            "Coupon.php is the weakest file: none of its 14 mistakes is caught.",
             "enter see what the tests miss",
         ),
         (
@@ -436,7 +440,7 @@ fn few_colours_and_plain_characters_still_tell_everything() {
     let text = rows(&buffer);
     assert!(text.iter().all(|row| row.is_ascii()), "{text:#?}");
     assert!(text[1].starts_with("   chaos  >  shop"), "{}", text[1]);
-    let has = |sign: &str| text.iter().any(|row| row.contains(&format!("23 {sign} ")));
+    let has = |sign: &str| text.iter().any(|row| row.contains(&format!("23  {sign} ")));
     assert!(has("-"), "{text:#?}");
     let colours = buffer.content.iter().flat_map(|cell| [cell.fg, cell.bg]);
     assert!(
@@ -502,6 +506,31 @@ fn a_job_shows_how_far_it_is_and_how_it_ended() {
 }
 
 #[test]
+fn a_running_audit_shows_what_it_finds() {
+    let mut state = running();
+    for size in SIZES {
+        same_as_saved("running", &state, size);
+    }
+    press(&mut state, KeyCode::Down);
+    let at = |state: &State| {
+        let job = state.job.as_ref().unwrap();
+        job.live.as_ref().unwrap().found()[job.row].clone()
+    };
+    let before = at(&state);
+    // Another one is found, and the reader stays where they are.
+    let caught = begun()
+        .mutants
+        .into_iter()
+        .find(|m| m.replacement == "true")
+        .unwrap();
+    state.update(Event::Heard(Heard::Outcome(caught.id, Seen::Caught)));
+    state.update(Event::Heard(Heard::Outcome(caught.id, Seen::Missed)));
+    assert!(at(&state).is_same(&before));
+    press(&mut state, KeyCode::Char('x'));
+    same_as_saved("running-stopping", &state, SIZES[1]);
+}
+
+#[test]
 fn ignoring_asks_why_and_bringing_back_says_why() {
     let mut state = with_open("src/Cart/Discount.php");
     press(&mut state, KeyCode::Char('i'));
@@ -516,12 +545,8 @@ fn ignoring_asks_why_and_bringing_back_says_why() {
     same_as_saved("bring-back", &state, SIZES[1]);
 }
 
-fn worst(line: u32, mutator: &'static str, change: &'static str) -> Worst {
-    Worst {
-        line,
-        mutator: mutator.into(),
-        change: change.into(),
-    }
+fn worst(line: u32, mutator: Mutator, replacement: &str) -> (u32, Mutator, String) {
+    (line, mutator, replacement.to_string())
 }
 
 /// An audit of several files with one in each state.
@@ -547,6 +572,7 @@ fn several() -> State {
     for (at, name) in names.iter().enumerate().take(5) {
         let name = shown(name);
         state.update(Event::News(News::Started(name.clone())));
+        state.update(Event::Heard(Heard::Begins(Box::new(begun()))));
         state.update(Event::Progress {
             done: done + 5,
             total: 175,
@@ -557,13 +583,13 @@ fn several() -> State {
                 name,
                 score: Some(78),
                 missed: 12,
-                worst: Some(worst(88, "condition", "$left < 0  ->  false")),
+                worst: Some(worst(88, Mutator::Condition, "false")),
             },
             1 => News::Audited {
                 name,
                 score: Some(85),
                 missed: 4,
-                worst: Some(worst(14, "boundary", "$rate > 21  ->  $rate >= 21")),
+                worst: Some(worst(6, Mutator::Boundary, "$age >= 65")),
             },
             2 => News::Failed(name, "No test loads this file.".into()),
             3 => News::Nothing(name),
@@ -982,4 +1008,17 @@ fn a_later_step_of_setup_does_not_make_an_earlier_one_green() {
         }
     }
     assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_long_sentence_keeps_its_end() {
+    let says = |text: &'static str, room| short_says(&text.into(), room).as_str().to_string();
+    let long = "item.tags?.join(', ') ?? 'none' can be true";
+    assert_eq!(says(long, 60), long);
+    assert_eq!(says(long, 33), "item.tags?.join(', '… can be true");
+    assert_eq!(
+        says("exactly MEMBER_YEARS is not tested", 33),
+        "exactly MEMBER_YEA… is not tested"
+    );
+    assert_eq!(says(long, 14), "item.tags?.jo…");
 }

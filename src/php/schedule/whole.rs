@@ -4,9 +4,10 @@
 use super::known::{Said, Tests};
 use super::lane::Lane;
 use super::{Round, Task, Tested, Without, named};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Failure, Progress, reason};
+use crate::schedule::{Failure, reason};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -79,7 +80,7 @@ impl Left {
     }
 }
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     /// Runs whole files with each mutant that has survived. What cannot be done leaves a mutant as
     /// it was, and is in the answer. `unsteady` has the tests that do not do the same in every run,
     /// so that these notice nothing.

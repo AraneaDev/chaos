@@ -585,7 +585,7 @@ mod mounts_of_tests {
     use chaos::python::find::{FindOptions, find_mutants};
     use chaos::python::instrument::instrument;
     use chaos::python::select::select_tests;
-    use chaos::schedule::{Context, Results, test_mutants};
+    use chaos::schedule::{Context, Progress, Results, test_mutants};
     use std::time::Instant;
     use tokio_util::sync::CancellationToken;
 
@@ -716,7 +716,7 @@ mod mounts_of_tests {
             deadline: Instant::now() + Duration::from_secs(60),
             machine: &chaos::limits::Machine::now,
         };
-        test_mutants(&context, CancellationToken::new(), |_| {})
+        test_mutants(&context, CancellationToken::new(), |_: Progress| {})
             .await
             .unwrap()
     }

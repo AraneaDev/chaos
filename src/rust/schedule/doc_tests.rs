@@ -14,6 +14,7 @@
 use super::first_run::{LeftOut, Pass, Seen, Test, known, run_all};
 use super::lane::{Lane, Said};
 use super::{NOT_ALL_RAN, Work, judge, say_less};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::rust::build::{BuildError, Examples, doc_tests, fail_without_changes, has_doc_tests};
 use crate::rust::build::{run_without_changes, shows_example, without_const};
@@ -96,7 +97,7 @@ pub async fn look_for_doc_tests(work: &Work<'_>, built: &Instrumented) -> Result
 /// By package and name, as the build knows them.
 type Names = BTreeSet<(String, String)>;
 
-pub async fn try_doc_tests<P: Fn(Progress)>(
+pub async fn try_doc_tests<P: Listen>(
     work: &Work<'_>,
     built: &Instrumented,
     tally: &Mutex<Tally<P>>,
@@ -324,12 +325,7 @@ pub async fn try_doc_tests<P: Fn(Progress)>(
 
 impl DocTestsRun {
     /// None of them has run.
-    fn too_late<P: Fn(Progress)>(
-        &mut self,
-        tally: &Mutex<Tally<P>>,
-        open: &BTreeSet<u32>,
-        there: Known,
-    ) {
+    fn too_late<P: Listen>(&mut self, tally: &Mutex<Tally<P>>, open: &BTreeSet<u32>, there: Known) {
         if there != Known::Unknown {
             return self.no_time(not_measured(tally, open, NOT_ALL_RAN));
         }
@@ -365,7 +361,7 @@ impl DocTestsRun {
 }
 
 /// Takes back that these survived or were not reached, and tells how many that were.
-fn not_measured<P: Fn(Progress)>(
+fn not_measured<P: Listen>(
     tally: &Mutex<Tally<P>>,
     ids: &BTreeSet<u32>,
     reason: &'static str,
@@ -387,7 +383,7 @@ fn not_measured<P: Fn(Progress)>(
 
 /// Puts what the doc tests say of a change with what the others said. Tells whether it has no
 /// outcome any more for lack of time.
-fn join<P: Fn(Progress)>(tally: &mut Tally<P>, id: u32, outcome: Outcome) -> bool {
+fn join<P: Listen>(tally: &mut Tally<P>, id: u32, outcome: Outcome) -> bool {
     let before = match tally.get(id) {
         Some(Outcome::Survived { tests_run }) => Some(*tests_run),
         Some(Outcome::NotReached) => None,

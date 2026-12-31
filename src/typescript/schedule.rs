@@ -17,15 +17,14 @@ mod plan;
 
 use crate::config::Settings;
 use crate::limits::Machine;
+use crate::listen::{Lent, Listen};
 use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::signals::MOST_RERUNS;
-use crate::schedule::{
-    Failure, Progress, Results, Tally, reason, stopped_later_note, why_one_worker,
-};
+use crate::schedule::{Failure, Results, Tally, reason, stopped_later_note, why_one_worker};
 use crate::skips::Skips;
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
@@ -98,7 +97,7 @@ impl<'a> Work<'a> {
 pub async fn test_mutants(
     ctx: &Context<'_>,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    listen: impl Listen,
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
     let (runner, above_unused) = above::choose(ctx, &stop, notes).await?;
@@ -113,7 +112,7 @@ pub async fn test_mutants(
         })
     };
     let before = notes.len();
-    let results = test_source(ctx, stop.clone(), &progress, notes).await;
+    let results = test_source(ctx, stop.clone(), Lent(&listen), notes).await;
     if !matches!(results, Err(Failure::BrokenBySwitches { .. }))
         || !ctx.instrumented.is_type_checked()
     {
@@ -126,7 +125,7 @@ pub async fn test_mutants(
         ..*ctx
     };
     let mut other = notes[..before].to_vec();
-    let again = test_source(&unchecked, stop, &progress, &mut other).await;
+    let again = test_source(&unchecked, stop, Lent(&listen), &mut other).await;
     *notes = other;
     marked(again)
 }
@@ -134,12 +133,12 @@ pub async fn test_mutants(
 async fn test_source(
     ctx: &Context<'_>,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    listen: impl Listen,
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
     // In this order, because what is made last is dropped first.
     let work = Work::new(ctx, stop);
-    let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
+    let tally = Mutex::new(Tally::new(ctx.mutants.len(), listen));
     let results = {
         let mut lane = Lane::new(&work, ctx.sandbox);
         let testing = async {
@@ -168,7 +167,7 @@ struct Task {
     reruns_left: AtomicUsize,
 }
 
-async fn audit<'a, P: Fn(Progress)>(
+async fn audit<'a, P: Listen>(
     work: &'a Work<'a>,
     lane: &mut Lane<'a>,
     tally: &'a Mutex<Tally<P>>,
@@ -317,7 +316,7 @@ fn not_measured(reason: &'static str) -> Tested {
     Tested::Outcome(Outcome::NotMeasured { reason })
 }
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     /// Tests all mutants. False when there was no time for the last check.
     async fn test_all(&self, lane: &mut Lane<'a>, tasks: Vec<Task>) -> Result<bool, Failure> {
         let mut left = VecDeque::from(tasks);
@@ -367,6 +366,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
 
     /// Tests a mutant. `more` is set when the next one can use a session that starts meanwhile.
     async fn test(&self, lane: &mut Lane<'a>, task: &Task, more: bool) -> Result<Tested, Halt> {
+        self.tally.lock().unwrap().trying(task.id);
         let place = self.place(&task.plan);
         let selections = {
             let kills = self.kills.lock().unwrap();

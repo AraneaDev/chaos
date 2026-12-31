@@ -1,6 +1,8 @@
 //! The one audit or check that can run, as the screen sees it.
 
+use super::live::{Heard, Live};
 use super::text::{Shown, many, shown};
+use crate::mutant::Mutator;
 use crate::runs::RunId;
 use crate::verify::VerifyReport;
 use std::collections::BTreeMap;
@@ -55,8 +57,7 @@ pub struct FilePart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worst {
     pub line: u32,
-    pub mutator: Shown,
-    pub change: Shown,
+    pub says: Shown,
 }
 
 /// What a file of several has to tell.
@@ -68,7 +69,8 @@ pub enum News {
         name: Shown,
         score: Option<u8>,
         missed: usize,
-        worst: Option<Worst>,
+        /// Its line and its change, with the new code.
+        worst: Option<(u32, Mutator, String)>,
     },
     Nothing(Shown),
     Failed(Shown, Shown),
@@ -102,6 +104,10 @@ pub struct Job {
     pub row: usize,
     /// What there is to know besides the result.
     pub notes: Vec<Shown>,
+    /// What the audit of the file that runs has found, once its code is read.
+    pub live: Option<Live>,
+    /// The score of the audit before this one.
+    pub before: Option<u8>,
 }
 
 /// Too few changes or too little time say nothing about the speed.
@@ -122,7 +128,32 @@ impl Job {
             parts: Vec::new(),
             row: 0,
             notes: Vec::new(),
+            live: None,
+            before: None,
         }
+    }
+
+    /// What the audit of one file tells. The reader stays at the row they are at.
+    pub fn listen(&mut self, heard: Heard) {
+        let live = match (heard, &mut self.live) {
+            (Heard::Begins(begun), _) => {
+                self.live = Some(Live::new(*begun));
+                return;
+            }
+            (_, None) => return,
+            (heard, Some(live)) if self.row == 0 || !self.parts.is_empty() => {
+                return live.hear(&heard);
+            }
+            (heard, Some(live)) => {
+                let at = live.found().into_iter().nth(self.row);
+                live.hear(&heard);
+                (live, at)
+            }
+        };
+        let (live, at) = live;
+        let found = live.found();
+        let same = at.and_then(|at| found.iter().position(|row| row.is_same(&at)));
+        self.row = same.unwrap_or(self.row.min(found.len().saturating_sub(1)));
     }
 
     pub fn hear(&mut self, news: News, now: u64) {
@@ -140,13 +171,16 @@ impl Job {
                     .collect();
                 return;
             }
-            News::Started(name) => (
-                name,
-                Part::Runs {
-                    since: now,
-                    before: done,
-                },
-            ),
+            News::Started(name) => {
+                self.live = None;
+                (
+                    name,
+                    Part::Runs {
+                        since: now,
+                        before: done,
+                    },
+                )
+            }
             News::Audited {
                 name,
                 score,
@@ -159,6 +193,14 @@ impl Job {
                     _ => now,
                 };
                 let seconds = now.saturating_sub(since);
+                let worst = worst.map(|(line, mutator, to)| {
+                    let live = self.live.as_ref();
+                    let says = live.and_then(|live| live.says(line, mutator, &to));
+                    Worst {
+                        line,
+                        says: says.unwrap_or_else(|| "a mistake here is missed".into()),
+                    }
+                });
                 (
                     name,
                     Part::Done {

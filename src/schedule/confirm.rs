@@ -10,7 +10,8 @@
 
 use super::lane::{Env, Halt, Lane, Open};
 use super::trial::{self, Ended, KnownTest};
-use super::{Board, Failure, Progress, reason};
+use super::{Board, Failure, reason};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::session::Job;
@@ -61,7 +62,7 @@ impl ToConfirm {
 
 /// Runs the checks. Kills that cannot be confirmed become `NotMeasured`. False when there
 /// was no time for all of them.
-pub async fn confirm<P: Fn(Progress)>(
+pub async fn confirm<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     board: &Board<P>,

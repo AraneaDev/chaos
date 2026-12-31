@@ -2,11 +2,11 @@
    乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php                                               running for 1m 0s
 
    ▌
-   ▌ TRYING MISTAKES                                                                                       29 of 48
+   ▌ Trying mistakes   29 of 48                                                                      about 39s left
    ▌
    ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    ▌
-   ▌ Each mistake is put in the copy, and the tests that get there run.                              about 39s left
+   ▌ Each mistake is put in the copy, and the tests that get there run.
    ▌
 
 

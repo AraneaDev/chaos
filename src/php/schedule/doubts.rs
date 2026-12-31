@@ -3,10 +3,11 @@
 
 use super::lane::{Lane, Source};
 use super::{Round, Without};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::php::session::End;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Failure, Progress, reason, trial};
+use crate::schedule::{Failure, reason, trial};
 use std::collections::BTreeSet;
 
 /// What the last look at the tests that noticed nothing has shown.
@@ -49,7 +50,7 @@ impl Doubts {
     }
 }
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     /// Does the first runs once more that have tests of the mutants which nothing noticed. Adds to
     /// `doubts` what the runs without a mutant do not agree about. False when not all of it could
     /// be done.

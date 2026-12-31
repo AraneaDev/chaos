@@ -302,7 +302,7 @@ fn a_file_that_changes_during_its_audit_is_edited() {
     let mut app = App::start(&project, &[]);
     app.wait_for(0, "no audit yet");
     app.press("a");
-    app.wait_for(0, "TRYING MISTAKES");
+    app.wait_for(0, "Trying mistakes");
     let code = std::fs::read_to_string(project.repo.join("price.py")).unwrap();
     project.write("price.py", &format!("{code}\n# More.\n"));
     app.wait_for(0, "Audited: score");
@@ -361,7 +361,7 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     app.wait_for(seen, "Ignored");
     assert!(std::fs::read_to_string(&file).unwrap().contains("Mine."));
     // And what is written elsewhere shows without a key. Below the ignored one is a note.
-    let seen = app.wait_for(seen, "READING THE RUN");
+    let seen = app.wait_for(seen, "READING THE AUDIT");
     let seen = app.wait_for(seen, "WHAT THE TESTS MISS");
     app.press("\x1b[F");
     app.press("\x1b[A");
@@ -369,6 +369,24 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     let seen = app.output().len();
     std::fs::write(&file, mine.replace("Mine.", "Somebody else.")).unwrap();
     app.wait_for(seen, "Somebody else.");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// What it finds shows before the audit is over.
+#[test]
+fn a_running_audit_shows_what_it_finds() {
+    let project = Project::priced();
+    project.write("tests/test_price.py", SLOW);
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    app.press("a");
+    app.wait_for(0, "FOUND SO FAR");
+    app.wait_for(0, "to go");
+    app.wait_for(0, "Audited: score");
+    let output = app.output();
+    let first = |text: &str| output.find(text).unwrap_or(usize::MAX);
+    assert!(first("is not tested") < first("Audited: score"));
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
 }
@@ -381,11 +399,11 @@ fn an_audit_runs_and_its_places_open() {
     app.wait_for(0, "no audit yet");
     let before = project.fingerprint();
     app.press("a");
-    app.wait_for(0, "STARTING");
-    app.wait_for(0, "SURVIVED");
-    let seen = app.wait_for(0, "boundary");
+    app.wait_for(0, "Starting");
+    app.wait_for(0, "WHAT THE TESTS MISS");
+    let seen = app.wait_for(0, "is not tested");
     app.press("\x1b");
-    app.wait_for(seen, "SCORE OF ALL FILES");
+    app.wait_for(seen, "mistakes in this project");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
     assert_eq!(project.fingerprint(), before);
@@ -425,7 +443,7 @@ fn a_change_is_ignored_and_comes_back() {
 #[test]
 fn the_app_ends_when_its_terminal_is_gone() {
     // The last one leaves it in the middle of a key.
-    for (keys, seen) in [("", ""), ("a", "TRYING MISTAKES"), ("\x1b[", "")] {
+    for (keys, seen) in [("", ""), ("a", "Trying mistakes"), ("\x1b[", "")] {
         let project = Project::priced();
         project.write("tests/test_price.py", SLOW);
         let mut app = App::start(&project, &[]);
@@ -493,7 +511,7 @@ fn leaving_during_an_audit_deletes_the_copy() {
         let mut app = App::start(&project, &[]);
         app.wait_for(0, "no audit yet");
         app.press("a");
-        app.wait_for(0, "TRYING MISTAKES");
+        app.wait_for(0, "Trying mistakes");
         assert_eq!(project.sandboxes(), 1);
         let seen = app.output().len();
         let pressed = Instant::now();
@@ -502,7 +520,7 @@ fn leaving_during_an_audit_deletes_the_copy() {
         } else {
             app.signal(libc::SIGTERM);
         }
-        app.wait_for(seen, "STOPPING");
+        app.wait_for(seen, "Stopping");
         assert!(
             pressed.elapsed() < Duration::from_millis(500),
             "{:?}",

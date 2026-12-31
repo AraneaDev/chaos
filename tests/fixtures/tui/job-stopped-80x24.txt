@@ -2,11 +2,11 @@
    乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php                 took 0s
 
    ▌
-   ▌ STOPPED
+   ▌ Stopped
    ▌
    ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    ▌
-   ▌ Stopped.
+   ▌ Nothing runs any more.
    ▌
 
 

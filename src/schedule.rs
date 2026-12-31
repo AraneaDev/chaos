@@ -14,6 +14,7 @@ mod warm;
 
 use crate::config::Settings;
 use crate::limits::{Machine, Process};
+use crate::listen::Listen;
 use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
@@ -303,10 +304,10 @@ pub struct Progress {
 pub async fn test_mutants(
     ctx: &Context<'_>,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    listen: impl Listen,
 ) -> Result<Results, Failure> {
     let env = Env::new(ctx, stop);
-    let board = Board::new(ctx.mutants.len(), progress);
+    let board = Board::new(ctx.mutants.len(), listen);
     let results = {
         let mut lane = Lane::new(&env, ctx.sandbox, ctx.instrumented);
         let work = async {
@@ -327,7 +328,7 @@ pub async fn test_mutants(
     results
 }
 
-async fn audit<P: Fn(Progress)>(
+async fn audit<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     board: &Board<P>,
@@ -476,23 +477,25 @@ struct State<P> {
 /// How a note starts that tells that PHPUnit did not run all tests, by a setting of the project.
 pub(crate) const STOPPED_BY_SETTING: &str = "PHPUnit stopped at";
 
-/// The outcomes so far. Tells how far it is after every new one.
+/// The outcomes so far. Tells who listens each new one, and how far it is after it.
 pub(crate) struct Tally<P> {
     outcomes: BTreeMap<u32, Outcome>,
     /// Those that are not done yet, although they have an outcome.
     unsettled: BTreeSet<u32>,
     total: usize,
-    progress: P,
+    listen: P,
 }
 
-impl<P: Fn(Progress)> Tally<P> {
-    pub fn new(total: usize, progress: P) -> Tally<P> {
-        progress(Progress { done: 0, total });
+impl<P: Listen> Tally<P> {
+    pub fn new(total: usize, listen: P) -> Tally<P> {
+        // What an earlier tally of this audit told is void.
+        listen.start_over();
+        listen.progress(Progress { done: 0, total });
         Tally {
             outcomes: BTreeMap::new(),
             unsettled: BTreeSet::new(),
             total,
-            progress,
+            listen,
         }
     }
 
@@ -508,7 +511,13 @@ impl<P: Fn(Progress)> Tally<P> {
         self.outcomes.get(&id)
     }
 
+    /// The tests start on this mutant.
+    pub fn trying(&self, id: u32) {
+        self.listen.trying(id);
+    }
+
     pub fn set(&mut self, id: u32, outcome: Outcome) {
+        self.listen.outcome(id, &outcome);
         self.outcomes.insert(id, outcome);
         self.unsettled.remove(&id);
         self.tell();
@@ -516,6 +525,7 @@ impl<P: Fn(Progress)> Tally<P> {
 
     /// An outcome that something still has to be done for. It counts as done after `settle`.
     pub fn set_for_now(&mut self, id: u32, outcome: Outcome) {
+        self.listen.outcome(id, &outcome);
         self.outcomes.insert(id, outcome);
         self.unsettled.insert(id);
         self.tell();
@@ -535,7 +545,7 @@ impl<P: Fn(Progress)> Tally<P> {
     }
 
     fn tell(&self) {
-        (self.progress)(Progress {
+        self.listen.progress(Progress {
             done: self.outcomes.len() - self.unsettled.len(),
             total: self.total,
         });
@@ -546,11 +556,11 @@ impl<P: Fn(Progress)> Tally<P> {
     }
 }
 
-impl<P: Fn(Progress)> Board<P> {
-    fn new(total: usize, progress: P) -> Board<P> {
+impl<P: Listen> Board<P> {
+    fn new(total: usize, listen: P) -> Board<P> {
         Board {
             state: Mutex::new(State {
-                tally: Tally::new(total, progress),
+                tally: Tally::new(total, listen),
                 to_confirm: ToConfirm::default(),
                 confirm_jobs: 0,
                 running: None,
@@ -593,9 +603,10 @@ impl<P: Fn(Progress)> Board<P> {
 
     /// The lane starts on the mutant of `trial`. Keeps the time free that `confirm` needs when
     /// this one is noticed as well.
-    fn begin(&self, env: &Env<'_>, lane: &Lane<'_>, trial: &Trial) {
+    fn begin(&self, env: &Env<'_>, lane: &Lane<'_>, id: u32, trial: &Trial) {
         let mut state = self.state.lock().unwrap();
         state.running = Some(trial.slowest());
+        state.tally.trying(id);
         let session_stays = !trial.is_while_loading() && lane.has_shared_open();
         let start = if session_stays && !state.to_confirm.needs_start() {
             Duration::ZERO

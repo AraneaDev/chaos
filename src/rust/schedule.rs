@@ -48,12 +48,13 @@ use super::session::make_lost_file;
 use crate::config::Settings;
 use crate::find::Found;
 use crate::limits::{Machine, worker_count};
+use crate::listen::Listen;
 use crate::mutant::{Mutant, Outcome};
 use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::bounds::{Bounds, Halt};
-use crate::schedule::{Failure, OfRust, Progress, Results, Tally, reason, stopped_later_note};
+use crate::schedule::{Failure, OfRust, Results, Tally, reason, stopped_later_note};
 use doc_tests::{look_for_doc_tests, try_doc_tests};
 use first_run::{LeftOut, Seen, first_run, list};
 use judge::Judge;
@@ -277,7 +278,7 @@ fn too_slow() -> Failure {
 pub async fn test_mutants(
     ctx: &Context<'_>,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    listen: impl Listen,
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
     let work = Work {
@@ -292,7 +293,7 @@ pub async fn test_mutants(
         lost: Mutex::default(),
         puts_back: AtomicBool::new(false),
     };
-    let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
+    let tally = Mutex::new(Tally::new(ctx.mutants.len(), listen));
     let results = {
         let testing = audit(&work, &tally, notes);
         tokio::select! {
@@ -320,7 +321,7 @@ async fn build_all(work: &Work<'_>) -> Result<Built, Failure> {
     build(&work.build_context()).await.map_err(failure)
 }
 
-async fn audit<'a, P: Fn(Progress)>(
+async fn audit<'a, P: Listen>(
     work: &'a Work<'a>,
     tally: &'a Mutex<Tally<P>>,
     notes: &mut Vec<String>,
@@ -481,7 +482,7 @@ async fn audit<'a, P: Fn(Progress)>(
 
 /// Judges these changes, and once more from the start when a test has written in the copy with a
 /// change on. Then there is one lane left, and the reason is given back.
-async fn judge<'a, P: Fn(Progress)>(
+async fn judge<'a, P: Listen>(
     work: &'a Work<'a>,
     seen: &'a Seen,
     tally: &'a Mutex<Tally<P>>,
@@ -532,7 +533,7 @@ async fn kept_elsewhere(work: &Work<'_>, survivors: usize) -> Result<Option<Stri
 }
 
 /// Takes back what the tests cannot prove: a survivor, or a change that no test seems to reach.
-fn say_less<P: Fn(Progress)>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
+fn say_less<P: Listen>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
     let lost = work.lost.lock().unwrap().clone();
     let unsteady = round.unsteady.lock().unwrap().clone();
     let unreliable = round.unreliable.lock().unwrap().clone();

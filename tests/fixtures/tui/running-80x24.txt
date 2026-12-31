@@ -1,0 +1,24 @@
+
+   乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php         running for 44s
+
+   ▌
+   ▌ Trying mistakes   44 of 56                              about 12s left
+   ▌
+   ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▌
+   ▌ 14 caught    8 missed    22 in code that no test runs    12 to go
+   ▌
+
+
+     FOUND SO FAR                                    score so far 31, was 0
+
+   ▌ ×    14   isMember()    $years >= 3 && $user->active() can be true
+     ×     9   discount()    it can return something else
+     ×     7   discount()    it can return something else
+     ×     7   discount()    * can be /
+     ×     7   discount()    it can return nothing
+     ×     6   discount()    > can be ===
+
+     now line 14, isMember()   $years >= 3 && $user->active() -> true
+
+     esc look at other files, this goes on     x stop              ? all keys

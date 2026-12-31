@@ -123,9 +123,14 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
         machine: &Machine::now,
     };
     let mut notes = Vec::new();
-    let results = test_mutants(&context, CancellationToken::new(), |_| {}, &mut notes)
-        .await
-        .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
+    let results = test_mutants(
+        &context,
+        CancellationToken::new(),
+        |_: chaos::schedule::Progress| {},
+        &mut notes,
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
     notes.extend(results.notes_of_file.iter().cloned());
     let rows = rows_of(file, &found.mutants, &results.outcomes, &found.skipped);
     drop(sandbox);

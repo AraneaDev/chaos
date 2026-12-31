@@ -2,7 +2,7 @@
    乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php          running for 0s
 
    ▌
-   ▌ STARTING
+   ▌ Starting
    ▌
    ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    ▌

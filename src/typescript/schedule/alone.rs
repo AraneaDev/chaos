@@ -3,13 +3,14 @@
 use super::lane::{Job, Lane, Where};
 use super::plan::{By, Said, Selection, can_be_load};
 use super::{Round, Task, killed};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Failure, Progress, reason};
+use crate::schedule::{Failure, reason};
 use crate::typescript::session::JobEnd;
 use std::sync::Arc;
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     /// `test_alone`, with the outcome when there is no memory or time for it.
     pub(super) async fn outcome_alone(
         &self,

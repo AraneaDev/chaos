@@ -7,6 +7,7 @@ use super::input::Field;
 use super::job::{
     Checked, Ended, FilePart, Job, News, Part, Phase, Task, Wishes, checked, verified,
 };
+use super::live::Heard;
 use super::look::Look;
 use super::options::Options;
 use super::settings::{Asks, Read, SettingsView};
@@ -52,6 +53,8 @@ pub enum Event {
     Setup(Setup),
     /// Of one of several files.
     News(News),
+    /// Of the file that is audited now.
+    Heard(Heard),
     /// What was asked with `Order::Ignore`: what to say of it and what to know besides, or why it
     /// did not work.
     Ignored(Result<(Shown, Vec<Shown>), Shown>),
@@ -533,6 +536,12 @@ impl State {
                 }
                 Vec::new()
             }
+            Event::Heard(heard) => {
+                if let Some(job) = &mut self.job {
+                    job.listen(heard);
+                }
+                Vec::new()
+            }
             Event::Ignored(result) => self.ignored(result),
             Event::OtherReasons(others) => {
                 self.has_other_reasons(others);
@@ -599,7 +608,9 @@ impl State {
         let Some(row) = self.target() else {
             return Vec::new();
         };
-        self.job = Some(Job::new(Task::Audit, row.file.clone(), row.name, self.now));
+        let mut job = Job::new(Task::Audit, row.file.clone(), row.name.clone(), self.now);
+        job.before = row.whole().and_then(|known| known.count.score());
+        self.job = Some(job);
         self.shows_job = true;
         vec![Action::Order(Order::Audit(row.file, wishes))]
     }
@@ -629,6 +640,11 @@ impl State {
             return false;
         };
         if job.parts.is_empty() {
+            if let Some(live) = job.live.as_ref().filter(|_| job.is_busy()) {
+                let by = moved(code);
+                job.row = stepped(job.row, by.unwrap_or(0), live.found().len());
+                return by.is_some();
+            }
             // How far it can go is known where it is drawn.
             let by = moved(code).filter(|_| !job.is_busy());
             job.row = job.row.saturating_add_signed(by.unwrap_or(0));

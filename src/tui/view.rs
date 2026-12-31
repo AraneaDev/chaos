@@ -6,6 +6,7 @@ mod dialogs;
 mod file;
 mod files;
 mod help;
+mod live;
 mod next;
 mod progress;
 mod score;
@@ -203,6 +204,29 @@ fn dialog(c: &mut Canvas, width: u16, height: u16, title: Shown, right: &str) ->
     let x = c.put(inner.x, inner.y, inner.right(), title, TITLE);
     c.right(x + 2, inner.y, inner.right(), shown(right), QUIET);
     Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2)
+}
+
+/// `a long condition can be true` in a short row: what goes is a part of the code, as the end says
+/// what is wrong.
+fn short_says(says: &Shown, room: u16) -> Shown {
+    if says.width() <= room {
+        return says.clone();
+    }
+    let text = says.as_str();
+    let end = [" can be ", " can ", " is not tested"];
+    let at = end.iter().find_map(|end| text.rfind(end));
+    let Some((code, end)) = at.map(|at| text.split_at(at)) else {
+        return says.cut(room);
+    };
+    let end = shown(end);
+    match room.checked_sub(end.width()) {
+        Some(left) if left >= 8 => shown(format!(
+            "{}{}",
+            shown(code).cut(left).as_str(),
+            end.as_str()
+        )),
+        _ => says.cut(room),
+    }
 }
 
 /// The first row that shows, so that `selected` is in view: in the middle when there is more.

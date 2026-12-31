@@ -7,6 +7,8 @@ use crate::changed::{ChangedError, changed_files, checked_base};
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::ignored::{FILE, load_ignored};
 use crate::limits::Machine;
+use crate::listen::{Begun, Listen};
+use crate::mutant::Outcome;
 use crate::project::{Language, Locator, SetupError, allowed_folder, git, language_off};
 use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
 use crate::rust::build::BuildFolders;
@@ -337,6 +339,11 @@ pub enum TriageEvent<'a> {
     /// The files that will be audited, in this order, each with its number of mutants.
     Chosen(&'a [(String, usize)]),
     Started(&'a str),
+    /// What the audit of the started file finds, as it goes. The same calls as `Listen` has.
+    Begun(&'a Begun<'a>),
+    StartsOver,
+    Outcome(u32, &'a Outcome),
+    Trying(u32),
     Audited(&'a TriageRow),
     NothingToChange(&'a str),
     /// Also for a file that is not among the chosen ones, as its code could not be read.
@@ -503,8 +510,11 @@ async fn triage_with(
         tracker.start(index);
         tell(TriageEvent::Started(name));
         let ask = file_request(&request, &planned.file, Some(limit));
-        let on = |done| tracker.audit(done);
-        match audit_with(ask, user, stop.clone(), on, builds, &Machine::now).await {
+        let listen = OneFile {
+            tracker: &tracker,
+            tell: &tell,
+        };
+        match audit_with(ask, user, stop.clone(), listen, builds, &Machine::now).await {
             Ok(report) if report.mutants == 0 => {
                 nothing_to_change += 1;
                 tell(TriageEvent::NothingToChange(name));
@@ -1388,6 +1398,34 @@ fn share(left: Duration, files_left: usize, project_limit: Duration) -> Option<D
 /// Each file gets at least this, while it is left: less, and an audit is mostly its setup. With
 /// less left, the rest is not run.
 const MIN_SHARE: Duration = Duration::from_secs(10);
+
+/// Passes on what the audit of one file tells.
+struct OneFile<'a, T> {
+    tracker: &'a Tracker<'a>,
+    tell: &'a T,
+}
+
+impl<T: Fn(TriageEvent<'_>) + Sync> Listen for OneFile<'_, T> {
+    fn progress(&self, progress: Progress) {
+        self.tracker.audit(progress);
+    }
+
+    fn begin(&self, begun: &Begun<'_>) {
+        (self.tell)(TriageEvent::Begun(begun));
+    }
+
+    fn start_over(&self) {
+        (self.tell)(TriageEvent::StartsOver);
+    }
+
+    fn outcome(&self, id: u32, outcome: &Outcome) {
+        (self.tell)(TriageEvent::Outcome(id, outcome));
+    }
+
+    fn trying(&self, id: u32) {
+        (self.tell)(TriageEvent::Trying(id));
+    }
+}
 
 /// Turns the progress of each audit into that of the whole triage. `done` never goes back:
 /// each file counts for as many mutants as its list had, and an audit that tests fewer, as it

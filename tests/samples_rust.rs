@@ -129,9 +129,14 @@ async fn audit_without(
         folder: &folder,
     };
     let mut notes = Vec::new();
-    let results = test_mutants(&context, CancellationToken::new(), |_| {}, &mut notes)
-        .await
-        .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
+    let results = test_mutants(
+        &context,
+        CancellationToken::new(),
+        |_: chaos::schedule::Progress| {},
+        &mut notes,
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("the audit of {file} failed: {failure}, {notes:?}"));
     notes.extend(results.notes_of_file.iter().cloned());
     let known = |m: &&Mutant| results.outcomes.contains_key(&m.id);
     let known: Vec<Mutant> = found.mutants.iter().filter(known).cloned().collect();

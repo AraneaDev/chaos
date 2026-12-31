@@ -1,6 +1,7 @@
 //! A made-up project, for the tests of the logic and of the drawings.
 
 use super::data::{ChangeRow, Detail, Edit, Kind, Known, Listing, Place, Row};
+use super::live::{Begun, Heard, Seen};
 use super::look::{Depth, Look, Mode};
 use super::paint::Tones;
 use super::state::{Event, State};
@@ -206,6 +207,68 @@ fn place(
         changes: changes.collect(),
         words: (!is_missed).then(|| words.into()).into_iter().collect(),
     }
+}
+
+/// What an audit of this file says when it begins.
+pub fn begun() -> Begun {
+    let code = "\
+<?php
+final class Discount
+{
+    public function discount(int $age, float $sum): float
+    {
+        if ($age > 65) {
+            return $sum * 0.9;
+        }
+        return $sum;
+    }
+
+    public function isMember(User $user, int $years): bool
+    {
+        return $years >= 3 && $user->active();
+    }
+
+    public function refund(float $sum): float
+    {
+        $cost = $sum > 50 ? 0 : 5;
+        return max(0, $sum - $cost);
+    }
+}
+";
+    let file = std::path::Path::new("Discount.php");
+    let found = crate::php::find::find_mutants(code, file, &Default::default());
+    Begun {
+        language: crate::project::Language::Php,
+        mutants: found.unwrap().mutants,
+        known: Vec::new(),
+    }
+}
+
+/// An audit that has tried some of them.
+pub fn running() -> State {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('a'));
+    let begun = begun();
+    let mutants = begun.mutants.clone();
+    let total = mutants.len();
+    state.update(Event::Heard(Heard::Begins(Box::new(begun))));
+    let (not_reached, rest): (Vec<_>, Vec<_>) =
+        (mutants.iter()).partition(|m| m.function.contains("refund"));
+    let tried = rest.iter().take(rest.len() * 2 / 3).enumerate();
+    let mut outcomes: Vec<(u32, Seen)> = Vec::new();
+    outcomes.extend(not_reached.iter().map(|m| (m.id, Seen::NotReached)));
+    outcomes.extend(tried.map(|(at, m)| match at % 3 {
+        0 => (m.id, Seen::Missed),
+        _ => (m.id, Seen::Caught),
+    }));
+    for (at, (id, seen)) in outcomes.into_iter().enumerate() {
+        state.update(Event::Heard(Heard::Trying(id)));
+        state.update(Event::Heard(Heard::Outcome(id, seen)));
+        let done = at + 1;
+        state.update(Event::Progress { done, total });
+        state.tick(state.now + 1);
+    }
+    state
 }
 
 pub fn detail() -> Detail {

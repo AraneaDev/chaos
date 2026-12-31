@@ -9,7 +9,7 @@ use chaos::python::find::{FindOptions, find_mutants};
 use chaos::python::instrument::{decode_source, instrument};
 use chaos::python::select::select_tests;
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{Context, Results, test_mutants};
+use chaos::schedule::{Context, Progress, Results, test_mutants};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -231,7 +231,7 @@ pub async fn audit_with(
         deadline: began + settings.time_limit,
         machine: &Machine::now,
     };
-    let results = test_mutants(&context, CancellationToken::new(), |_| {})
+    let results = test_mutants(&context, CancellationToken::new(), |_: Progress| {})
         .await
         .map_err(|e| e.to_string())?;
     let rows = rows_of(file, &found.mutants, &results.outcomes, &found.skipped);

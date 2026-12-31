@@ -4,8 +4,9 @@
 use super::known::{Answer, Said, Shown, Tests};
 use super::lane::Lane;
 use super::{Round, Run, Task, Tested, Together, Without};
+use crate::listen::Listen;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Progress, reason};
+use crate::schedule::reason;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -54,7 +55,7 @@ pub struct Sum {
     pub no_answer: Option<NoAnswer>,
 }
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     /// Tests a mutant with the groups in `Sum::open`, which have not answered yet, each time beside
     /// other tests than in `all`. They can need a test of their file that does not reach the
     /// mutant, or do less because another test did it for them. `Some` when one notices it, and

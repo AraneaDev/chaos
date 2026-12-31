@@ -8,6 +8,7 @@ mod data;
 mod input;
 mod job;
 mod kit;
+mod live;
 mod look;
 mod options;
 mod paint;

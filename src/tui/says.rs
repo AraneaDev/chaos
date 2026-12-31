@@ -35,6 +35,13 @@ pub fn mistake(mutant: &Mutant, language: Language) -> String {
     }
 }
 
+/// `20 -> 21`, on one line.
+pub fn change(mutant: &Mutant) -> String {
+    let from = on_one_line(&mutant.original);
+    let to = without_added_brackets(&from, on_one_line(&mutant.replacement));
+    format!("{from} -> {to}")
+}
+
 /// The test that notices this change, when tests ran it and still passed.
 pub fn test(mutant: &Mutant, around: Around<'_>) -> String {
     let function = called(&mutant.function);

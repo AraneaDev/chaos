@@ -6,7 +6,8 @@ use super::first_run::{Alone, Measured, Seen, plain_job, reaching, run_alone};
 use super::lane::{Env, Halt, Lane, Open};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{Ended, Trial};
-use super::{Board, Failure, Progress, reason};
+use super::{Board, Failure, reason};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::process::Signal;
 use std::collections::{BTreeSet, VecDeque};
@@ -37,7 +38,7 @@ struct Tried {
 }
 
 /// Outcomes go to `board`, except those of the mutants that stay unreached.
-pub async fn try_rest<P: Fn(Progress)>(
+pub async fn try_rest<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &mut Seen,
@@ -136,7 +137,7 @@ pub async fn try_rest<P: Fn(Progress)>(
                     reaching(&tried.tests, id)
                 };
                 let mut trial = Trial::new(tests, id, while_loading, seen.lost);
-                board.begin(env, lane, &trial);
+                board.begin(env, lane, id, &trial);
                 let tested = if while_loading {
                     in_own_session(lane, id, &mut trial).await
                 } else {

@@ -3,18 +3,21 @@
 
 use super::connect::Setup;
 use super::data::{Bare, Listing, Memory, read_detail, read_fresh, read_listing};
-use super::job::{Ended, News, Wishes, Worst};
+use super::job::{Ended, News, Wishes};
+use super::live::Heard;
 use super::state::Event;
 use super::text::{Shown, many, shown};
-use crate::audit::{AuditError, AuditRequest, audit};
+use crate::audit::{AuditError, AuditRequest, audit_told};
 use crate::cli::user_with_host;
 use crate::config::UserSettings;
 use crate::config::edit::{Draft, Scope};
 use crate::host::HostCheck;
 use crate::ignored::{IgnoreReport, IgnoredError, ignore_seen};
+use crate::listen::{self, Listen};
 use crate::mcp::panic_message;
+use crate::mutant::Outcome;
 use crate::project::Language;
-use crate::report::{Report, name};
+use crate::report::Report;
 use crate::runs::{self, RunId};
 use crate::schedule::{Failure, Progress};
 use crate::setup::{self, Answers, Ask, SetupOptions};
@@ -93,7 +96,42 @@ fn hold<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
+/// Passes on what an audit tells. The channel has no limit, so a slow or stuck screen never holds up
+/// the audit.
+struct Teller(Sender<Event>);
+
+impl Teller {
+    fn tell(&self, event: Event) {
+        // Without a screen there is nobody to tell.
+        let _ = self.0.send(event);
+    }
+
+    fn heard(&self, heard: Heard) {
+        self.tell(Event::Heard(heard));
+    }
+}
+
+impl Listen for Teller {
+    fn progress(&self, Progress { done, total }: Progress) {
+        self.tell(Event::Progress { done, total });
+    }
+
+    fn begin(&self, begun: &listen::Begun<'_>) {
+        self.heard(Heard::Begins(Box::new(begun.into())));
+    }
+
+    fn start_over(&self) {
+        self.heard(Heard::StartsOver);
+    }
+
+    fn outcome(&self, id: u32, outcome: &Outcome) {
+        self.heard(Heard::Outcome(id, outcome.into()));
+    }
+
+    fn trying(&self, id: u32) {
+        self.heard(Heard::Trying(id));
+    }
+}
 
 /// The job of this moment, or the last one.
 struct Running {
@@ -214,8 +252,12 @@ fn audited(report: &Report) -> Ended {
     }
 }
 
-fn news(event: &TriageEvent<'_>) -> News {
-    match event {
+fn tell_of_several(teller: &Teller, event: &TriageEvent<'_>) {
+    let news = match event {
+        TriageEvent::Begun(begun) => return teller.begin(begun),
+        TriageEvent::StartsOver => return teller.start_over(),
+        TriageEvent::Outcome(id, outcome) => return teller.outcome(*id, outcome),
+        TriageEvent::Trying(id) => return teller.trying(*id),
         TriageEvent::Chosen(files) => News::Chosen(
             files
                 .iter()
@@ -228,18 +270,14 @@ fn news(event: &TriageEvent<'_>) -> News {
             score: row.score,
             missed: row.survived + row.not_reached,
             worst: row.worst.as_ref().map(|worst| {
-                let to = worst.replacements.first();
-                let to = to.map_or_else(String::new, |to| worst.shown_change(to));
-                Worst {
-                    line: worst.line,
-                    mutator: name(worst.mutator).into(),
-                    change: shown(format!("{}  ->  {to}", worst.shown())),
-                }
+                let to = worst.replacements.first().cloned();
+                (worst.line, worst.mutator, to.unwrap_or_default())
             }),
         },
         TriageEvent::NothingToChange(name) => News::Nothing(shown(name)),
         TriageEvent::Failed { file, reason } => News::Failed(shown(file), shown(reason)),
-    }
+    };
+    teller.tell(Event::News(news));
 }
 
 fn triaged(report: &TriageReport) -> Shown {
@@ -449,8 +487,8 @@ impl Shop {
                         time_limit: wishes.time_limit.map(Duration::from_secs),
                         fresh: wishes.fresh,
                     };
-                    self.work(&mut job, |user, stop, progress| async move {
-                        audit(request, &user, stop, progress)
+                    self.work(&mut job, |user, stop, teller| async move {
+                        audit_told(request, &user, stop, teller)
                             .await
                             .map(|report| audited(&report))
                     });
@@ -464,15 +502,12 @@ impl Shop {
                         strings: None,
                         fresh: false,
                     };
-                    let events = self.events.clone();
-                    self.work(&mut job, |user, stop, progress| async move {
+                    self.work(&mut job, |user, stop, teller| async move {
                         let progress = |at: TriageProgress| {
                             let (done, total) = (at.done, at.total);
-                            progress(Progress { done, total });
+                            teller.progress(Progress { done, total });
                         };
-                        let tell = |event: TriageEvent<'_>| {
-                            let _ = events.send(Event::News(news(&event)));
-                        };
+                        let tell = |event: TriageEvent<'_>| tell_of_several(&teller, &event);
                         let cancelled = stop.clone();
                         let report = triage_told(request, &user, stop, progress, tell).await?;
                         Ok(match cancelled.is_cancelled() {
@@ -481,12 +516,11 @@ impl Shop {
                         })
                     });
                 }
-                Some(Order::Verify(run)) => {
-                    self.work(&mut job, |user, stop, progress| async move {
-                        let report = verify(&run, None, &user, stop, progress).await?;
-                        Ok(Ended::Verified(Box::new(report)))
-                    })
-                }
+                Some(Order::Verify(run)) => self.work(&mut job, |user, stop, teller| async move {
+                    let progress = |at: Progress| teller.progress(at);
+                    let report = verify(&run, None, &user, stop, progress).await?;
+                    Ok(Ended::Verified(Box::new(report)))
+                }),
                 Some(Order::Refresh(files)) => self.refresh(Some(files)),
                 Some(Order::Open(run)) => {
                     let lost = Err("Reading this run stopped unexpectedly.".into());
@@ -518,16 +552,13 @@ impl Shop {
     fn work<F>(
         &self,
         job: &mut Option<Running>,
-        start: impl FnOnce(Arc<UserSettings>, CancellationToken, OnProgress) -> F,
+        start: impl FnOnce(Arc<UserSettings>, CancellationToken, Teller) -> F,
     ) where
         F: Future<Output = Result<Ended, AuditError>> + Send + 'static,
     {
         let stop = CancellationToken::new();
-        let events = self.events.clone();
-        let progress: OnProgress = Box::new(move |Progress { done, total }| {
-            let _ = events.send(Event::Progress { done, total });
-        });
-        let task = start(Arc::clone(&self.user), stop.clone(), progress);
+        let teller = Teller(self.events.clone());
+        let task = start(Arc::clone(&self.user), stop.clone(), teller);
         let before = job.take().map(|job| job.end);
         let (events, stopped) = (self.events.clone(), stop.clone());
         let end = tokio::spawn(async move {
@@ -671,5 +702,24 @@ impl Shop {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_that_is_stuck_or_gone_never_holds_up_the_audit() {
+        let (events, inbox) = std::sync::mpsc::channel();
+        let teller = Teller(events);
+        for id in 0..50_000 {
+            teller.trying(id);
+            teller.outcome(id, &Outcome::NotReached);
+        }
+        assert_eq!(inbox.try_iter().count(), 100_000);
+        drop(inbox);
+        teller.outcome(1, &Outcome::TimedOut);
+        teller.progress(Progress { done: 1, total: 1 });
     }
 }

@@ -9,7 +9,7 @@ use chaos::limits::Machine;
 use chaos::mutant::Outcome;
 use chaos::project::{locate, open_project};
 use chaos::sandbox::Sandbox;
-use chaos::schedule::{ONE_AT_A_TIME, Results};
+use chaos::schedule::{ONE_AT_A_TIME, Progress, Results};
 use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
@@ -135,7 +135,7 @@ impl World {
             },
         };
         let stop = CancellationToken::new();
-        let results = test_mutants(&context, stop, |_| {}, &mut Vec::new()).await;
+        let results = test_mutants(&context, stop, |_: Progress| {}, &mut Vec::new()).await;
         assert_eq!(processes_in(&self.base), Vec::<String>::new());
         results.unwrap()
     }

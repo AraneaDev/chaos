@@ -15,6 +15,7 @@ use chaos::php::session::runtime_path;
 use chaos::sandbox::Sandbox;
 use chaos::schedule::{Failure, ONE_AT_A_TIME, Progress, Results};
 use common::php;
+use common::told::Told;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -178,7 +179,9 @@ impl World {
             let length = fs::metadata(&whole).map_or(0, |of| of.len());
             self.progress.borrow_mut().push((progress.done, length));
         };
-        let results = test_mutants(&context, stop.clone(), progress, &mut self.notes).await;
+        let told = Told::new(progress);
+        let results = test_mutants(&context, stop.clone(), &told, &mut self.notes).await;
+        told.check(&results);
         if let Ok(results) = &results {
             self.notes.extend(results.notes_of_file.iter().cloned());
         }

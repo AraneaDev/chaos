@@ -1,5 +1,6 @@
 //! Audits of a small package, with the real cargo.
 
+use crate::common::told::Told;
 use crate::rust::{Opened, Repo};
 use chaos::config::Settings;
 use chaos::limits::Machine;
@@ -126,7 +127,9 @@ impl World {
             token: 7,
             folder: &folder,
         };
-        let results = test_mutants(&context, stop, |_| (), &mut self.notes).await;
+        let told = Told::new(|_| ());
+        let results = test_mutants(&context, stop, &told, &mut self.notes).await;
+        told.check(&results);
         if let Ok(results) = &results {
             self.notes.extend(results.notes_of_file.iter().cloned());
         }

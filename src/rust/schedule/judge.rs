@@ -5,12 +5,13 @@ use super::Work;
 use super::first_run::{Known, Seen};
 use super::lane::{Active, Lane, Ran, Said};
 use super::whole::Left;
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::rust::session::End;
 use crate::schedule::bounds::Halt;
 use crate::schedule::queue::{Task, drain};
 use crate::schedule::trial::limit;
-use crate::schedule::{Failure, Progress, Tally, reason};
+use crate::schedule::{Failure, Tally, reason};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -95,7 +96,7 @@ impl Heard {
     }
 }
 
-impl<'a, P: Fn(Progress)> Judge<'a, P> {
+impl<'a, P: Listen> Judge<'a, P> {
     pub fn new(work: &'a Work<'a>, seen: &'a Seen, tally: &'a Mutex<Tally<P>>) -> Judge<'a, P> {
         Judge {
             work,
@@ -150,6 +151,7 @@ impl<'a, P: Fn(Progress)> Judge<'a, P> {
     }
 
     async fn judge_one(&self, lanes: &mut [Lane<'a>], id: u32) -> Result<(), Failure> {
+        self.tally.lock().unwrap().trying(id);
         let task = Task::new(id);
         let mut heard = Heard::default();
         let mut tested = self.test(lanes, &task, &mut heard).await;

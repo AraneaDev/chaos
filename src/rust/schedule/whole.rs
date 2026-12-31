@@ -4,12 +4,13 @@
 use super::first_run::{LeftOut, by_program};
 use super::judge::Judge;
 use super::lane::{Active, Lane, Ran, Said};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::rust::session::{End, Tests, memory_for};
 use crate::schedule::bounds::Halt;
 use crate::schedule::queue::{Task, drain};
 use crate::schedule::trial::limit;
-use crate::schedule::{Failure, Progress, reason};
+use crate::schedule::{Failure, reason};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -85,7 +86,7 @@ enum Answer {
     Unsure(&'static str),
 }
 
-impl<'a, P: Fn(Progress)> Judge<'a, P> {
+impl<'a, P: Listen> Judge<'a, P> {
     /// Runs the tests of the survivors once more without a change. Those that fail now, or reach
     /// something else than before, do not do the same in every run.
     pub async fn look_again(&self, lanes: &mut [Lane<'a>], left: &mut Left) -> Result<(), Failure> {

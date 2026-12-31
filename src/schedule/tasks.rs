@@ -5,7 +5,8 @@ use super::first_run::Seen;
 use super::lane::{Env, Halt, Lane, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::Trial;
-use super::{Board, Failure, Progress, reason};
+use super::{Board, Failure, reason};
+use crate::listen::Listen;
 use crate::mutant::Outcome;
 
 /// A mutant that has to be tested.
@@ -32,7 +33,7 @@ impl Task {
 }
 
 /// Tests all these mutants.
-pub async fn test_all<P: Fn(Progress)>(
+pub async fn test_all<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &Seen,
@@ -65,14 +66,14 @@ fn not_run(halt: Halt) -> Result<Tested, Failure> {
 }
 
 /// Runs the tests of `trial` with its mutant.
-async fn run<P: Fn(Progress)>(
+async fn run<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     board: &Board<P>,
     task: &mut Task,
     trial: &mut Trial,
 ) -> Result<Tested, Halt> {
-    board.begin(env, lane, trial);
+    board.begin(env, lane, task.id, trial);
     lane.begin();
     let tested = if task.while_loading {
         in_own_session(lane, task.id, trial).await
@@ -86,7 +87,7 @@ async fn run<P: Fn(Progress)>(
 
 /// Tests one mutant. Gives the task back when the result can come from what else ran, but
 /// never on the last try.
-async fn test<P: Fn(Progress)>(
+async fn test<P: Listen>(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
     seen: &Seen,

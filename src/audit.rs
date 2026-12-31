@@ -12,6 +12,7 @@ use crate::fingerprint::{
 use crate::identity::{MutantKey, Split, Subset, keys};
 use crate::ignored::{Entry, IgnoredChange, IgnoredError, load_ignored};
 use crate::limits::Machine;
+use crate::listen::{Begun, Lent, Listen};
 use crate::mutant::{Mutant, Mutator, Outcome, Skipped};
 use crate::project::{Language, Location, Project, SetupError, locate, open_project};
 use crate::python::compiler::Compiler;
@@ -545,6 +546,19 @@ pub async fn audit_on(
     report
 }
 
+/// `audit` for who wants to know of each outcome when it is there.
+pub async fn audit_told(
+    request: AuditRequest,
+    user: &UserSettings,
+    stop: CancellationToken,
+    listen: impl Listen + Send + Sync,
+) -> Result<Report, AuditError> {
+    let builds = Arc::new(BuildFolders::default());
+    let report = audit_with(request, user, stop, listen, &builds, &Machine::now).await;
+    remove_builds(builds).await?;
+    report
+}
+
 /// Deleting many files takes a while.
 pub(crate) async fn remove_builds(builds: Arc<BuildFolders>) -> Result<(), AuditError> {
     blocking(move || builds.remove()).await
@@ -555,7 +569,7 @@ pub(crate) async fn audit_with(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress) + Send + Sync,
+    listen: impl Listen + Send + Sync,
     builds: &Arc<BuildFolders>,
     machine: &(dyn Fn() -> Machine + Sync),
 ) -> Result<Report, AuditError> {
@@ -570,7 +584,7 @@ pub(crate) async fn audit_with(
         builds,
         machine,
     };
-    audit_located(request, user, stop, progress, located, &mut notes)
+    audit_located(request, user, stop, listen, located, &mut notes)
         .await
         .map_err(|error| error.noted(&notes))
 }
@@ -588,7 +602,7 @@ async fn audit_located(
     request: AuditRequest,
     user: &UserSettings,
     stop: CancellationToken,
-    progress: impl Fn(Progress) + Send + Sync,
+    listen: impl Listen + Send + Sync,
     located: Located<'_>,
     notes: &mut Vec<String>,
 ) -> Result<Report, AuditError> {
@@ -669,7 +683,7 @@ async fn audit_located(
         reused,
         mut notes_of_file,
         skipped,
-    } = job.run(location, stop, any(&progress), notes).await?;
+    } = job.run(location, stop, any(&listen), notes).await?;
     if let Some(results) = &mut results {
         read.put_back(&mut results.outcomes);
     }
@@ -858,7 +872,7 @@ impl Job<'_> {
         self,
         location: Location,
         stop: CancellationToken,
-        progress: impl Fn(Progress),
+        listen: impl Listen,
         notes: &mut Vec<String>,
     ) -> Result<Tested, AuditError> {
         let Job {
@@ -901,7 +915,7 @@ impl Job<'_> {
         let all_looked_at = Instant::now() < deadline;
         if read.chosen.is_empty() {
             // Nothing to test, so there is nothing to copy or run.
-            progress(Progress { done: 0, total: 0 });
+            listen.progress(Progress { done: 0, total: 0 });
             return Ok(Tested {
                 project,
                 read,
@@ -966,6 +980,12 @@ impl Job<'_> {
         let (earlier, earlier_runs) = earlier;
         let (carried, to_test) = Carried::of(&read, &earlier);
         check(&stop)?;
+        listen.begin(&Begun {
+            source: &read.source,
+            language,
+            mutants: &counted(&read, &to_test),
+            known: &carried.outcomes,
+        });
         // The runs the results come from, newest first, as their notes are repeated.
         let mut carriers: Vec<RunId> = Vec::new();
         for (id, _) in &carried.reused {
@@ -976,7 +996,7 @@ impl Job<'_> {
         }
         if to_test.is_empty() {
             // All is known, so there is nothing to copy or run.
-            progress(Progress { done: 0, total: 0 });
+            listen.progress(Progress { done: 0, total: 0 });
             let before = notes.len();
             let skipped =
                 SkippedTests::told(skipped_in(&earlier_runs, &earlier, &carried.outcomes), true);
@@ -1031,10 +1051,10 @@ impl Job<'_> {
                 builds,
             };
             match &runner {
-                TestRunner::Pytest => steps.python(stop, progress).await,
-                TestRunner::Node(runner) => steps.typescript(runner, stop, progress, notes).await,
-                TestRunner::PhpUnit(runner) => steps.php(runner, stop, progress, notes).await,
-                TestRunner::Cargo(workspace) => steps.rust(workspace, stop, progress, notes).await,
+                TestRunner::Pytest => steps.python(stop, listen).await,
+                TestRunner::Node(runner) => steps.typescript(runner, stop, listen, notes).await,
+                TestRunner::PhpUnit(runner) => steps.php(runner, stop, listen, notes).await,
+                TestRunner::Cargo(workspace) => steps.rust(workspace, stop, listen, notes).await,
             }
         }
         .await;
@@ -1251,7 +1271,7 @@ impl Steps<'_> {
     async fn python(
         self,
         stop: CancellationToken,
-        progress: impl Fn(Progress),
+        listen: impl Listen,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let deadline = self.deadline;
         let instrumented = blocking({
@@ -1284,7 +1304,7 @@ impl Steps<'_> {
             deadline,
             machine: self.machine,
         };
-        let results = test_mutants(&context, stop, progress).await?;
+        let results = test_mutants(&context, stop, listen).await?;
         Ok((results, instrumented.left_out))
     }
 
@@ -1292,7 +1312,7 @@ impl Steps<'_> {
         self,
         runner: &Runner,
         stop: CancellationToken,
-        progress: impl Fn(Progress),
+        listen: impl Listen,
         notes: &mut Vec<String>,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let instrumented = blocking({
@@ -1315,7 +1335,7 @@ impl Steps<'_> {
             deadline: self.deadline,
             machine: self.machine,
         };
-        let results = typescript::schedule::test_mutants(&context, stop, progress, notes).await?;
+        let results = typescript::schedule::test_mutants(&context, stop, listen, notes).await?;
         Ok((results, instrumented.left_out))
     }
 
@@ -1323,7 +1343,7 @@ impl Steps<'_> {
         self,
         runner: &php::runner::Runner,
         stop: CancellationToken,
-        progress: impl Fn(Progress),
+        listen: impl Listen,
         notes: &mut Vec<String>,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let runtime = php::session::runtime_path(self.sandbox)
@@ -1356,7 +1376,7 @@ impl Steps<'_> {
             deadline: self.deadline,
             machine: self.machine,
         };
-        let results = php::schedule::test_mutants(&context, stop, progress, notes).await?;
+        let results = php::schedule::test_mutants(&context, stop, listen, notes).await?;
         Ok((results, instrumented.left_out))
     }
 
@@ -1364,7 +1384,7 @@ impl Steps<'_> {
         self,
         workspace: &Workspace,
         stop: CancellationToken,
-        progress: impl Fn(Progress),
+        listen: impl Listen,
         notes: &mut Vec<String>,
     ) -> Result<(Results, Vec<LeftOut>), AuditError> {
         let folder = blocking({
@@ -1395,7 +1415,7 @@ impl Steps<'_> {
             token: crate::sandbox::random_u32().max(1),
             folder: &folder,
         };
-        let mut results = rust::schedule::test_mutants(&context, stop, progress, notes).await?;
+        let mut results = rust::schedule::test_mutants(&context, stop, listen, notes).await?;
         let mut left_out = Vec::new();
         if let Some(of_rust) = &mut results.of_rust {
             left_out.clone_from(&of_rust.left_out);
@@ -1417,10 +1437,18 @@ fn check(stop: &CancellationToken) -> Result<(), AuditError> {
 }
 
 /// As one type for everyone who audits. Otherwise the whole engine is in the binary once for each.
-pub(crate) fn any(
-    progress: &(impl Fn(Progress) + Send + Sync),
-) -> &(dyn Fn(Progress) + Send + Sync) {
-    progress
+pub(crate) fn any<'a>(
+    listen: &'a (impl Listen + Send + Sync),
+) -> Lent<'a, dyn Listen + Send + Sync + 'a> {
+    Lent(listen)
+}
+
+/// The mutants that end up in the numbers: the chosen ones, and those that are tested instead of
+/// what covers them.
+fn counted<'a>(read: &'a Read, to_test: &'a [Mutant]) -> Vec<&'a Mutant> {
+    let chosen: BTreeSet<u32> = read.chosen.iter().map(|m| m.id).collect();
+    let more = to_test.iter().filter(|m| !chosen.contains(&m.id));
+    read.chosen.iter().chain(more).collect()
 }
 
 /// Runs `work` where it may block. It is always waited for, so what it makes is dropped

@@ -173,12 +173,14 @@ fn of_row(state: &State, sum: &Sum, row: &Row) -> Next {
         };
     }
     let is_weakest = state.files.row == 0 && state.files.search.is_empty();
-    let only = if sign(score).0 == super::score::MISSED {
-        "only "
-    } else {
-        ""
+    let only = match sign(score).0 {
+        super::score::MISSED => "only ",
+        _ => "",
     };
-    let caught = format!("{only}{caught} of {} mistakes are caught.", count.scored());
+    let caught = match caught {
+        0 => format!("none of its {} is caught.", many(count.scored(), "mistake")),
+        _ => format!("{only}{caught} of {} mistakes are caught.", count.scored()),
+    };
     let says = shown(match (is_weakest, &state.files.folder) {
         (true, None) => format!("is the weakest file: {caught}"),
         (true, Some(_)) => format!("is the weakest file here: {caught}"),

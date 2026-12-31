@@ -48,6 +48,7 @@ mod whole;
 use crate::config::Settings;
 use crate::find::Found;
 use crate::limits::Machine;
+use crate::listen::Listen;
 use crate::mutant::{Mutant, Outcome};
 use crate::php::instrument::Instrumented;
 use crate::php::runner::Runner;
@@ -56,9 +57,7 @@ use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::queue::Task;
-use crate::schedule::{
-    Failure, Progress, Results, Tally, reason, stopped_later_note, why_one_worker,
-};
+use crate::schedule::{Failure, Results, Tally, reason, stopped_later_note, why_one_worker};
 use crate::select::Selection;
 use answers::{NoAnswer, Sum, Taken};
 use doubts::Doubts;
@@ -120,7 +119,7 @@ impl Work<'_> {
 pub async fn test_mutants(
     ctx: &Context<'_>,
     stop: CancellationToken,
-    progress: impl Fn(Progress),
+    listen: impl Listen,
     notes: &mut Vec<String>,
 ) -> Result<Results, Failure> {
     let work = Work {
@@ -128,7 +127,7 @@ pub async fn test_mutants(
         bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
         stops: Mutex::default(),
     };
-    let tally = Mutex::new(Tally::new(ctx.mutants.len(), progress));
+    let tally = Mutex::new(Tally::new(ctx.mutants.len(), listen));
     notes.extend(unusable_note(&ctx.selection.unusable, &ctx.project.root));
     let results = {
         let testing = audit(&work, &tally, notes);
@@ -179,7 +178,7 @@ fn unusable_note(files: &[PathBuf], root: &Path) -> Option<String> {
     ))
 }
 
-async fn audit<'a, P: Fn(Progress)>(
+async fn audit<'a, P: Listen>(
     work: &'a Work<'a>,
     tally: &'a Mutex<Tally<P>>,
     notes: &mut Vec<String>,
@@ -322,7 +321,7 @@ async fn audit<'a, P: Fn(Progress)>(
     }))
 }
 
-impl<P: Fn(Progress)> Tally<P> {
+impl<P: Listen> Tally<P> {
     /// Whole files can still notice one that has survived.
     fn set_or_wait(&mut self, id: u32, outcome: Outcome) {
         match outcome {
@@ -387,7 +386,7 @@ struct Round<'a, P> {
     survived: Mutex<BTreeMap<u32, Vec<Tests>>>,
 }
 
-impl<'a, P: Fn(Progress)> Round<'a, P> {
+impl<'a, P: Listen> Round<'a, P> {
     fn new(work: &'a Work<'a>, known: Known, tally: &'a Mutex<Tally<P>>) -> Round<'a, P> {
         Round {
             work,
@@ -466,6 +465,7 @@ impl<'a, P: Fn(Progress)> Round<'a, P> {
 
     /// Tests a mutant. With `fresh` nothing is taken from what tests did before without one.
     async fn test(&self, lane: &mut Lane<'a>, task: &Task, fresh: bool) -> Result<Tested, Halt> {
+        self.tally.lock().unwrap().trying(task.id);
         let mut all = Vec::new();
         for tests in self.known.for_mutant(task.id) {
             all.extend(self.known.split(tests, &|tests| lane.fits(tests)));

@@ -13,6 +13,7 @@ use chaos::typescript::find::find_mutants;
 use chaos::typescript::instrument::instrument;
 use chaos::typescript::runner::find_runner;
 use chaos::typescript::schedule::{Context, test_mutants};
+use common::told::Told;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -167,7 +168,9 @@ impl World {
             deadline: Instant::now() + self.settings.time_limit,
             machine: &machine,
         };
-        let results = test_mutants(&context, stop.clone(), |_| {}, &mut self.notes).await;
+        let told = Told::new(|_| {});
+        let results = test_mutants(&context, stop.clone(), &told, &mut self.notes).await;
+        told.check(&results);
         if let Ok(results) = &results {
             self.notes.extend(results.notes_of_file.iter().cloned());
         }
