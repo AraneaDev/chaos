@@ -754,7 +754,7 @@ This is about Infection 0.35.8 with its default settings, as its code has it.
 | Time for one change | 3 times the usual time and 2 seconds | 10 seconds |
 | Switching changes off | By kind, with `mutations_off`, or one at a time with `chaos ignore` | Also with an `@infection-ignore-all` comment |
 
-I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos made about 2.4 times as many changes. That was before Chaos left out changes that another one covers. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. On four of these files, with all their tests and with opcache, Chaos took 3 to 5 times as long as Infection. Chaos had one worker there, and Infection two threads. `bench/compare_php.py` makes this comparison for a file of yours.
+I ran both tools on five files of another project of mine, once with all their tests and once with half of them. Chaos made about 2.4 times as many changes. That was before Chaos left out changes that another one covers. Changes of visibility aside, every line where a change of Infection went unnoticed also had one of Chaos that did. On four of these files, with all their tests, with opcache and with one worker for each tool, Chaos now tests 1,369 changes in 347 seconds and Infection 743 in 178. That is about 0.25 seconds for each change with Chaos and 0.24 with Infection. The machine did other work too. Infection can also use more threads, and Chaos always tests one change at a time. `bench/compare_php.py` makes this comparison for a file of yours.
 
 ### Compared with Stryker
 
@@ -774,7 +774,7 @@ This is about Stryker 10.2 with its default settings, as its code and the descri
 | Types | Not checked | Checked when you add a checker plugin |
 | Switching changes off | By kind, with `mutations_off` | Also by line, with a `// Stryker disable` comment |
 
-I ran both tools on five files of two projects of mine that use vitest, each file with its own test file, and both tools with one worker. Chaos tested 915 changes in 453 seconds and Stryker 542 in 176, with the first run counted in. That is about 0.5 seconds for each change with Chaos and 0.32 with Stryker. The machine did other work too, and more of it while Chaos ran, so the real difference is probably smaller. Stryker can also use more workers, and Chaos always tests one change at a time.
+I ran both tools on five files of two projects of mine that use vitest, each file with its own test file, and both tools with one worker. Both ran in turn, twice. Chaos tested 915 changes in 403 seconds and Stryker 542 in 217, with the first run counted in. That is about 0.44 seconds for each change with Chaos and 0.40 with Stryker. The machine did other work too. Every line where a change of Stryker went unnoticed also had one of Chaos that did. Stryker can also use more workers, and Chaos always tests one change at a time.
 
 ### The interpreter
 
