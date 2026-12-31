@@ -9,71 +9,71 @@ Arithmetic 32 age
 Arithmetic 64 Cart.rows
     $a + $b -> $a - $b
     + can be -
-    Write a test of Cart.rows() that fails when + becomes -.
+    Write a test that fails when + becomes -.
 Arithmetic 64 Cart.rows
     $a - $b -> $a + $b
     - can be +
-    Write a test of Cart.rows() that fails when - becomes +.
+    Write a test that fails when - becomes +.
 Arithmetic 64 Cart.rows
     $a * $b -> $a + $b
     * can be +
-    Write a test of Cart.rows() that fails when * becomes +.
+    Write a test that fails when * becomes +.
 Arithmetic 64 Cart.rows
     $a / $b -> $a + $b
     / can be +
-    Write a test of Cart.rows() that fails when / becomes +.
+    Write a test that fails when / becomes +.
 Arithmetic 64 Cart.rows
     $a % $b -> $a + $b
     % can be +
-    Write a test of Cart.rows() that fails when % becomes +.
+    Write a test that fails when % becomes +.
 Arithmetic 64 Cart.rows
     $a ** $b -> $a + $b
     ** can be +
-    Write a test of Cart.rows() that fails when ** becomes +.
+    Write a test that fails when ** becomes +.
 Arithmetic 64 Cart.rows
     $a & $b -> $a | $b
     & can be |
-    Write a test of Cart.rows() that fails when & becomes |.
+    Write a test that fails when & becomes |.
 Arithmetic 64 Cart.rows
     $a | $b -> $a & $b
     | can be &
-    Write a test of Cart.rows() that fails when | becomes &.
+    Write a test that fails when | becomes &.
 Arithmetic 64 Cart.rows
     $a ^ $b -> $a & $b
     ^ can be &
-    Write a test of Cart.rows() that fails when ^ becomes &.
+    Write a test that fails when ^ becomes &.
 Arithmetic 64 Cart.rows
     $a << $b -> $a & $b
     << can be &
-    Write a test of Cart.rows() that fails when << becomes &.
+    Write a test that fails when << becomes &.
 Arithmetic 64 Cart.rows
     $a >> $b -> $a & $b
     >> can be &
-    Write a test of Cart.rows() that fails when >> becomes &.
+    Write a test that fails when >> becomes &.
 Arithmetic 68 Cart.rows
     floor($a) -> round($a)
     floor can be round
-    Write a test of Cart.rows() that fails when floor becomes round.
+    Write a test that fails when floor becomes round.
 Arithmetic 68 Cart.rows
     floor($a) -> ceil($a)
     floor can be ceil
-    Write a test of Cart.rows() that fails when floor becomes ceil.
+    Write a test that fails when floor becomes ceil.
 Arithmetic 68 Cart.rows
     round($a) -> floor($a)
     round can be floor
-    Write a test of Cart.rows() that fails when round becomes floor.
+    Write a test that fails when round becomes floor.
 Arithmetic 68 Cart.rows
     round($a) -> ceil($a)
     round can be ceil
-    Write a test of Cart.rows() that fails when round becomes ceil.
+    Write a test that fails when round becomes ceil.
 Arithmetic 68 Cart.rows
     ceil($a) -> round($a)
     ceil can be round
-    Write a test of Cart.rows() that fails when ceil becomes round.
+    Write a test that fails when ceil becomes round.
 Arithmetic 68 Cart.rows
     ceil($a) -> floor($a)
     ceil can be floor
-    Write a test of Cart.rows() that fails when ceil becomes floor.
+    Write a test that fails when ceil becomes floor.
 Assignment 16 age
     $i++ -> $i--
     ++ can be --
@@ -97,51 +97,59 @@ Assignment 41 Cart.total
 Assignment 65 Cart.rows
     $a++ -> $a--
     ++ can be --
-    Write a test of Cart.rows() that fails when ++ becomes --.
+    Write a test that fails when ++ becomes --.
 Assignment 65 Cart.rows
     --$b -> ++$b
     -- can be ++
-    Write a test of Cart.rows() that fails when -- becomes ++.
+    Write a test that fails when -- becomes ++.
 Assignment 71 Cart.rows
     $last += $b -> $last -= $b
     += can be -=
-    Write a test of Cart.rows() that fails when += becomes -=.
+    Write a test that fails when += becomes -=.
 Assignment 71 Cart.rows
     $last -= 1 -> $last += 1
     -= can be +=
-    Write a test of Cart.rows() that fails when -= becomes +=.
+    Write a test that fails when -= becomes +=.
 Assignment 71 Cart.rows
     $last *= 2 -> $last += 2
     *= can be +=
-    Write a test of Cart.rows() that fails when *= becomes +=.
+    Write a test that fails when *= becomes +=.
 Assignment 71 Cart.rows
     $last ??= 3 -> $last = 3
     ??= can be =
-    Write a test of Cart.rows() that fails when ??= becomes =.
+    Write a test that fails when ??= becomes =.
 Assignment 71 Cart.rows
     $last .= 'x' -> $last = 'x'
     .= can be =
-    Write a test of Cart.rows() that fails when .= becomes =.
+    Write a test that fails when .= becomes =.
 Block 9 age
     { return $x + 1; } -> {}
     the body of this function can be left out
     Write a test of age() that fails when the body of this function is left out.
-Block 83 Cart.none
+Block 84 Cart.__construct
+    { $this->b = $a > 1; } -> {}
+    the body of __construct() can be left out
+    Write a test that fails when the body of __construct() is left out.
+Block 85 Cart.made
+    { if ($a > 1) { log(0); } ... } -> {}
+    the whole body can be left out
+    Write a test of Cart.made() that fails when the whole body is left out.
+Block 87 Cart.none
     { return; } -> {}
     the whole body can be left out
     Write a test of Cart.none() that fails when the whole body is left out.
-Block 84 Cart.self
+Block 88 Cart.self
     { yield 1; yield from $this->a; return $this; } -> {}
     the whole body can be left out
     Write a test of Cart.self() that fails when the whole body is left out.
 Boolean 68 Cart.rows
     true -> false
     true can be false
-    Write a test of Cart.rows() that fails when true becomes false.
-Boolean 79 Cart.rows
+    Write a test that fails when true becomes false.
+Boolean 80 Cart.rows
     false -> true
     false can be true
-    Write a test of Cart.rows() that fails when false becomes true.
+    Write a test that fails when false becomes true.
 Boundary 10 age
     $x > 1 -> $x >= 1
     exactly 1 goes unnoticed
@@ -153,7 +161,7 @@ Boundary 10 age
 Boundary 11 age
     $total > LIMIT -> $total >= LIMIT
     exactly LIMIT goes unnoticed
-    Call age() so that $total is exactly LIMIT, and check what it returns. The mistake has to change that.
+    Call age() so that $total is exactly LIMIT, and check something that the mistake changes.
 Boundary 14 age
     $total > 3 -> $total >= 3
     exactly 3 goes unnoticed
@@ -177,27 +185,47 @@ Boundary 31 age
 Boundary 62 Cart.rows
     $a <=> $b -> $b <=> $a
     $a <=> $b can be $b <=> $a
-    Write a test of Cart.rows() that fails when $a <=> $b becomes $b <=> $a.
+    Write a test that fails when $a <=> $b becomes $b <=> $a.
 Boundary 63 Cart.rows
     $a > 0 -> $a >= 0
     exactly 0 goes unnoticed
-    Call Cart.rows() so that $a is exactly 0, and check something that the mistake changes.
+    Write a test in which $a is exactly 0, and check something that the mistake changes.
 Boundary 63 Cart.rows
     $a > 0 -> $a < 0
     > can be <
-    Write a test of Cart.rows() that fails when > becomes <.
+    Write a test that fails when > becomes <.
 Boundary 75 Cart.rows
     $a > 1 -> $a >= 1
     exactly 1 goes unnoticed
-    Call Cart.rows() so that $a is exactly 1, and check something that the mistake changes.
-Boundary 82 Cart.kind
+    Write a test in which $a is exactly 1, and check something that the mistake changes.
+Boundary 83 Cart.kind
     $x > 1 -> $x >= 1
     exactly 1 goes unnoticed
-    Call Cart.kind() so that $x is exactly 1, and check something that the mistake changes.
-Boundary 82 Cart.kind
+    Call Cart.kind() so that $x is exactly 1, and check what it returns. The mistake has to change that.
+Boundary 83 Cart.kind
     $x > 1 -> $x < 1
     > can be <
     Write a test of Cart.kind() that fails when > becomes <.
+Boundary 84 Cart.__construct
+    $a > 1 -> $a >= 1
+    exactly 1 goes unnoticed
+    Write a test in which $a is exactly 1, and check something that the mistake changes.
+Boundary 84 Cart.__construct
+    $a > 1 -> $a < 1
+    > can be <
+    Write a test that fails when > becomes <.
+Boundary 85 Cart.made
+    $a > 1 -> $a >= 1
+    exactly 1 goes unnoticed
+    Call Cart.made() so that $a is exactly 1, and check something that the mistake changes.
+Boundary 85 Cart.made
+    $a > 1 -> $a < 1
+    > can be <
+    Write a test of Cart.made() that fails when > becomes <.
+Boundary 86 Cart.made
+    $a > 2 -> $a >= 2
+    exactly 2 goes unnoticed
+    Call Cart.made() so that $a is exactly 2, and check what it returns. The mistake has to change that.
 Branch 46 Cart.total
     finally { $this->close(); } -> { $this->close(); }
     the word finally can be left out
@@ -241,191 +269,195 @@ Call 53 Cart.total
 Call 72 Cart.rows
     $this->push($this->size)->then(3); -> ;
     $this->push()->then() can be left out
-    Write a test of Cart.rows() that fails when $this->push()->then() is left out.
+    Write a test that fails when $this->push()->then() is left out.
 Call 73 Cart.rows
     self::made($a); -> ;
     self::made() can be left out
-    Write a test of Cart.rows() that fails when self::made() is left out.
+    Write a test that fails when self::made() is left out.
+Call 85 Cart.made
+    log(0); -> ;
+    log() can be left out
+    Write a test of Cart.made() that fails when log() is left out.
 Cast 67 Cart.rows
     (int) $a -> $a
     (int) can be left out
-    Write a test of Cart.rows() that fails when (int) is left out.
+    Write a test that fails when (int) is left out.
 Cast 67 Cart.rows
     (string) $a -> $a
     (string) can be left out
-    Write a test of Cart.rows() that fails when (string) is left out.
+    Write a test that fails when (string) is left out.
 Cast 67 Cart.rows
     (bool) $b -> $b
     (bool) can be left out
-    Write a test of Cart.rows() that fails when (bool) is left out.
+    Write a test that fails when (bool) is left out.
 Cast 67 Cart.rows
     (array) $b -> $b
     (array) can be left out
-    Write a test of Cart.rows() that fails when (array) is left out.
+    Write a test that fails when (array) is left out.
 Cast 67 Cart.rows
     (float) $a -> $a
     (float) can be left out
-    Write a test of Cart.rows() that fails when (float) is left out.
+    Write a test that fails when (float) is left out.
 Chain 66 Cart.rows
     $a?->b -> $a->b
     the ? here can be left out
-    Write a test of Cart.rows() that fails when the ? here is left out.
+    Write a test that fails when the ? here is left out.
 Chain 66 Cart.rows
     $a?->b->c(1)?->d -> $a?->b->c(1)->d
     $a?->b->c(1)?->d can be $a?->b->c(1)->d
-    Write a test of Cart.rows() that fails when $a?->b->c(1)?->d becomes $a?->b->c(1)->d.
+    Write a test that fails when $a?->b->c(1)?->d becomes $a?->b->c(1)->d.
 Chain 66 Cart.rows
     $a?->b->c(1)?->d -> $a->b->c(1)?->d
     $a?->b->c(1)?->d can be $a->b->c(1)?->d
-    Write a test of Cart.rows() that fails when $a?->b->c(1)?->d becomes $a->b->c(1)?->d.
+    Write a test that fails when $a?->b->c(1)?->d becomes $a->b->c(1)?->d.
 Collection 62 Cart.rows
     [$a == $b, $a != $b, $a === $b, $a !== $b, $a <=> $b, $a instanceof Date, $a <> $b] -> []
     this collection can be empty
-    Write a test of Cart.rows() that fails when this collection becomes empty.
+    Write a test that fails when this collection becomes empty.
 Collection 62 Cart.rows
     [$a == $b, $a != $b, $a === $b, $a !== $b, $a <=> $b, $a instanceof Date, $a <> $b] -> [$a
     this collection can be [$a == $b]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 62 Cart.rows
     [$a == $b, $a != $b, $a === $b, $a !== $b, $a <=> $b, $a instanceof Date, $a <> $b] -> [$a
     this collection can be something else
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 63 Cart.rows
     [$a && $b, $a || $b, $a ?? $b, !($a && $b), $a > 0 && !$b, $a and $b, $a xor $b, $a ?: $b,
     this collection can be [$a && $b]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 64 Cart.rows
     [$a + $b, $a - $b, $a * $b, $a / $b, $a % $b, $a ** $b, $a & $b, $a | $b, $a ^ $b, $a << $
     this collection can be [$a + $b]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 64 Cart.rows
     $a . $b -> $b
     $a . $b can be $b
-    Write a test of Cart.rows() that fails when $a . $b becomes $b.
+    Write a test that fails when $a . $b becomes $b.
 Collection 64 Cart.rows
     $a . $b -> $a
     $a . $b can be $a
-    Write a test of Cart.rows() that fails when $a . $b becomes $a.
+    Write a test that fails when $a . $b becomes $a.
 Collection 64 Cart.rows
     $a . $b -> $b . $a
     $a . $b can be $b . $a
-    Write a test of Cart.rows() that fails when $a . $b becomes $b . $a.
+    Write a test that fails when $a . $b becomes $b . $a.
 Collection 64 Cart.rows
     'x' . $a . 'y' -> 'y'
     'x' . $a . 'y' can be 'y'
-    Write a test of Cart.rows() that fails when 'x' . $a . 'y' becomes 'y'.
+    Write a test that fails when 'x' . $a . 'y' becomes 'y'.
 Collection 64 Cart.rows
     'x' . $a . 'y' -> 'x' . $a
     'x' . $a . 'y' can be 'x' . $a
-    Write a test of Cart.rows() that fails when 'x' . $a . 'y' becomes 'x' . $a.
+    Write a test that fails when 'x' . $a . 'y' becomes 'x' . $a.
 Collection 64 Cart.rows
     'x' . $a . 'y' -> 'x' . 'y' . $a
     'x' . $a . 'y' can be 'x' . 'y' . $a
-    Write a test of Cart.rows() that fails when 'x' . $a . 'y' becomes 'x' . 'y' . $a.
+    Write a test that fails when 'x' . $a . 'y' becomes 'x' . 'y' . $a.
 Collection 64 Cart.rows
     'x' . $a -> $a
     'x' . $a can be $a
-    Write a test of Cart.rows() that fails when 'x' . $a becomes $a.
+    Write a test that fails when 'x' . $a becomes $a.
 Collection 64 Cart.rows
     'x' . $a -> 'x'
     'x' . $a can be 'x'
-    Write a test of Cart.rows() that fails when 'x' . $a becomes 'x'.
+    Write a test that fails when 'x' . $a becomes 'x'.
 Collection 64 Cart.rows
     'x' . $a -> $a . 'x'
     'x' . $a can be $a . 'x'
-    Write a test of Cart.rows() that fails when 'x' . $a becomes $a . 'x'.
+    Write a test that fails when 'x' . $a becomes $a . 'x'.
 Collection 65 Cart.rows
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] -> []
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] can be empty
-    Write a test of Cart.rows() that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes empty.
+    Write a test that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes empty.
 Collection 65 Cart.rows
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] -> [-$a]
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] can be [-$a]
-    Write a test of Cart.rows() that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [-$a].
+    Write a test that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [-$a].
 Collection 65 Cart.rows
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] -> [+$a, ~$a, -1, !$a, $a++, --$b]
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] can be [+$a, ~$a, -1, !$a, $a++, --$b]
-    Write a test of Cart.rows() that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [+$a, ~$a, -1, !$a, $a++, --$b].
+    Write a test that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [+$a, ~$a, -1, !$a, $a++, --$b].
 Collection 65 Cart.rows
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] -> [-$a, +$a, ~$a, -1, !$a, $a++]
     [-$a, +$a, ~$a, -1, !$a, $a++, --$b] can be [-$a, +$a, ~$a, -1, !$a, $a++]
-    Write a test of Cart.rows() that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [-$a, +$a, ~$a, -1, !$a, $a++].
+    Write a test that fails when [-$a, +$a, ~$a, -1, !$a, $a++, --$b] becomes [-$a, +$a, ~$a, -1, !$a, $a++].
 Collection 66 Cart.rows
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] -> []
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] can be empty
-    Write a test of Cart.rows() that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes empty.
+    Write a test that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes empty.
 Collection 66 Cart.rows
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] -> [$a?->b]
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] can be [$a?->b]
-    Write a test of Cart.rows() that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b].
+    Write a test that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b].
 Collection 66 Cart.rows
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] -> [$a?->b(), $a?->b->c(1)?->d]
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] can be [$a?->b(), $a?->b->c(1)?->d]
-    Write a test of Cart.rows() that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b(), $a?->b->c(1)?->d].
+    Write a test that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b(), $a?->b->c(1)?->d].
 Collection 66 Cart.rows
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] -> [$a?->b, $a?->b()]
     [$a?->b, $a?->b(), $a?->b->c(1)?->d] can be [$a?->b, $a?->b()]
-    Write a test of Cart.rows() that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b, $a?->b()].
+    Write a test that fails when [$a?->b, $a?->b(), $a?->b->c(1)?->d] becomes [$a?->b, $a?->b()].
 Collection 67 Cart.rows
     [(int) $a, (string) $a, (bool) $b, (array) $b, (float) $a] -> [(int) $a]
     this collection can be [(int) $a]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 68 Cart.rows
     [min($a, 1), max($b), array_any($a, $b), array_all($a, $b), trim($a), strtolower($a), arra
     this collection can be [min($a, 1)]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 69 Cart.rows
     ['', "x", preg_match('/^a+[bc]?\d$/i', $a), ['a' => 1, 'b' => 2], [], [1, 2], [...$a, 1]] 
     this collection can be ['']
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Collection 69 Cart.rows
     ['a' => 1, 'b' => 2] -> []
     ['a' => 1, 'b' => 2] can be empty
-    Write a test of Cart.rows() that fails when ['a' => 1, 'b' => 2] becomes empty.
+    Write a test that fails when ['a' => 1, 'b' => 2] becomes empty.
 Collection 69 Cart.rows
     ['a' => 1, 'b' => 2] -> ['a' => 1]
     ['a' => 1, 'b' => 2] can be ['a' => 1]
-    Write a test of Cart.rows() that fails when ['a' => 1, 'b' => 2] becomes ['a' => 1].
+    Write a test that fails when ['a' => 1, 'b' => 2] becomes ['a' => 1].
 Collection 69 Cart.rows
     ['a' => 1, 'b' => 2] -> ['b' => 2]
     ['a' => 1, 'b' => 2] can be ['b' => 2]
-    Write a test of Cart.rows() that fails when ['a' => 1, 'b' => 2] becomes ['b' => 2].
+    Write a test that fails when ['a' => 1, 'b' => 2] becomes ['b' => 2].
 Collection 69 Cart.rows
     [1, 2] -> []
     [1, 2] can be empty
-    Write a test of Cart.rows() that fails when [1, 2] becomes empty.
+    Write a test that fails when [1, 2] becomes empty.
 Collection 69 Cart.rows
     [1, 2] -> [1]
     [1, 2] can be [1]
-    Write a test of Cart.rows() that fails when [1, 2] becomes [1].
+    Write a test that fails when [1, 2] becomes [1].
 Collection 69 Cart.rows
     [1, 2] -> [2]
     [1, 2] can be [2]
-    Write a test of Cart.rows() that fails when [1, 2] becomes [2].
+    Write a test that fails when [1, 2] becomes [2].
 Collection 69 Cart.rows
     [...$a, 1] -> []
     [...$a, 1] can be empty
-    Write a test of Cart.rows() that fails when [...$a, 1] becomes empty.
+    Write a test that fails when [...$a, 1] becomes empty.
 Collection 69 Cart.rows
     [...$a, 1] -> [...$a]
     [...$a, 1] can be [...$a]
-    Write a test of Cart.rows() that fails when [...$a, 1] becomes [...$a].
+    Write a test that fails when [...$a, 1] becomes [...$a].
 Collection 69 Cart.rows
     [...$a, 1] -> [1]
     [...$a, 1] can be [1]
-    Write a test of Cart.rows() that fails when [...$a, 1] becomes [1].
+    Write a test that fails when [...$a, 1] becomes [1].
 Collection 69 Cart.rows
     [...$a, 1] -> [[...$a][0], 1]
     [...$a, 1] can be [[...$a][0], 1]
-    Write a test of Cart.rows() that fails when [...$a, 1] becomes [[...$a][0], 1].
+    Write a test that fails when [...$a, 1] becomes [[...$a][0], 1].
 Collection 69 Cart.rows
     [...$a, 1] -> [$a, 1]
     [...$a, 1] can be [$a, 1]
-    Write a test of Cart.rows() that fails when [...$a, 1] becomes [$a, 1].
-Collection 79 Cart.rows
+    Write a test that fails when [...$a, 1] becomes [$a, 1].
+Collection 80 Cart.rows
     [$ok, $both, $sums, $signs, $some, $text, $chains, $last, true, false, $casts] -> [$ok]
     this collection can be [$ok]
-    Write a test of Cart.rows() that fails with this mistake.
+    Write a test that fails with this mistake.
 Condition 10 age
     $x > 1 -> true
     $x > 1 can be true
@@ -437,11 +469,11 @@ Condition 10 age
 Condition 11 age
     !$total || $total > LIMIT && $items -> true
     !$total || $total > LIMIT && $items can be true
-    Call age() so that !$total || $total > LIMIT && $items counts as false, and check what it returns. The mistake has to change that.
+    Call age() so that !$total || $total > LIMIT && $items counts as false, and check something that the mistake changes.
 Condition 11 age
     !$total || $total > LIMIT && $items -> false
     !$total || $total > LIMIT && $items can be false
-    Call age() so that !$total || $total > LIMIT && $items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that !$total || $total > LIMIT && $items counts as true, and check something that the mistake changes.
 Condition 11 age
     !$total || $total > LIMIT && $items -> !(!$total || $total > LIMIT && $items)
     !$total || $total > LIMIT && $items can be the opposite
@@ -457,7 +489,7 @@ Condition 11 age
 Condition 11 age
     $total > LIMIT && $items -> false
     $total > LIMIT && $items can be false
-    Call age() so that $total > LIMIT && $items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that $total > LIMIT && $items counts as true, and check something that the mistake changes.
 Condition 11 age
     $total > LIMIT && $items -> !($total > LIMIT) && !$items
     each side of $total > LIMIT && $items can be the opposite
@@ -465,7 +497,7 @@ Condition 11 age
 Condition 11 age
     $total > LIMIT -> true
     $total > LIMIT can be true
-    Call age() so that $total > LIMIT is false, and check what it returns. The mistake has to change that.
+    Call age() so that $total > LIMIT is false, and check something that the mistake changes.
 Condition 11 age
     $items -> !$items
     $items can be the opposite
@@ -561,211 +593,235 @@ Condition 29 age
 Condition 31 age
     $total >= 5 -> false
     $total >= 5 can be false
-    Call age() so that $total >= 5 is true, and check what it returns. The mistake has to change that.
+    Call age() so that $total >= 5 is true, and check something that the mistake changes.
 Condition 32 age
     $items -> true
     $items can be true
-    Call age() so that $items counts as false, and check what it returns. The mistake has to change that.
+    Call age() so that $items counts as false, and check something that the mistake changes.
 Condition 32 age
     $items -> false
     $items can be false
-    Call age() so that $items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that $items counts as true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a == $b -> true
     $a == $b can be true
-    Call Cart.rows() so that $a == $b is false, and check something that the mistake changes.
+    Write a test in which $a == $b is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a == $b -> false
     $a == $b can be false
-    Call Cart.rows() so that $a == $b is true, and check something that the mistake changes.
+    Write a test in which $a == $b is true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a != $b -> true
     $a != $b can be true
-    Call Cart.rows() so that $a != $b is false, and check something that the mistake changes.
+    Write a test in which $a != $b is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a != $b -> false
     $a != $b can be false
-    Call Cart.rows() so that $a != $b is true, and check something that the mistake changes.
+    Write a test in which $a != $b is true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a === $b -> true
     $a === $b can be true
-    Call Cart.rows() so that $a === $b is false, and check something that the mistake changes.
+    Write a test in which $a === $b is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a === $b -> false
     $a === $b can be false
-    Call Cart.rows() so that $a === $b is true, and check something that the mistake changes.
+    Write a test in which $a === $b is true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a !== $b -> true
     $a !== $b can be true
-    Call Cart.rows() so that $a !== $b is false, and check something that the mistake changes.
+    Write a test in which $a !== $b is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a !== $b -> false
     $a !== $b can be false
-    Call Cart.rows() so that $a !== $b is true, and check something that the mistake changes.
+    Write a test in which $a !== $b is true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a instanceof Date -> true
     $a instanceof Date can be true
-    Call Cart.rows() so that $a instanceof Date is false, and check something that the mistake changes.
+    Write a test in which $a instanceof Date is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a instanceof Date -> false
     $a instanceof Date can be false
-    Call Cart.rows() so that $a instanceof Date is true, and check something that the mistake changes.
+    Write a test in which $a instanceof Date is true, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a instanceof Date -> !$a instanceof Date
     $a instanceof Date can be the opposite
-    Write a test of Cart.rows() that fails when $a instanceof Date becomes the opposite.
+    Write a test that fails when $a instanceof Date becomes the opposite.
 Condition 62 Cart.rows
     $a <> $b -> true
     $a <> $b can be true
-    Call Cart.rows() so that $a <> $b is false, and check something that the mistake changes.
+    Write a test in which $a <> $b is false, and check something that the mistake changes.
 Condition 62 Cart.rows
     $a <> $b -> false
     $a <> $b can be false
-    Call Cart.rows() so that $a <> $b is true, and check something that the mistake changes.
+    Write a test in which $a <> $b is true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a && $b -> true
     $a && $b can be true
-    Call Cart.rows() so that $a && $b counts as false, and check something that the mistake changes.
+    Write a test in which $a && $b counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a && $b -> false
     $a && $b can be false
-    Call Cart.rows() so that $a && $b counts as true, and check something that the mistake changes.
+    Write a test in which $a && $b counts as true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a && $b -> !($a && $b)
     $a && $b can be the opposite
-    Write a test of Cart.rows() that fails when $a && $b becomes the opposite.
+    Write a test that fails when $a && $b becomes the opposite.
 Condition 63 Cart.rows
     $a && $b -> !$a && !$b
     each side of $a && $b can be the opposite
-    Write a test of Cart.rows() that fails when each side of $a && $b becomes the opposite.
+    Write a test that fails when each side of $a && $b becomes the opposite.
 Condition 63 Cart.rows
     $a -> !$a
     $a can be the opposite
-    Write a test of Cart.rows() that fails when $a becomes the opposite.
+    Write a test that fails when $a becomes the opposite.
 Condition 63 Cart.rows
     $b -> !$b
     $b can be the opposite
-    Write a test of Cart.rows() that fails when $b becomes the opposite.
+    Write a test that fails when $b becomes the opposite.
 Condition 63 Cart.rows
     $a || $b -> true
     $a || $b can be true
-    Call Cart.rows() so that $a || $b counts as false, and check something that the mistake changes.
+    Write a test in which $a || $b counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a || $b -> false
     $a || $b can be false
-    Call Cart.rows() so that $a || $b counts as true, and check something that the mistake changes.
+    Write a test in which $a || $b counts as true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a || $b -> !($a || $b)
     $a || $b can be the opposite
-    Write a test of Cart.rows() that fails when $a || $b becomes the opposite.
+    Write a test that fails when $a || $b becomes the opposite.
 Condition 63 Cart.rows
     $a || $b -> !$a || !$b
     each side of $a || $b can be the opposite
-    Write a test of Cart.rows() that fails when each side of $a || $b becomes the opposite.
+    Write a test that fails when each side of $a || $b becomes the opposite.
 Condition 63 Cart.rows
     $a > 0 && !$b -> true
     $a > 0 && !$b can be true
-    Call Cart.rows() so that $a > 0 && !$b counts as false, and check something that the mistake changes.
+    Write a test in which $a > 0 && !$b counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a > 0 && !$b -> false
     $a > 0 && !$b can be false
-    Call Cart.rows() so that $a > 0 && !$b counts as true, and check something that the mistake changes.
+    Write a test in which $a > 0 && !$b counts as true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a > 0 && !$b -> !($a > 0 && !$b)
     $a > 0 && !$b can be the opposite
-    Write a test of Cart.rows() that fails when $a > 0 && !$b becomes the opposite.
+    Write a test that fails when $a > 0 && !$b becomes the opposite.
 Condition 63 Cart.rows
     $a > 0 && !$b -> !($a > 0) && $b
     each side of $a > 0 && !$b can be the opposite
-    Write a test of Cart.rows() that fails when each side of $a > 0 && !$b becomes the opposite.
+    Write a test that fails when each side of $a > 0 && !$b becomes the opposite.
 Condition 63 Cart.rows
     $a > 0 -> true
     $a > 0 can be true
-    Call Cart.rows() so that $a > 0 is false, and check something that the mistake changes.
+    Write a test in which $a > 0 is false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a and $b -> true
     $a and $b can be true
-    Call Cart.rows() so that $a and $b counts as false, and check something that the mistake changes.
+    Write a test in which $a and $b counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a and $b -> false
     $a and $b can be false
-    Call Cart.rows() so that $a and $b counts as true, and check something that the mistake changes.
+    Write a test in which $a and $b counts as true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a and $b -> !($a and $b)
     $a and $b can be the opposite
-    Write a test of Cart.rows() that fails when $a and $b becomes the opposite.
+    Write a test that fails when $a and $b becomes the opposite.
 Condition 63 Cart.rows
     $a and $b -> !$a and !$b
     each side of $a and $b can be the opposite
-    Write a test of Cart.rows() that fails when each side of $a and $b becomes the opposite.
+    Write a test that fails when each side of $a and $b becomes the opposite.
 Condition 63 Cart.rows
     $a xor $b -> true
     $a xor $b can be true
-    Call Cart.rows() so that $a xor $b counts as false, and check something that the mistake changes.
+    Write a test in which $a xor $b counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a xor $b -> false
     $a xor $b can be false
-    Call Cart.rows() so that $a xor $b counts as true, and check something that the mistake changes.
+    Write a test in which $a xor $b counts as true, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a ?: $b -> $a
     $a ?: $b can be $a
-    Write a test of Cart.rows() that fails when $a ?: $b becomes $a.
+    Write a test that fails when $a ?: $b becomes $a.
 Condition 63 Cart.rows
     $a ?: $b -> $b
     $a ?: $b can be $b
-    Write a test of Cart.rows() that fails when $a ?: $b becomes $b.
+    Write a test that fails when $a ?: $b becomes $b.
 Condition 63 Cart.rows
     $a ?: $b -> $a ? $b : $a
     $a ?: $b can be $a ? $b : $a
-    Write a test of Cart.rows() that fails when $a ?: $b becomes $a ? $b : $a.
+    Write a test that fails when $a ?: $b becomes $a ? $b : $a.
 Condition 63 Cart.rows
     $a -> true
     $a can be true
-    Call Cart.rows() so that $a counts as false, and check something that the mistake changes.
+    Write a test in which $a counts as false, and check something that the mistake changes.
 Condition 63 Cart.rows
     $a -> false
     $a can be false
-    Call Cart.rows() so that $a counts as true, and check something that the mistake changes.
+    Write a test in which $a counts as true, and check something that the mistake changes.
 Condition 68 Cart.rows
     array_any($a, $b) -> true
     array_any($a, $b) can be true
-    Call Cart.rows() so that array_any($a, $b) counts as false, and check something that the mistake changes.
+    Write a test in which array_any($a, $b) counts as false, and check something that the mistake changes.
 Condition 68 Cart.rows
     array_any($a, $b) -> false
     array_any($a, $b) can be false
-    Call Cart.rows() so that array_any($a, $b) counts as true, and check something that the mistake changes.
+    Write a test in which array_any($a, $b) counts as true, and check something that the mistake changes.
 Condition 68 Cart.rows
     array_all($a, $b) -> true
     array_all($a, $b) can be true
-    Call Cart.rows() so that array_all($a, $b) counts as false, and check something that the mistake changes.
+    Write a test in which array_all($a, $b) counts as false, and check something that the mistake changes.
 Condition 68 Cart.rows
     array_all($a, $b) -> false
     array_all($a, $b) can be false
-    Call Cart.rows() so that array_all($a, $b) counts as true, and check something that the mistake changes.
+    Write a test in which array_all($a, $b) counts as true, and check something that the mistake changes.
 Condition 75 Cart.rows
     $a > 1 -> true
     $a > 1 can be true
-    Call Cart.rows() so that $a > 1 is false, and check something that the mistake changes.
-Condition 82 Cart.kind
+    Write a test in which $a > 1 is false, and check something that the mistake changes.
+Condition 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> true
     this condition can be true
-    Call Cart.kind() so that this condition counts as false, and check something that the mistake changes.
-Condition 82 Cart.kind
+    Call Cart.kind() so that this condition counts as false, and check what it returns. The mistake has to change that.
+Condition 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> false
     this condition can be false
-    Call Cart.kind() so that this condition counts as true, and check something that the mistake changes.
-Condition 82 Cart.kind
+    Call Cart.kind() so that this condition counts as true, and check what it returns. The mistake has to change that.
+Condition 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> !($x > 1 && $this->ver
     this condition can be the opposite
     Write a test of Cart.kind() that fails when this condition becomes the opposite.
-Condition 82 Cart.kind
+Condition 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> !($x > 1) && !($this->
     each side of this condition can be the opposite
     Write a test of Cart.kind() that fails when each side of this condition becomes the opposite.
-Condition 82 Cart.kind
+Condition 83 Cart.kind
     $x > 1 -> true
     $x > 1 can be true
-    Call Cart.kind() so that $x > 1 is false, and check something that the mistake changes.
+    Call Cart.kind() so that $x > 1 is false, and check what it returns. The mistake has to change that.
+Condition 84 Cart.__construct
+    $a > 1 -> true
+    $a > 1 can be true
+    Write a test in which $a > 1 is false, and check something that the mistake changes.
+Condition 84 Cart.__construct
+    $a > 1 -> false
+    $a > 1 can be false
+    Write a test in which $a > 1 is true, and check something that the mistake changes.
+Condition 85 Cart.made
+    $a > 1 -> true
+    $a > 1 can be true
+    Call Cart.made() so that $a > 1 is false, and check something that the mistake changes.
+Condition 85 Cart.made
+    $a > 1 -> false
+    $a > 1 can be false
+    Call Cart.made() so that $a > 1 is true, and check something that the mistake changes.
+Condition 86 Cart.made
+    $a > 2 -> true
+    $a > 2 can be true
+    Call Cart.made() so that $a > 2 is false, and check what it returns. The mistake has to change that.
+Condition 86 Cart.made
+    $a > 2 -> false
+    $a > 2 can be false
+    Call Cart.made() so that $a > 2 is true, and check what it returns. The mistake has to change that.
 Equality 17 age
     $items[$i] === 3 -> $items[$i] !== 3
     === can be !==
@@ -777,24 +833,24 @@ Equality 18 age
 Equality 62 Cart.rows
     $a == $b -> $a != $b
     == can be !=
-    Write a test of Cart.rows() that fails when == becomes !=.
+    Write a test that fails when == becomes !=.
 Equality 62 Cart.rows
     $a != $b -> $a == $b
     != can be ==
-    Write a test of Cart.rows() that fails when != becomes ==.
+    Write a test that fails when != becomes ==.
 Equality 62 Cart.rows
     $a === $b -> $a !== $b
     === can be !==
-    Write a test of Cart.rows() that fails when === becomes !==.
+    Write a test that fails when === becomes !==.
 Equality 62 Cart.rows
     $a !== $b -> $a === $b
     !== can be ===
-    Write a test of Cart.rows() that fails when !== becomes ===.
+    Write a test that fails when !== becomes ===.
 Equality 62 Cart.rows
     $a <> $b -> $a == $b
     <> can be ==
-    Write a test of Cart.rows() that fails when <> becomes ==.
-Equality 82 Cart.kind
+    Write a test that fails when <> becomes ==.
+Equality 83 Cart.kind
     $this->veryLongNameOfAThing === $this->anotherLongName -> $this->veryLongNameOfAThing !== 
     === can be !==
     Write a test of Cart.kind() that fails when === becomes !==.
@@ -837,80 +893,80 @@ Logic 14 age
 Logic 63 Cart.rows
     $a && $b -> $a || $b
     && can be ||
-    Write a test of Cart.rows() that fails when && becomes ||.
+    Write a test that fails when && becomes ||.
 Logic 63 Cart.rows
     $a && $b -> $a xor $b
     && can be xor
-    Write a test of Cart.rows() that fails when && becomes xor.
+    Write a test that fails when && becomes xor.
 Logic 63 Cart.rows
     $a || $b -> $a && $b
     || can be &&
-    Write a test of Cart.rows() that fails when || becomes &&.
+    Write a test that fails when || becomes &&.
 Logic 63 Cart.rows
     $a || $b -> $a xor $b
     || can be xor
-    Write a test of Cart.rows() that fails when || becomes xor.
+    Write a test that fails when || becomes xor.
 Logic 63 Cart.rows
     $a ?? $b -> $a
     $a ?? $b can be $a
-    Write a test of Cart.rows() that fails when $a ?? $b becomes $a.
+    Write a test that fails when $a ?? $b becomes $a.
 Logic 63 Cart.rows
     $a ?? $b -> $b
     $a ?? $b can be $b
-    Write a test of Cart.rows() that fails when $a ?? $b becomes $b.
+    Write a test that fails when $a ?? $b becomes $b.
 Logic 63 Cart.rows
     $a ?? $b -> $b ?? $a
     $a ?? $b can be $b ?? $a
-    Write a test of Cart.rows() that fails when $a ?? $b becomes $b ?? $a.
+    Write a test that fails when $a ?? $b becomes $b ?? $a.
 Logic 63 Cart.rows
     !($a && $b) -> $a && $b
     $a && $b can be the opposite
-    Write a test of Cart.rows() that fails when $a && $b becomes the opposite.
+    Write a test that fails when $a && $b becomes the opposite.
 Logic 63 Cart.rows
     !$b -> $b
     $b can be the opposite
-    Write a test of Cart.rows() that fails when $b becomes the opposite.
+    Write a test that fails when $b becomes the opposite.
 Logic 63 Cart.rows
     $a and $b -> $a or $b
     and can be or
-    Write a test of Cart.rows() that fails when and becomes or.
+    Write a test that fails when and becomes or.
 Logic 63 Cart.rows
     $a and $b -> $a xor $b
     and can be xor
-    Write a test of Cart.rows() that fails when and becomes xor.
+    Write a test that fails when and becomes xor.
 Logic 63 Cart.rows
     $a xor $b -> $a and $b
     xor can be and
-    Write a test of Cart.rows() that fails when xor becomes and.
+    Write a test that fails when xor becomes and.
 Logic 63 Cart.rows
     $a xor $b -> $a or $b
     xor can be or
-    Write a test of Cart.rows() that fails when xor becomes or.
+    Write a test that fails when xor becomes or.
 Logic 65 Cart.rows
     !$a -> $a
     $a can be the opposite
-    Write a test of Cart.rows() that fails when $a becomes the opposite.
+    Write a test that fails when $a becomes the opposite.
 Logic 68 Cart.rows
     min($a, 1) -> max($a, 1)
     min can be max
-    Write a test of Cart.rows() that fails when min becomes max.
+    Write a test that fails when min becomes max.
 Logic 68 Cart.rows
     max($b) -> min($b)
     max can be min
-    Write a test of Cart.rows() that fails when max becomes min.
+    Write a test that fails when max becomes min.
 Logic 68 Cart.rows
     array_any($a, $b) -> array_all($a, $b)
     array_any can be array_all
-    Write a test of Cart.rows() that fails when array_any becomes array_all.
+    Write a test that fails when array_any becomes array_all.
 Logic 68 Cart.rows
     array_all($a, $b) -> array_any($a, $b)
     array_all can be array_any
-    Write a test of Cart.rows() that fails when array_all becomes array_any.
-Logic 82 Cart.kind
+    Write a test that fails when array_all becomes array_any.
+Logic 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> $x > 1 || $this->veryL
     && can be ||
     Write a test of Cart.kind() that fails when && becomes ||.
-Logic 82 Cart.kind
+Logic 83 Cart.kind
     $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName -> $x > 1 xor $this->very
     && can be xor
     Write a test of Cart.kind() that fails when && becomes xor.
@@ -937,19 +993,31 @@ Loop 24 age
 Match 75 Cart.rows
     $a > 1 -> false
     $a > 1 can never match
-    Write a test of Cart.rows() that fails when $a > 1 never matches.
+    Write a test that fails when $a > 1 never matches.
 Match 76 Cart.rows
     $a -> false
     $a can never match
-    Write a test of Cart.rows() that fails when $a never matches.
+    Write a test that fails when $a never matches.
 Match 76 Cart.rows
     $b -> false
     $b can never match
-    Write a test of Cart.rows() that fails when $b never matches.
+    Write a test that fails when $b never matches.
 Match 77 Cart.rows
     'none' -> throw new \UnhandledMatchError()
     this arm can throw an error
-    Write a test of Cart.rows() that fails when this arm throws an error.
+    Write a test that fails when this arm throws an error.
+Match 79 Cart.rows
+    1 -> never matches
+    1 can never match
+    Write a test that fails when 1 never matches.
+Match 79 Cart.rows
+    2 -> never matches
+    2 can never match
+    Write a test that fails when 2 never matches.
+Match 79 Cart.rows
+    3 -> never matches
+    3 can never match
+    Write a test that fails when 3 never matches.
 Number 9 age
     1 -> 1 + 1
     1 can be another number
@@ -985,31 +1053,47 @@ Number 52 Cart.total
 Number 63 Cart.rows
     0 -> 0 + 1
     0 can be another number
-    Write a test of Cart.rows() that fails when 0 becomes 1.
+    Write a test that fails when 0 becomes 1.
 Number 63 Cart.rows
     1 -> 1 + 1
     1 can be another number
-    Write a test of Cart.rows() that fails when 1 becomes 2.
+    Write a test that fails when 1 becomes 2.
 Number 63 Cart.rows
     2 -> 2 + 1
     2 can be another number
-    Write a test of Cart.rows() that fails when 2 becomes 3.
+    Write a test that fails when 2 becomes 3.
 Number 71 Cart.rows
     3 -> 3 + 1
     3 can be another number
-    Write a test of Cart.rows() that fails when 3 becomes 4.
-Number 82 Cart.kind
+    Write a test that fails when 3 becomes 4.
+Number 83 Cart.kind
     1 -> 1 + 1
     1 can be another number
     Write a test of Cart.kind() that fails when 1 becomes 2.
-Number 84 Cart.self
+Number 84 Cart.__construct
+    1 -> 1 + 1
+    1 can be another number
+    Write a test that fails when 1 becomes 2.
+Number 85 Cart.made
+    1 -> 1 + 1
+    1 can be another number
+    Write a test of Cart.made() that fails when 1 becomes 2.
+Number 85 Cart.made
+    0 -> 0 + 1
+    0 can be another number
+    Write a test of Cart.made() that fails when 0 becomes 1.
+Number 86 Cart.made
+    2 -> 2 + 1
+    2 can be another number
+    Write a test of Cart.made() that fails when 2 becomes 3.
+Number 88 Cart.self
     1 -> 1 + 1
     1 can be another number
     Write a test of Cart.self() that fails when 1 becomes 2.
 Regex 69 Cart.rows
     '/^a+[bc]?\d$/i' -> '/a+[bc]?\d$/i'
     '/^a+[bc]?\d$/i' can be another pattern
-    Write a test of Cart.rows() that fails when '/^a+[bc]?\d$/i' becomes '/a+[bc]?\d$/i'.
+    Write a test that fails when '/^a+[bc]?\d$/i' becomes '/a+[bc]?\d$/i'.
 Return 9 age
     $x + 1 -> null
     this can return null
@@ -1022,7 +1106,11 @@ Return 51 Cart.total
     return 'few'; -> ;
     this can return nothing
     Write a test of Cart.total() that fails when this returns nothing.
-Return 84 Cart.self
+Return 86 Cart.made
+    $a > 2 -> null
+    this can return null
+    Write a test of Cart.made() that fails when this returns null.
+Return 88 Cart.self
     $this -> null
     this can return null
     Write a test of Cart.self() that fails when this returns null.
@@ -1037,27 +1125,27 @@ Sign 14 age
 Sign 65 Cart.rows
     -$a -> +$a
     - can be +
-    Write a test of Cart.rows() that fails when - becomes +.
+    Write a test that fails when - becomes +.
 Sign 65 Cart.rows
     -$a -> $a
     -$a can be $a
-    Write a test of Cart.rows() that fails when -$a becomes $a.
+    Write a test that fails when -$a becomes $a.
 Sign 65 Cart.rows
     +$a -> -$a
     + can be -
-    Write a test of Cart.rows() that fails when + becomes -.
+    Write a test that fails when + becomes -.
 Sign 65 Cart.rows
     +$a -> $a
     +$a can be $a
-    Write a test of Cart.rows() that fails when +$a becomes $a.
+    Write a test that fails when +$a becomes $a.
 Sign 65 Cart.rows
     ~$a -> +$a
     ~ can be +
-    Write a test of Cart.rows() that fails when ~ becomes +.
+    Write a test that fails when ~ becomes +.
 Sign 65 Cart.rows
     ~$a -> $a
     ~$a can be $a
-    Write a test of Cart.rows() that fails when ~$a becomes $a.
+    Write a test that fails when ~$a becomes $a.
 String 15 age
     'x' -> ''
     'x' can be another text
@@ -1077,43 +1165,51 @@ String 56 Cart.total
 String 64 Cart.rows
     'x' -> ''
     'x' can be another text
-    Write a test of Cart.rows() that fails when 'x' becomes an empty text.
+    Write a test that fails when 'x' becomes an empty text.
 String 64 Cart.rows
     'y' -> ''
     'y' can be another text
-    Write a test of Cart.rows() that fails when 'y' becomes an empty text.
+    Write a test that fails when 'y' becomes an empty text.
 String 69 Cart.rows
     '' -> 'Changed the text!'
     '' can be another text
-    Write a test of Cart.rows() that fails when '' becomes 'Changed the text!'.
+    Write a test that fails when '' becomes 'Changed the text!'.
 String 69 Cart.rows
     "x" -> ''
     "x" can be another text
-    Write a test of Cart.rows() that fails when "x" becomes an empty text.
+    Write a test that fails when "x" becomes an empty text.
 String 69 Cart.rows
     '/^a+[bc]?\d$/i' -> ''
     '/^a+[bc]?\d$/i' can be another text
-    Write a test of Cart.rows() that fails when '/^a+[bc]?\d$/i' becomes an empty text.
+    Write a test that fails when '/^a+[bc]?\d$/i' becomes an empty text.
 String 69 Cart.rows
     'a' -> ''
     'a' can be another text
-    Write a test of Cart.rows() that fails when 'a' becomes an empty text.
+    Write a test that fails when 'a' becomes an empty text.
 String 69 Cart.rows
     'b' -> ''
     'b' can be another text
-    Write a test of Cart.rows() that fails when 'b' becomes an empty text.
+    Write a test that fails when 'b' becomes an empty text.
 String 75 Cart.rows
     'one' -> ''
     'one' can be another text
-    Write a test of Cart.rows() that fails when 'one' becomes an empty text.
+    Write a test that fails when 'one' becomes an empty text.
 String 76 Cart.rows
     'two' -> ''
     'two' can be another text
-    Write a test of Cart.rows() that fails when 'two' becomes an empty text.
+    Write a test that fails when 'two' becomes an empty text.
 String 77 Cart.rows
     'none' -> ''
     'none' can be another text
-    Write a test of Cart.rows() that fails when 'none' becomes an empty text.
+    Write a test that fails when 'none' becomes an empty text.
+String 79 Cart.rows
+    'few' -> ''
+    'few' can be another text
+    Write a test that fails when 'few' becomes an empty text.
+String 79 Cart.rows
+    'some' -> ''
+    'some' can be another text
+    Write a test that fails when 'some' becomes an empty text.
 Unwrap 9 age
     array_map(function ($x) { return $x + 1; }, $items) -> $items
     this call can be $items
@@ -1125,20 +1221,20 @@ Unwrap 10 age
 Unwrap 68 Cart.rows
     trim($a) -> $a
     trim($a) can be $a
-    Write a test of Cart.rows() that fails when trim($a) becomes $a.
+    Write a test that fails when trim($a) becomes $a.
 Unwrap 68 Cart.rows
     strtolower($a) -> $a
     strtolower($a) can be $a
-    Write a test of Cart.rows() that fails when strtolower($a) becomes $a.
+    Write a test that fails when strtolower($a) becomes $a.
 Unwrap 68 Cart.rows
     array_values($a) -> $a
     array_values($a) can be $a
-    Write a test of Cart.rows() that fails when array_values($a) becomes $a.
+    Write a test that fails when array_values($a) becomes $a.
 Unwrap 68 Cart.rows
     array_merge($a, $b) -> $a
     array_merge($a, $b) can be $a
-    Write a test of Cart.rows() that fails when array_merge($a, $b) becomes $a.
+    Write a test that fails when array_merge($a, $b) becomes $a.
 Unwrap 68 Cart.rows
     array_merge($a, $b) -> $b
     array_merge($a, $b) can be $b
-    Write a test of Cart.rows() that fails when array_merge($a, $b) becomes $b.
+    Write a test that fails when array_merge($a, $b) becomes $b.

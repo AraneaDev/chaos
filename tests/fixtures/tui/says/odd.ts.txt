@@ -2,58 +2,58 @@ Arithmetic 5 age
     x + 1 -> x - 1
     + can be -
     Write a test of age() that fails when + becomes -.
-Arithmetic 28 age
+Arithmetic 36 age
     total * 2 -> total + 2
     * can be +
     Write a test of age() that fails when * becomes +.
-Arithmetic 64 Cart.rows
+Arithmetic 72 Cart.rows
     a + b -> a - b
     + can be -
-    Write a test of Cart.rows() that fails when + becomes -.
-Arithmetic 64 Cart.rows
+    Write a test that fails when + becomes -.
+Arithmetic 72 Cart.rows
     a - b -> a + b
     - can be +
-    Write a test of Cart.rows() that fails when - becomes +.
-Arithmetic 64 Cart.rows
+    Write a test that fails when - becomes +.
+Arithmetic 72 Cart.rows
     a * b -> a + b
     * can be +
-    Write a test of Cart.rows() that fails when * becomes +.
-Arithmetic 64 Cart.rows
+    Write a test that fails when * becomes +.
+Arithmetic 72 Cart.rows
     a / b -> a + b
     / can be +
-    Write a test of Cart.rows() that fails when / becomes +.
-Arithmetic 64 Cart.rows
+    Write a test that fails when / becomes +.
+Arithmetic 72 Cart.rows
     a % b -> a + b
     % can be +
-    Write a test of Cart.rows() that fails when % becomes +.
-Arithmetic 64 Cart.rows
+    Write a test that fails when % becomes +.
+Arithmetic 72 Cart.rows
     a ** b -> a + b
     ** can be +
-    Write a test of Cart.rows() that fails when ** becomes +.
-Arithmetic 64 Cart.rows
+    Write a test that fails when ** becomes +.
+Arithmetic 72 Cart.rows
     a & b -> a | b
     & can be |
-    Write a test of Cart.rows() that fails when & becomes |.
-Arithmetic 64 Cart.rows
+    Write a test that fails when & becomes |.
+Arithmetic 72 Cart.rows
     a | b -> a & b
     | can be &
-    Write a test of Cart.rows() that fails when | becomes &.
-Arithmetic 64 Cart.rows
+    Write a test that fails when | becomes &.
+Arithmetic 72 Cart.rows
     a ^ b -> a & b
     ^ can be &
-    Write a test of Cart.rows() that fails when ^ becomes &.
-Arithmetic 64 Cart.rows
+    Write a test that fails when ^ becomes &.
+Arithmetic 72 Cart.rows
     a << b -> a & b
     << can be &
-    Write a test of Cart.rows() that fails when << becomes &.
-Arithmetic 64 Cart.rows
+    Write a test that fails when << becomes &.
+Arithmetic 72 Cart.rows
     a >> b -> a & b
     >> can be &
-    Write a test of Cart.rows() that fails when >> becomes &.
-Arithmetic 64 Cart.rows
+    Write a test that fails when >> becomes &.
+Arithmetic 72 Cart.rows
     a >>> b -> a & b
     >>> can be &
-    Write a test of Cart.rows() that fails when >>> becomes &.
+    Write a test that fails when >>> becomes &.
 Assignment 12 age
     i++ -> i--
     ++ can be --
@@ -62,50 +62,50 @@ Assignment 15 age
     total += items[i] -> total -= items[i]
     += can be -=
     Write a test of age() that fails when += becomes -=.
-Assignment 24 age
+Assignment 32 age
     total-- -> total++
     -- can be ++
     Write a test of age() that fails when -- becomes ++.
-Assignment 27 age
+Assignment 35 age
     total -= 1 -> total += 1
     -= can be +=
     Write a test of age() that fails when -= becomes +=.
-Assignment 40 Cart.total
+Assignment 48 Cart.total
     this.count += 1 -> this.count -= 1
     += can be -=
     Write a test of Cart.total() that fails when += becomes -=.
-Assignment 65 Cart.rows
+Assignment 73 Cart.rows
     a++ -> a--
     ++ can be --
-    Write a test of Cart.rows() that fails when ++ becomes --.
-Assignment 65 Cart.rows
+    Write a test that fails when ++ becomes --.
+Assignment 73 Cart.rows
     --b -> ++b
     -- can be ++
-    Write a test of Cart.rows() that fails when -- becomes ++.
-Assignment 70 Cart.rows
+    Write a test that fails when -- becomes ++.
+Assignment 78 Cart.rows
     last += b -> last -= b
     += can be -=
-    Write a test of Cart.rows() that fails when += becomes -=.
-Assignment 70 Cart.rows
+    Write a test that fails when += becomes -=.
+Assignment 78 Cart.rows
     last -= 1 -> last += 1
     -= can be +=
-    Write a test of Cart.rows() that fails when -= becomes +=.
-Assignment 70 Cart.rows
+    Write a test that fails when -= becomes +=.
+Assignment 78 Cart.rows
     last *= 2 -> last += 2
     *= can be +=
-    Write a test of Cart.rows() that fails when *= becomes +=.
-Assignment 70 Cart.rows
+    Write a test that fails when *= becomes +=.
+Assignment 78 Cart.rows
     last ??= 3 -> last &&= 3
     ??= can be &&=
-    Write a test of Cart.rows() that fails when ??= becomes &&=.
-Assignment 70 Cart.rows
+    Write a test that fails when ??= becomes &&=.
+Assignment 78 Cart.rows
     last ||= 1 -> last &&= 1
     ||= can be &&=
-    Write a test of Cart.rows() that fails when ||= becomes &&=.
-Assignment 70 Cart.rows
+    Write a test that fails when ||= becomes &&=.
+Assignment 78 Cart.rows
     last &&= 2 -> last ||= 2
     &&= can be ||=
-    Write a test of Cart.rows() that fails when &&= becomes ||=.
+    Write a test that fails when &&= becomes ||=.
 Block 4 age
     { const each = items.map((x) => { return x + 1; }); ... } -> {}
     the whole body can be left out
@@ -118,38 +118,54 @@ Block 7 age
     { return null; } -> {}
     this code can be left out
     Write a test of age() that fails when this code is left out.
-Block 39 Cart.total
+Block 47 Cart.total
     { this.count += 1; ... } -> {}
     the whole body can be left out
     Write a test of Cart.total() that fails when the whole body is left out.
-Block 41 Cart.total
+Block 49 Cart.total
     { this.load(); } -> {}
     this code can be left out
     Write a test of Cart.total() that fails when this code is left out.
-Block 60 Cart.rows
+Block 68 Cart.rows
     { const a = this.a, b = this.b; ... } -> {}
-    the whole body can be left out
-    Write a test of Cart.rows() that fails when the whole body is left out.
-Block 77 Cart.none
+    the body of rows() can be left out
+    Write a test that fails when the body of rows() is left out.
+Block 85 Cart.none
     { return; } -> {}
     the whole body can be left out
     Write a test of Cart.none() that fails when the whole body is left out.
-Boolean 33 Cart
+Block 86 Cart.#secret
+    { return a > 1; } -> {}
+    the body of #secret() can be left out
+    Write a test that fails when the body of #secret() is left out.
+Block 87 Cart.hidden
+    { return a > 1; } -> {}
+    the body of hidden() can be left out
+    Write a test that fails when the body of hidden() is left out.
+Block 90 helper
+    { return a > 1; } -> {}
+    the body of helper() can be left out
+    Write a test that fails when the body of helper() is left out.
+Block 91 main
+    { return a > 1 && helper(a); } -> {}
+    the whole body can be left out
+    Write a test of main() that fails when the whole body is left out.
+Boolean 41 Cart
     false -> true
     false can be true
     Write a test that fails when false becomes true.
-Boolean 72 Cart.rows
+Boolean 80 Cart.rows
     true -> false
     true can be false
-    Write a test of Cart.rows() that fails when true becomes false.
-Boolean 72 Cart.rows
+    Write a test that fails when true becomes false.
+Boolean 80 Cart.rows
     false -> true
     false can be true
-    Write a test of Cart.rows() that fails when false becomes true.
+    Write a test that fails when false becomes true.
 Boundary 7 age
     total > LIMIT -> total >= LIMIT
     exactly LIMIT goes unnoticed
-    Call age() so that total is exactly LIMIT, and check what it returns. The mistake has to change that.
+    Call age() so that total is exactly LIMIT, and check something that the mistake changes.
 Boundary 7 age
     total > LIMIT -> total != LIMIT
     > can be !=
@@ -162,50 +178,82 @@ Boundary 12 age
     i < items.length -> i <= items.length
     < can be <=
     Write a test of age() that fails when < becomes <=.
-Boundary 19 age
+Boundary 27 age
     x > 2 -> x >= 2
     exactly 2 goes unnoticed
     Call age() so that x is exactly 2, and check something that the mistake changes.
-Boundary 25 age
+Boundary 33 age
     total <= 1 -> total < 1
     exactly 1 goes unnoticed
     Call age() so that total is exactly 1, and check something that the mistake changes.
-Boundary 25 age
+Boundary 33 age
     total <= 1 -> total > 1
     <= can be >
     Write a test of age() that fails when <= becomes >.
-Boundary 27 age
+Boundary 35 age
     total >= 5 -> total > 5
     >= can be >
     Write a test of age() that fails when >= becomes >.
-Boundary 63 Cart.rows
+Boundary 71 Cart.rows
     a > 0 -> a >= 0
     exactly 0 goes unnoticed
-    Call Cart.rows() so that a is exactly 0, and check something that the mistake changes.
-Boundary 63 Cart.rows
+    Write a test in which a is exactly 0, and check something that the mistake changes.
+Boundary 71 Cart.rows
     a > 0 -> a < 0
     > can be <
-    Write a test of Cart.rows() that fails when > becomes <.
-Boundary 67 Cart.rows
+    Write a test that fails when > becomes <.
+Boundary 75 Cart.rows
     x > 1 -> x >= 1
     exactly 1 goes unnoticed
-    Call Cart.rows() so that x is exactly 1, and check something that the mistake changes.
-Boundary 75 Cart.arrow
+    Write a test in which x is exactly 1, and check something that the mistake changes.
+Boundary 83 Cart.arrow
     x > 1 -> x >= 1
     exactly 1 goes unnoticed
     Call Cart.arrow() so that x is exactly 1, and check something that the mistake changes.
-Boundary 75 Cart.arrow
+Boundary 83 Cart.arrow
     x > 1 -> x < 1
     > can be <
     Write a test of Cart.arrow() that fails when > becomes <.
-Boundary 76 Cart.flags
+Boundary 84 Cart.flags
     this.a > 3 -> this.a >= 3
     exactly 3 goes unnoticed
     Call Cart.flags() so that this.a is exactly 3, and check something that the mistake changes.
-Boundary 76 Cart.flags
+Boundary 84 Cart.flags
     this.a > 3 -> this.a < 3
     > can be <
     Write a test of Cart.flags() that fails when > becomes <.
+Boundary 86 Cart.#secret
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Write a test in which a is exactly 1, and check something that the mistake changes.
+Boundary 86 Cart.#secret
+    a > 1 -> a < 1
+    > can be <
+    Write a test that fails when > becomes <.
+Boundary 87 Cart.hidden
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Write a test in which a is exactly 1, and check something that the mistake changes.
+Boundary 87 Cart.hidden
+    a > 1 -> a < 1
+    > can be <
+    Write a test that fails when > becomes <.
+Boundary 90 helper
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Write a test in which a is exactly 1, and check something that the mistake changes.
+Boundary 90 helper
+    a > 1 -> a < 1
+    > can be <
+    Write a test that fails when > becomes <.
+Boundary 91 main
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Call main() so that a is exactly 1, and check what it returns. The mistake has to change that.
+Boundary 91 main
+    a > 1 -> a < 1
+    > can be <
+    Write a test of main() that fails when > becomes <.
 Branch 13 age
     continue -> break
     this loop can stop here
@@ -215,14 +263,18 @@ Branch 14 age
     this loop can go on here
     Write a test of age() that fails when this loop goes on here.
 Branch 19 age
-    continue outer -> break outer
+    case 1: continue; -> case 1:
+    the code of this case can be left out
+    Write a test of age() that fails when the code of this case is left out.
+Branch 19 age
+    continue -> break
     continue can be break
     Write a test of age() that fails when continue becomes break.
-Branch 20 age
+Branch 28 age
     break outer -> continue outer
     break can be continue
     Write a test of age() that fails when break becomes continue.
-Branch 49 Cart.total
+Branch 57 Cart.total
     case 1: return 'few'; -> case 1:
     the code of this case can be left out
     Write a test of Cart.total() that fails when the code of this case is left out.
@@ -242,142 +294,154 @@ Call 11 age
     stop(); -> ;
     stop() can be left out
     Write a test of age() that fails when stop() is left out.
-Call 42 Cart.total
+Call 50 Cart.total
     this.load(); -> ;
     this.load() can be left out
     Write a test of Cart.total() that fails when this.load() is left out.
-Call 44 Cart.total
+Call 52 Cart.total
     throw new CartError('none'); -> ;
     this throw can be left out
     Write a test of Cart.total() that fails when this throw is left out.
-Call 46 Cart.total
+Call 54 Cart.total
     this.close(); -> ;
     this.close() can be left out
     Write a test of Cart.total() that fails when this.close() is left out.
-Call 52 Cart.total
+Call 60 Cart.total
     b(); -> ;
     b() can be left out
     Write a test of Cart.total() that fails when b() is left out.
-Call 66 Cart.rows
+Call 74 Cart.rows
     a?.() -> undefined
     a?.() can be undefined
-    Write a test of Cart.rows() that fails when a?.() becomes undefined.
-Call 66 Cart.rows
+    Write a test that fails when a?.() becomes undefined.
+Call 74 Cart.rows
     a?.b.c(1) -> undefined
     a?.b.c() can be undefined
-    Write a test of Cart.rows() that fails when a?.b.c() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a?.b.c() becomes undefined.
+Call 75 Cart.rows
     a.some((x) => x > 1) -> undefined
     a.some() can be undefined
-    Write a test of Cart.rows() that fails when a.some() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.some() becomes undefined.
+Call 75 Cart.rows
     a.every(b) -> undefined
     a.every() can be undefined
-    Write a test of Cart.rows() that fails when a.every() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.every() becomes undefined.
+Call 75 Cart.rows
     Math.min(a, 1) -> undefined
     Math.min() can be undefined
-    Write a test of Cart.rows() that fails when Math.min() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when Math.min() becomes undefined.
+Call 75 Cart.rows
     Math.max(b) -> undefined
     Math.max() can be undefined
-    Write a test of Cart.rows() that fails when Math.max() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when Math.max() becomes undefined.
+Call 75 Cart.rows
     a.filter((x) => x.ok) -> undefined
     a.filter() can be undefined
-    Write a test of Cart.rows() that fails when a.filter() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.filter() becomes undefined.
+Call 75 Cart.rows
     a.filter((x) => x.ok) -> a
     a.filter((x) => x.ok) can be a
-    Write a test of Cart.rows() that fails when a.filter((x) => x.ok) becomes a.
-Call 67 Cart.rows
+    Write a test that fails when a.filter((x) => x.ok) becomes a.
+Call 75 Cart.rows
     a.slice(1) -> undefined
     a.slice() can be undefined
-    Write a test of Cart.rows() that fails when a.slice() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.slice() becomes undefined.
+Call 75 Cart.rows
     a.slice(1) -> a
     a.slice(1) can be a
-    Write a test of Cart.rows() that fails when a.slice(1) becomes a.
-Call 67 Cart.rows
+    Write a test that fails when a.slice(1) becomes a.
+Call 75 Cart.rows
     a.sort() -> undefined
     a.sort() can be undefined
-    Write a test of Cart.rows() that fails when a.sort() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.sort() becomes undefined.
+Call 75 Cart.rows
     a.sort() -> a
     a.sort() can be a
-    Write a test of Cart.rows() that fails when a.sort() becomes a.
-Call 67 Cart.rows
+    Write a test that fails when a.sort() becomes a.
+Call 75 Cart.rows
     a.trim() -> undefined
     a.trim() can be undefined
-    Write a test of Cart.rows() that fails when a.trim() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.trim() becomes undefined.
+Call 75 Cart.rows
     a.trim() -> a
     a.trim() can be a
-    Write a test of Cart.rows() that fails when a.trim() becomes a.
-Call 67 Cart.rows
+    Write a test that fails when a.trim() becomes a.
+Call 75 Cart.rows
     a.startsWith('a') -> undefined
     a.startsWith() can be undefined
-    Write a test of Cart.rows() that fails when a.startsWith() becomes undefined.
-Call 67 Cart.rows
+    Write a test that fails when a.startsWith() becomes undefined.
+Call 75 Cart.rows
     a.toUpperCase() -> undefined
     a.toUpperCase() can be undefined
-    Write a test of Cart.rows() that fails when a.toUpperCase() becomes undefined.
-Call 71 Cart.rows
+    Write a test that fails when a.toUpperCase() becomes undefined.
+Call 79 Cart.rows
     this.push(this.size).then(3); -> ;
     this.push().then() can be left out
-    Write a test of Cart.rows() that fails when this.push().then() is left out.
-Call 71 Cart.rows
+    Write a test that fails when this.push().then() is left out.
+Call 79 Cart.rows
     this.push(this.size) -> undefined
     this.push() can be undefined
-    Write a test of Cart.rows() that fails when this.push() becomes undefined.
-Chain 66 Cart.rows
+    Write a test that fails when this.push() becomes undefined.
+Call 91 main
+    helper(a) -> undefined
+    helper() can be undefined
+    Write a test of main() that fails when helper() becomes undefined.
+Chain 74 Cart.rows
     a?.b -> a.b
     the ? here can be left out
-    Write a test of Cart.rows() that fails when the ? here is left out.
-Chain 66 Cart.rows
+    Write a test that fails when the ? here is left out.
+Chain 74 Cart.rows
+    a?.[0] -> a[0]
+    a?.[0] can be a[0]
+    Write a test that fails when a?.[0] becomes a[0].
+Chain 74 Cart.rows
+    a?.() -> a()
+    a?.() can be a()
+    Write a test that fails when a?.() becomes a().
+Chain 74 Cart.rows
     a?.b.c(1)?.d -> a?.b.c(1).d
     a?.b.c(1)?.d can be a?.b.c(1).d
-    Write a test of Cart.rows() that fails when a?.b.c(1)?.d becomes a?.b.c(1).d.
+    Write a test that fails when a?.b.c(1)?.d becomes a?.b.c(1).d.
 Collection 2 <module>
     ['a', 'b'] -> []
     ['a', 'b'] can be empty
     Write a test that fails when ['a', 'b'] becomes empty.
-Collection 62 Cart.rows
+Collection 70 Cart.rows
     [a == b, a != b, a === b, a !== b, a in b, a instanceof Date] -> []
     this collection can be empty
-    Write a test of Cart.rows() that fails when this collection becomes empty.
-Collection 65 Cart.rows
+    Write a test that fails when this collection becomes empty.
+Collection 73 Cart.rows
     [-a, +a, ~a, -1, !a, a++, --b] -> []
     [-a, +a, ~a, -1, !a, a++, --b] can be empty
-    Write a test of Cart.rows() that fails when [-a, +a, ~a, -1, !a, a++, --b] becomes empty.
-Collection 66 Cart.rows
+    Write a test that fails when [-a, +a, ~a, -1, !a, a++, --b] becomes empty.
+Collection 74 Cart.rows
     [a?.b, a?.[0], a?.(), a?.b.c(1)?.d] -> []
     [a?.b, a?.[0], a?.(), a?.b.c(1)?.d] can be empty
-    Write a test of Cart.rows() that fails when [a?.b, a?.[0], a?.(), a?.b.c(1)?.d] becomes empty.
-Collection 68 Cart.rows
+    Write a test that fails when [a?.b, a?.[0], a?.(), a?.b.c(1)?.d] becomes empty.
+Collection 76 Cart.rows
     { a: 1, b: 2 } -> {}
     { a: 1, b: 2 } can be empty
-    Write a test of Cart.rows() that fails when { a: 1, b: 2 } becomes empty.
-Collection 68 Cart.rows
+    Write a test that fails when { a: 1, b: 2 } becomes empty.
+Collection 76 Cart.rows
     [] -> ["Changed the item"]
     [] can be filled
-    Write a test of Cart.rows() that fails when [] is not empty at the start.
-Collection 68 Cart.rows
+    Write a test that fails when [] is not empty at the start.
+Collection 76 Cart.rows
     new Array(3) -> new Array()
     new Array(3) can be empty
-    Write a test of Cart.rows() that fails when new Array(3) becomes empty.
-Collection 68 Cart.rows
+    Write a test that fails when new Array(3) becomes empty.
+Collection 76 Cart.rows
     new Array(1, 2) -> new Array()
     new Array(1, 2) can be empty
-    Write a test of Cart.rows() that fails when new Array(1, 2) becomes empty.
+    Write a test that fails when new Array(1, 2) becomes empty.
 Condition 7 age
     !total || total > LIMIT && items -> true
     !total || total > LIMIT && items can be true
-    Call age() so that !total || total > LIMIT && items counts as false, and check what it returns. The mistake has to change that.
+    Call age() so that !total || total > LIMIT && items counts as false, and check something that the mistake changes.
 Condition 7 age
     !total || total > LIMIT && items -> false
     !total || total > LIMIT && items can be false
-    Call age() so that !total || total > LIMIT && items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that !total || total > LIMIT && items counts as true, and check something that the mistake changes.
 Condition 7 age
     !total || total > LIMIT && items -> !(!total || total > LIMIT && items)
     !total || total > LIMIT && items can be the opposite
@@ -393,7 +457,7 @@ Condition 7 age
 Condition 7 age
     total > LIMIT && items -> false
     total > LIMIT && items can be false
-    Call age() so that total > LIMIT && items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that total > LIMIT && items counts as true, and check something that the mistake changes.
 Condition 7 age
     total > LIMIT && items -> !(total > LIMIT) && !items
     each side of total > LIMIT && items can be the opposite
@@ -401,7 +465,7 @@ Condition 7 age
 Condition 7 age
     total > LIMIT -> true
     total > LIMIT can be true
-    Call age() so that total > LIMIT is false, and check what it returns. The mistake has to change that.
+    Call age() so that total > LIMIT is false, and check something that the mistake changes.
 Condition 7 age
     items -> !items
     items can be the opposite
@@ -462,222 +526,278 @@ Condition 14 age
     items[i] !== 4 -> false
     items[i] !== 4 can be false
     Call age() so that items[i] !== 4 is true, and check something that the mistake changes.
-Condition 18 age
+Condition 24 age
+    items.length > 3 -> true
+    items.length > 3 can be true
+    Call age() so that items.length > 3 is false, and check something that the mistake changes.
+Condition 24 age
+    items.length > 3 -> false
+    items.length > 3 can be false
+    Call age() so that items.length > 3 is true, and check something that the mistake changes.
+Condition 26 age
     for (;;) -> for (;false;)
     this loop can be skipped
     Write a test of age() that fails when this loop is skipped.
-Condition 19 age
+Condition 27 age
     x > 2 -> true
     x > 2 can be true
     Call age() so that x > 2 is false, and check something that the mistake changes.
-Condition 19 age
+Condition 27 age
     x > 2 -> false
     x > 2 can be false
     Call age() so that x > 2 is true, and check something that the mistake changes.
-Condition 23 age
+Condition 31 age
     true -> false
     true can be false
     Write a test of age() that fails when true becomes false.
-Condition 25 age
+Condition 33 age
     total <= 1 -> true
     total <= 1 can be true
     Call age() so that total <= 1 is false, and check something that the mistake changes.
-Condition 25 age
+Condition 33 age
     total <= 1 -> false
     total <= 1 can be false
     Call age() so that total <= 1 is true, and check something that the mistake changes.
-Condition 27 age
+Condition 35 age
     total >= 5 -> false
     total >= 5 can be false
-    Call age() so that total >= 5 is true, and check what it returns. The mistake has to change that.
-Condition 28 age
+    Call age() so that total >= 5 is true, and check something that the mistake changes.
+Condition 36 age
     items -> true
     items can be true
-    Call age() so that items counts as false, and check what it returns. The mistake has to change that.
-Condition 28 age
+    Call age() so that items counts as false, and check something that the mistake changes.
+Condition 36 age
     items -> false
     items can be false
-    Call age() so that items counts as true, and check what it returns. The mistake has to change that.
-Condition 62 Cart.rows
+    Call age() so that items counts as true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a == b -> true
     a == b can be true
-    Call Cart.rows() so that a == b is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a == b is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a == b -> false
     a == b can be false
-    Call Cart.rows() so that a == b is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a == b is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a != b -> true
     a != b can be true
-    Call Cart.rows() so that a != b is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a != b is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a != b -> false
     a != b can be false
-    Call Cart.rows() so that a != b is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a != b is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a === b -> true
     a === b can be true
-    Call Cart.rows() so that a === b is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a === b is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a === b -> false
     a === b can be false
-    Call Cart.rows() so that a === b is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a === b is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a !== b -> true
     a !== b can be true
-    Call Cart.rows() so that a !== b is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a !== b is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a !== b -> false
     a !== b can be false
-    Call Cart.rows() so that a !== b is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a !== b is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a in b -> true
     a in b can be true
-    Call Cart.rows() so that a in b is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a in b is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a in b -> false
     a in b can be false
-    Call Cart.rows() so that a in b is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a in b is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a in b -> !(a in b)
     a in b can be the opposite
-    Write a test of Cart.rows() that fails when a in b becomes the opposite.
-Condition 62 Cart.rows
+    Write a test that fails when a in b becomes the opposite.
+Condition 70 Cart.rows
     a instanceof Date -> true
     a instanceof Date can be true
-    Call Cart.rows() so that a instanceof Date is false, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a instanceof Date is false, and check something that the mistake changes.
+Condition 70 Cart.rows
     a instanceof Date -> false
     a instanceof Date can be false
-    Call Cart.rows() so that a instanceof Date is true, and check something that the mistake changes.
-Condition 62 Cart.rows
+    Write a test in which a instanceof Date is true, and check something that the mistake changes.
+Condition 70 Cart.rows
     a instanceof Date -> !(a instanceof Date)
     a instanceof Date can be the opposite
-    Write a test of Cart.rows() that fails when a instanceof Date becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a instanceof Date becomes the opposite.
+Condition 71 Cart.rows
     a && b -> true
     a && b can be true
-    Call Cart.rows() so that a && b counts as false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a && b counts as false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a && b -> false
     a && b can be false
-    Call Cart.rows() so that a && b counts as true, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a && b counts as true, and check something that the mistake changes.
+Condition 71 Cart.rows
     a && b -> !(a && b)
     a && b can be the opposite
-    Write a test of Cart.rows() that fails when a && b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a && b becomes the opposite.
+Condition 71 Cart.rows
     a && b -> !a && !b
     each side of a && b can be the opposite
-    Write a test of Cart.rows() that fails when each side of a && b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when each side of a && b becomes the opposite.
+Condition 71 Cart.rows
     a -> !a
     a can be the opposite
-    Write a test of Cart.rows() that fails when a becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a becomes the opposite.
+Condition 71 Cart.rows
     b -> !b
     b can be the opposite
-    Write a test of Cart.rows() that fails when b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when b becomes the opposite.
+Condition 71 Cart.rows
     a || b -> true
     a || b can be true
-    Call Cart.rows() so that a || b counts as false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a || b counts as false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a || b -> false
     a || b can be false
-    Call Cart.rows() so that a || b counts as true, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a || b counts as true, and check something that the mistake changes.
+Condition 71 Cart.rows
     a || b -> !(a || b)
     a || b can be the opposite
-    Write a test of Cart.rows() that fails when a || b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a || b becomes the opposite.
+Condition 71 Cart.rows
     a || b -> !a || !b
     each side of a || b can be the opposite
-    Write a test of Cart.rows() that fails when each side of a || b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when each side of a || b becomes the opposite.
+Condition 71 Cart.rows
     a ?? b -> true
     a ?? b can be true
-    Call Cart.rows() so that a ?? b counts as false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a ?? b counts as false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a ?? b -> false
     a ?? b can be false
-    Call Cart.rows() so that a ?? b counts as true, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a ?? b counts as true, and check something that the mistake changes.
+Condition 71 Cart.rows
     a > 0 && !b -> true
     a > 0 && !b can be true
-    Call Cart.rows() so that a > 0 && !b counts as false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a > 0 && !b counts as false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a > 0 && !b -> false
     a > 0 && !b can be false
-    Call Cart.rows() so that a > 0 && !b counts as true, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a > 0 && !b counts as true, and check something that the mistake changes.
+Condition 71 Cart.rows
     a > 0 && !b -> !(a > 0 && !b)
     a > 0 && !b can be the opposite
-    Write a test of Cart.rows() that fails when a > 0 && !b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a > 0 && !b becomes the opposite.
+Condition 71 Cart.rows
     a > 0 && !b -> !(a > 0) && b
     each side of a > 0 && !b can be the opposite
-    Write a test of Cart.rows() that fails when each side of a > 0 && !b becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when each side of a > 0 && !b becomes the opposite.
+Condition 71 Cart.rows
     a > 0 -> true
     a > 0 can be true
-    Call Cart.rows() so that a > 0 is false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a > 0 is false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a && b && ok -> true
     a && b && ok can be true
-    Call Cart.rows() so that a && b && ok counts as false, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a && b && ok counts as false, and check something that the mistake changes.
+Condition 71 Cart.rows
     a && b && ok -> false
     a && b && ok can be false
-    Call Cart.rows() so that a && b && ok counts as true, and check something that the mistake changes.
-Condition 63 Cart.rows
+    Write a test in which a && b && ok counts as true, and check something that the mistake changes.
+Condition 71 Cart.rows
     a && b && ok -> !(a && b && ok)
     a && b && ok can be the opposite
-    Write a test of Cart.rows() that fails when a && b && ok becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when a && b && ok becomes the opposite.
+Condition 71 Cart.rows
     a && b && ok -> !a && !b && !ok
     each side of a && b && ok can be the opposite
-    Write a test of Cart.rows() that fails when each side of a && b && ok becomes the opposite.
-Condition 63 Cart.rows
+    Write a test that fails when each side of a && b && ok becomes the opposite.
+Condition 71 Cart.rows
     ok -> !ok
     ok can be the opposite
-    Write a test of Cart.rows() that fails when ok becomes the opposite.
-Condition 67 Cart.rows
+    Write a test that fails when ok becomes the opposite.
+Condition 75 Cart.rows
     x > 1 -> true
     x > 1 can be true
-    Call Cart.rows() so that x > 1 is false, and check something that the mistake changes.
-Condition 67 Cart.rows
+    Write a test in which x > 1 is false, and check something that the mistake changes.
+Condition 75 Cart.rows
     x > 1 -> false
     x > 1 can be false
-    Call Cart.rows() so that x > 1 is true, and check something that the mistake changes.
-Condition 75 Cart.arrow
+    Write a test in which x > 1 is true, and check something that the mistake changes.
+Condition 83 Cart.arrow
     x > 1 -> true
     x > 1 can be true
     Call Cart.arrow() so that x > 1 is false, and check something that the mistake changes.
-Condition 75 Cart.arrow
+Condition 83 Cart.arrow
     x > 1 -> false
     x > 1 can be false
     Call Cart.arrow() so that x > 1 is true, and check something that the mistake changes.
-Condition 76 Cart.flags
+Condition 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> true
     this condition can be true
     Call Cart.flags() so that this condition counts as false, and check something that the mistake changes.
-Condition 76 Cart.flags
+Condition 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> false
     this condition can be false
     Call Cart.flags() so that this condition counts as true, and check something that the mistake changes.
-Condition 76 Cart.flags
+Condition 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> !(this.a > 3 && this.v
     this condition can be the opposite
     Write a test of Cart.flags() that fails when this condition becomes the opposite.
-Condition 76 Cart.flags
+Condition 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> !(this.a > 3) && !(thi
     each side of this condition can be the opposite
     Write a test of Cart.flags() that fails when each side of this condition becomes the opposite.
-Condition 76 Cart.flags
+Condition 84 Cart.flags
     this.a > 3 -> true
     this.a > 3 can be true
     Call Cart.flags() so that this.a > 3 is false, and check something that the mistake changes.
+Condition 86 Cart.#secret
+    a > 1 -> true
+    a > 1 can be true
+    Write a test in which a > 1 is false, and check something that the mistake changes.
+Condition 86 Cart.#secret
+    a > 1 -> false
+    a > 1 can be false
+    Write a test in which a > 1 is true, and check something that the mistake changes.
+Condition 87 Cart.hidden
+    a > 1 -> true
+    a > 1 can be true
+    Write a test in which a > 1 is false, and check something that the mistake changes.
+Condition 87 Cart.hidden
+    a > 1 -> false
+    a > 1 can be false
+    Write a test in which a > 1 is true, and check something that the mistake changes.
+Condition 90 helper
+    a > 1 -> true
+    a > 1 can be true
+    Write a test in which a > 1 is false, and check something that the mistake changes.
+Condition 90 helper
+    a > 1 -> false
+    a > 1 can be false
+    Write a test in which a > 1 is true, and check something that the mistake changes.
+Condition 91 main
+    a > 1 && helper(a) -> true
+    a > 1 && helper(a) can be true
+    Call main() so that a > 1 && helper(a) counts as false, and check what it returns. The mistake has to change that.
+Condition 91 main
+    a > 1 && helper(a) -> false
+    a > 1 && helper(a) can be false
+    Call main() so that a > 1 && helper(a) counts as true, and check what it returns. The mistake has to change that.
+Condition 91 main
+    a > 1 && helper(a) -> !(a > 1 && helper(a))
+    a > 1 && helper(a) can be the opposite
+    Write a test of main() that fails when a > 1 && helper(a) becomes the opposite.
+Condition 91 main
+    a > 1 && helper(a) -> !(a > 1) && !helper(a)
+    each side of a > 1 && helper(a) can be the opposite
+    Write a test of main() that fails when each side of a > 1 && helper(a) becomes the opposite.
+Condition 91 main
+    a > 1 -> true
+    a > 1 can be true
+    Call main() so that a > 1 is false, and check what it returns. The mistake has to change that.
+Condition 91 main
+    helper(a) -> !helper(a)
+    helper(a) can be the opposite
+    Write a test of main() that fails when helper(a) becomes the opposite.
 Equality 13 age
     items[i] === 3 -> items[i] !== 3
     === can be !==
@@ -686,23 +806,23 @@ Equality 14 age
     items[i] !== 4 -> items[i] === 4
     !== can be ===
     Write a test of age() that fails when !== becomes ===.
-Equality 62 Cart.rows
+Equality 70 Cart.rows
     a == b -> a != b
     == can be !=
-    Write a test of Cart.rows() that fails when == becomes !=.
-Equality 62 Cart.rows
+    Write a test that fails when == becomes !=.
+Equality 70 Cart.rows
     a != b -> a == b
     != can be ==
-    Write a test of Cart.rows() that fails when != becomes ==.
-Equality 62 Cart.rows
+    Write a test that fails when != becomes ==.
+Equality 70 Cart.rows
     a === b -> a !== b
     === can be !==
-    Write a test of Cart.rows() that fails when === becomes !==.
-Equality 62 Cart.rows
+    Write a test that fails when === becomes !==.
+Equality 70 Cart.rows
     a !== b -> a === b
     !== can be ===
-    Write a test of Cart.rows() that fails when !== becomes ===.
-Equality 76 Cart.flags
+    Write a test that fails when !== becomes ===.
+Equality 84 Cart.flags
     this.veryLongNameOfAThing === this.anotherLongName -> this.veryLongNameOfAThing !== this.a
     === can be !==
     Write a test of Cart.flags() that fails when === becomes !==.
@@ -726,66 +846,70 @@ Logic 10 age
     !items.length -> items.length
     items.length can be the opposite
     Write a test of age() that fails when items.length becomes the opposite.
-Logic 63 Cart.rows
+Logic 71 Cart.rows
     a && b -> a || b
     && can be ||
-    Write a test of Cart.rows() that fails when && becomes ||.
-Logic 63 Cart.rows
+    Write a test that fails when && becomes ||.
+Logic 71 Cart.rows
     a || b -> a && b
     || can be &&
-    Write a test of Cart.rows() that fails when || becomes &&.
-Logic 63 Cart.rows
+    Write a test that fails when || becomes &&.
+Logic 71 Cart.rows
     a ?? b -> a || b
     ?? can be ||
-    Write a test of Cart.rows() that fails when ?? becomes ||.
-Logic 63 Cart.rows
+    Write a test that fails when ?? becomes ||.
+Logic 71 Cart.rows
     !(a && b) -> a && b
     a && b can be the opposite
-    Write a test of Cart.rows() that fails when a && b becomes the opposite.
-Logic 63 Cart.rows
+    Write a test that fails when a && b becomes the opposite.
+Logic 71 Cart.rows
     !b -> b
     b can be the opposite
-    Write a test of Cart.rows() that fails when b becomes the opposite.
-Logic 63 Cart.rows
+    Write a test that fails when b becomes the opposite.
+Logic 71 Cart.rows
     a && b && ok -> a && b || ok
     a && b && ok can be a && b || ok
-    Write a test of Cart.rows() that fails when a && b && ok becomes a && b || ok.
-Logic 63 Cart.rows
+    Write a test that fails when a && b && ok becomes a && b || ok.
+Logic 71 Cart.rows
     a && b && ok -> a && b ?? ok
     a && b && ok can be a && b ?? ok
-    Write a test of Cart.rows() that fails when a && b && ok becomes a && b ?? ok.
-Logic 65 Cart.rows
+    Write a test that fails when a && b && ok becomes a && b ?? ok.
+Logic 73 Cart.rows
     !a -> a
     a can be the opposite
-    Write a test of Cart.rows() that fails when a becomes the opposite.
-Logic 67 Cart.rows
+    Write a test that fails when a becomes the opposite.
+Logic 75 Cart.rows
     a.some((x) => x > 1) -> a.every((x) => x > 1)
     some can be every
-    Write a test of Cart.rows() that fails when some becomes every.
-Logic 67 Cart.rows
+    Write a test that fails when some becomes every.
+Logic 75 Cart.rows
     a.every(b) -> a.some(b)
     every can be some
-    Write a test of Cart.rows() that fails when every becomes some.
-Logic 67 Cart.rows
+    Write a test that fails when every becomes some.
+Logic 75 Cart.rows
     Math.min(a, 1) -> Math.max(a, 1)
     min can be max
-    Write a test of Cart.rows() that fails when min becomes max.
-Logic 67 Cart.rows
+    Write a test that fails when min becomes max.
+Logic 75 Cart.rows
     Math.max(b) -> Math.min(b)
     max can be min
-    Write a test of Cart.rows() that fails when max becomes min.
-Logic 67 Cart.rows
+    Write a test that fails when max becomes min.
+Logic 75 Cart.rows
     a.startsWith('a') -> a.endsWith('a')
     startsWith can be endsWith
-    Write a test of Cart.rows() that fails when startsWith becomes endsWith.
-Logic 67 Cart.rows
+    Write a test that fails when startsWith becomes endsWith.
+Logic 75 Cart.rows
     a.toUpperCase() -> a.toLowerCase()
     toUpperCase can be toLowerCase
-    Write a test of Cart.rows() that fails when toUpperCase becomes toLowerCase.
-Logic 76 Cart.flags
+    Write a test that fails when toUpperCase becomes toLowerCase.
+Logic 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> this.a > 3 || this.ver
     && can be ||
     Write a test of Cart.flags() that fails when && becomes ||.
+Logic 91 main
+    a > 1 && helper(a) -> a > 1 || helper(a)
+    && can be ||
+    Write a test of main() that fails when && becomes ||.
 Number 1 <module>
     65 -> 65 + 1
     65 can be another number
@@ -806,82 +930,114 @@ Number 14 age
     4 -> 4 + 1
     4 can be another number
     Write a test of age() that fails when 4 becomes 5.
-Number 19 age
+Number 27 age
     2 -> 2 + 1
     2 can be another number
     Write a test of age() that fails when 2 becomes 3.
-Number 27 age
+Number 35 age
     5 -> 5 + 1
     5 can be another number
     Write a test of age() that fails when 5 becomes 6.
-Number 32 Cart
+Number 40 Cart
     3 -> 3 + 1
     3 can be another number
     Write a test that fails when 3 becomes 4.
-Number 40 Cart.total
+Number 48 Cart.total
     1 -> 1 + 1
     1 can be another number
     Write a test of Cart.total() that fails when 1 becomes 2.
-Number 51 Cart.total
+Number 59 Cart.total
     2 -> 2 + 1
     2 can be another number
     Write a test of Cart.total() that fails when 2 becomes 3.
-Number 63 Cart.rows
+Number 71 Cart.rows
     0 -> 0 + 1
     0 can be another number
-    Write a test of Cart.rows() that fails when 0 becomes 1.
-Number 65 Cart.rows
+    Write a test that fails when 0 becomes 1.
+Number 73 Cart.rows
     1 -> 1 + 1
     1 can be another number
-    Write a test of Cart.rows() that fails when 1 becomes 2.
-Number 68 Cart.rows
+    Write a test that fails when 1 becomes 2.
+Number 76 Cart.rows
     2 -> 2 + 1
     2 can be another number
-    Write a test of Cart.rows() that fails when 2 becomes 3.
-Number 68 Cart.rows
+    Write a test that fails when 2 becomes 3.
+Number 76 Cart.rows
     3 -> 3 + 1
     3 can be another number
-    Write a test of Cart.rows() that fails when 3 becomes 4.
-Number 75 Cart.arrow
+    Write a test that fails when 3 becomes 4.
+Number 83 Cart.arrow
     1 -> 1 + 1
     1 can be another number
     Write a test of Cart.arrow() that fails when 1 becomes 2.
-Number 76 Cart.flags
+Number 84 Cart.flags
     3 -> 3 + 1
     3 can be another number
     Write a test of Cart.flags() that fails when 3 becomes 4.
-Regex 68 Cart.rows
+Number 86 Cart.#secret
+    1 -> 1 + 1
+    1 can be another number
+    Write a test that fails when 1 becomes 2.
+Number 87 Cart.hidden
+    1 -> 1 + 1
+    1 can be another number
+    Write a test that fails when 1 becomes 2.
+Number 90 helper
+    1 -> 1 + 1
+    1 can be another number
+    Write a test that fails when 1 becomes 2.
+Number 91 main
+    1 -> 1 + 1
+    1 can be another number
+    Write a test of main() that fails when 1 becomes 2.
+Regex 76 Cart.rows
     /^a+[bc]?\d$/i -> /a+[bc]?\d$/i
     /^a+[bc]?\d$/i can be another pattern
-    Write a test of Cart.rows() that fails when /^a+[bc]?\d$/i becomes /a+[bc]?\d$/i.
+    Write a test that fails when /^a+[bc]?\d$/i becomes /a+[bc]?\d$/i.
 Return 5 age
     x + 1 -> undefined
     this can return undefined
     Write a test of age() that fails when this returns undefined.
-Return 50 Cart.total
+Return 58 Cart.total
     'few' -> undefined
     this can return undefined
     Write a test of Cart.total() that fails when this returns undefined.
-Return 67 Cart.rows
+Return 75 Cart.rows
     (x) => x > 1 -> () => undefined
     this function can return undefined
-    Write a test of Cart.rows() that fails when this function returns undefined.
-Return 67 Cart.rows
+    Write a test that fails when this function returns undefined.
+Return 75 Cart.rows
     x > 1 -> undefined
     this can return undefined
-    Write a test of Cart.rows() that fails when this returns undefined.
-Return 75 Cart.arrow
+    Write a test that fails when this returns undefined.
+Return 83 Cart.arrow
     (x: number) => x > 1 -> () => undefined
     this function can return undefined
     Write a test of Cart.arrow() that fails when this function returns undefined.
-Return 75 Cart.arrow
+Return 83 Cart.arrow
     x > 1 -> undefined
     this can return undefined
     Write a test of Cart.arrow() that fails when this returns undefined.
-Return 76 Cart.flags
+Return 84 Cart.flags
     this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName -> undefined
     this can return undefined
     Write a test of Cart.flags() that fails when this returns undefined.
+Return 86 Cart.#secret
+    a > 1 -> undefined
+    this can return undefined
+    Write a test that fails when this returns undefined.
+Return 87 Cart.hidden
+    a > 1 -> undefined
+    this can return undefined
+    Write a test that fails when this returns undefined.
+Return 90 helper
+    a > 1 -> undefined
+    this can return undefined
+    Write a test that fails when this returns undefined.
+Return 91 main
+    a > 1 && helper(a) -> undefined
+    this can return undefined
+    Write a test of main() that fails when this returns undefined.
 Sign 10 age
     -total -> +total
     - can be +
@@ -890,30 +1046,30 @@ Sign 10 age
     -total -> total
     -total can be total
     Write a test of age() that fails when -total becomes total.
-Sign 65 Cart.rows
+Sign 73 Cart.rows
     -a -> +a
     - can be +
-    Write a test of Cart.rows() that fails when - becomes +.
-Sign 65 Cart.rows
+    Write a test that fails when - becomes +.
+Sign 73 Cart.rows
     -a -> a
     -a can be a
-    Write a test of Cart.rows() that fails when -a becomes a.
-Sign 65 Cart.rows
+    Write a test that fails when -a becomes a.
+Sign 73 Cart.rows
     +a -> -a
     + can be -
-    Write a test of Cart.rows() that fails when + becomes -.
-Sign 65 Cart.rows
+    Write a test that fails when + becomes -.
+Sign 73 Cart.rows
     +a -> a
     +a can be a
-    Write a test of Cart.rows() that fails when +a becomes a.
-Sign 65 Cart.rows
+    Write a test that fails when +a becomes a.
+Sign 73 Cart.rows
     ~a -> +a
     ~ can be +
-    Write a test of Cart.rows() that fails when ~ becomes +.
-Sign 65 Cart.rows
+    Write a test that fails when ~ becomes +.
+Sign 73 Cart.rows
     ~a -> a
     ~a can be a
-    Write a test of Cart.rows() that fails when ~a becomes a.
+    Write a test that fails when ~a becomes a.
 String 2 <module>
     'a' -> ""
     'a' can be another text
@@ -926,27 +1082,27 @@ String 11 age
     'x' -> ""
     'x' can be another text
     Write a test of age() that fails when 'x' becomes an empty text.
-String 44 Cart.total
+String 52 Cart.total
     'none' -> ""
     'none' can be another text
     Write a test of Cart.total() that fails when 'none' becomes an empty text.
-String 50 Cart.total
+String 58 Cart.total
     'few' -> ""
     'few' can be another text
     Write a test of Cart.total() that fails when 'few' becomes an empty text.
-String 56 Cart.total
+String 64 Cart.total
     `x ${b} y` -> ``
     `x ${b} y` can be another text
     Write a test of Cart.total() that fails when `x ${b} y` becomes an empty text.
-String 67 Cart.rows
+String 75 Cart.rows
     'a' -> ""
     'a' can be another text
-    Write a test of Cart.rows() that fails when 'a' becomes an empty text.
-String 68 Cart.rows
+    Write a test that fails when 'a' becomes an empty text.
+String 76 Cart.rows
     '' -> "Changed the text!"
     '' can be another text
-    Write a test of Cart.rows() that fails when '' becomes "Changed the text!".
-String 68 Cart.rows
+    Write a test that fails when '' becomes "Changed the text!".
+String 76 Cart.rows
     "x" -> ""
     "x" can be another text
-    Write a test of Cart.rows() that fails when "x" becomes an empty text.
+    Write a test that fails when "x" becomes an empty text.

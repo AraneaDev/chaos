@@ -282,31 +282,259 @@ fn what_is_not_sure_is_told_as_the_old_and_the_new_code() {
     );
 }
 
+/// Each change with the function it is listed under, and what a test calls to get there.
+fn reached(file: &str, source: &str) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = Vec::new();
+    for mutant in found(file, source) {
+        let name = owner::to_call(&mutant, around(file, source));
+        let name = name.map_or("-".to_string(), |it| it.name);
+        let row = (mutant.function, name);
+        if !all.contains(&row) {
+            all.push(row);
+        }
+    }
+    all
+}
+
 #[test]
 fn a_test_calls_what_it_can_reach() {
-    let python = "class Cart:\n    def total(self):\n        def each(x):\n            return x\n";
-    let ts = "class Cart { total() { const each = (x) => x } }\nconst cart = { total() {} }\n";
-    let to_call = |file: &str, source, name: &str| owner::to_call(name, around(file, source));
+    let python = "\
+# the class total is not a class
+class Cart:
+    def __init__(self):
+        self.a = 1
+    def total(self):
+        total(self)
+        def each(x):
+            return x + 1
+    @property
+    def rows(self):
+        return 2
+    @lru_cache(maxsize=None)
+    def kept(self):
+        return 3
+    def __hidden(self):
+        return 4
+";
+    let ts = "\
+export class Cart {
+  #open = 1;
+  constructor() { this.a = 2; }
+  total(a: number) { const each = (x) => { return x + 3; }; total(4); return 5; }
+  get rows() { return 6; }
+  private secret() { return 7; }
+  #hidden() { return 8; }
+  arrow = ({ a }) => a + 9;
+}
+function helper() { return 10; }
+function listed() { return 11; }
+export const main = async (a: number) => { return 12; };
+export { listed };
+";
+    let php = "<?php
+class Cart {
+    public function __construct() { $this->a = 1; }
+    public static function made() { return 2; }
+    private function secret() { return 3; }
+}
+function age() { return 4; }
+";
+    let rust = "\
+struct Cart;
+impl Cart { pub(crate) fn total() -> i32 { 1 + 2 } }
+fn age() -> i32 { fn inner() -> i32 { 3 + 4 } 5 + inner() }
+";
     let cases = [
-        ("a.py", python, "Cart.total", Some("Cart.total()")),
-        ("a.py", python, "Cart.total.each", Some("Cart.total()")),
-        ("a.ts", ts, "Cart.total", Some("Cart.total()")),
-        // From the text alone it is not sure what these are.
-        ("a.ts", ts, "Cart.total.each", None),
-        ("a.ts", ts, "cart.total", None),
-        ("a.ts", ts, "Cart", None),
-        ("a.ts", ts, "<module>", None),
-        ("a.rs", "fn a() { fn b() {} }", "a::b", Some("a()")),
+        (
+            "a.py",
+            python,
+            &[
+                ("Cart.__init__", "-"),
+                ("Cart.total", "Cart.total()"),
+                ("Cart.total.each", "Cart.total()"),
+                ("Cart.rows", "-"),
+                ("Cart.kept", "Cart.kept()"),
+                ("Cart.__hidden", "-"),
+            ][..],
+        ),
+        (
+            "a.ts",
+            ts,
+            &[
+                ("Cart.constructor", "-"),
+                ("Cart.total", "Cart.total()"),
+                ("Cart.rows", "-"),
+                ("Cart.secret", "-"),
+                ("Cart.#hidden", "-"),
+                ("Cart.arrow", "Cart.arrow()"),
+                ("helper", "-"),
+                ("listed", "listed()"),
+                ("main", "main()"),
+            ],
+        ),
+        (
+            "a.php",
+            php,
+            &[
+                ("Cart.__construct", "-"),
+                ("Cart.made", "Cart.made()"),
+                ("Cart.secret", "-"),
+                ("age", "age()"),
+            ],
+        ),
         (
             "a.rs",
-            "impl Cart { fn b() {} }",
-            "Cart::b",
-            Some("Cart::b()"),
+            rust,
+            &[
+                ("Cart::total", "Cart::total()"),
+                ("age", "age()"),
+                ("age::inner", "age()"),
+            ],
         ),
     ];
-    for (file, source, name, calls) in cases {
-        assert_eq!(to_call(file, source, name).as_deref(), calls, "{name}");
+    for (file, source, calls) in cases {
+        let all = reached(file, source);
+        for (function, call) in calls {
+            let row = (function.to_string(), call.to_string());
+            assert!(all.contains(&row), "{function} in {all:#?}");
+            assert_eq!(
+                all.iter().filter(|(f, _)| f == function).count(),
+                1,
+                "{all:#?}"
+            );
+        }
     }
+}
+
+/// Only what is a part of the value that the called function gives back can be seen there.
+#[test]
+fn what_is_returned_is_only_promised_when_the_change_is_in_it() {
+    let cases = [
+        (
+            "a.ts",
+            "export function a(xs) {\n  if (xs.length > 3) { log(0); }\n  return xs;\n}\n",
+            false,
+        ),
+        (
+            "a.ts",
+            "export function a(xs) {\n  if (xs.length > 3) return 1;\n  return xs;\n}\n",
+            false,
+        ),
+        (
+            "a.ts",
+            "export function a(x) { return x > 3 && this.b; }\n",
+            true,
+        ),
+        (
+            "a.ts",
+            "export function a(x) { return log(x > 3); }\n",
+            false,
+        ),
+        (
+            "a.ts",
+            "export function a(x) { return b.map((y) => { return y > 3; }); }\n",
+            false,
+        ),
+        (
+            "a.ts",
+            "export function a(x) { b({ c() { return x > 3; } }); }\n",
+            false,
+        ),
+        (
+            "a.ts",
+            "export function a(x) { // return\n  x > 3 && b();\n}\n",
+            false,
+        ),
+        (
+            "a.php",
+            "<?php\nfunction a($x) {\n    if ($x > 3) { log(0); }\n    return $x;\n}\n",
+            false,
+        ),
+        (
+            "a.php",
+            "<?php\nfunction a($x) { return ($x > 3) || $b; }\n",
+            true,
+        ),
+        (
+            "a.py",
+            "def a(x):\n    if x > 3: log(0)\n    return x\n",
+            false,
+        ),
+        ("a.py", "def a(x):\n    return x > 3\n", true),
+        (
+            "a.py",
+            "def a(x):\n    def b(y):\n        return y > 3\n    return b\n",
+            false,
+        ),
+        ("a.py", "def a(x):\n    return x and (x > 3)\n", true),
+    ];
+    for (file, source, is_sure) in cases {
+        let around = around(file, source);
+        let all = found(file, source);
+        let mutant = all.iter().find(|m| m.mutator == Mutator::Boundary).unwrap();
+        let test = test(mutant, around);
+        assert_eq!(
+            test.contains("what it returns"),
+            is_sure,
+            "{source}: {test}"
+        );
+    }
+}
+
+#[test]
+fn a_function_inside_another_one_goes_by_its_own_name() {
+    let python = "def outer(a):\n    def deco(f):\n        def wrap(x):\n            f(x)\n        return wrap\n    return deco\n";
+    let all = found("a.py", python);
+    let around_it = around("a.py", python);
+    let of = |name: &str| {
+        let mut bodies = all.iter().filter(|m| m.mutator == Mutator::Block);
+        let mutant = bodies.find(|m| m.function == name).unwrap();
+        (mistake(mutant, around_it), test(mutant, around_it))
+    };
+    let (says, test) = of("outer.deco.wrap");
+    assert_eq!(says, "the body of wrap() can be left out");
+    assert_eq!(
+        test,
+        "Write a test of outer() that fails when the body of wrap() is left out."
+    );
+    assert_eq!(of("outer").0, "the whole body can be left out");
+    let rust = "fn age() -> i32 { fn inner() -> i32 { b() } inner() }\n";
+    let all = all_said("a.rs", rust);
+    assert!(
+        all.iter().any(|it| it == "inner() can always return 0"),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter().any(|it| it == "it can always return 0"),
+        "{all:#?}"
+    );
+}
+
+#[test]
+fn a_not_in_front_of_a_row_is_only_about_its_first_side_in_python() {
+    let python = "def a(n):\n    while n > 0 and not done(n):\n        n = b(n)\n";
+    let (says, _) = said("a.py", python, "not n > 0 and not done(n)");
+    assert_eq!(
+        says,
+        "the first side of n > 0 and not done(n) can be the opposite"
+    );
+    let ts = "function a(n) { while (n && b(n)) { n = c(n); } }\n";
+    let all = all_said("a.ts", ts);
+    let says = "each side of n && b(n) can be the opposite";
+    assert!(all.iter().any(|it| it == says), "{all:#?}");
+}
+
+#[test]
+fn a_break_in_a_switch_does_not_stop_the_loop() {
+    let of = |body: &str| {
+        let source = format!("function a(b) {{ for (const c of b) {{ {body} }} }}\n");
+        said("a.ts", &source, "break").0
+    };
+    assert_eq!(of("if (c) continue; d();"), "this loop can stop here");
+    assert_eq!(
+        of("switch (c) { case 1: continue; } d();"),
+        "continue can be break"
+    );
 }
 
 #[test]

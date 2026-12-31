@@ -92,7 +92,17 @@ fn what_no_test_gets_to_counts_as_soon_as_that_is_known() {
     // A file that is tried last gets there after all.
     live.hear(&Heard::Outcome(ids[1], Seen::Caught));
     assert_eq!((live.count().caught, live.count().not_reached), (2, 1));
+    assert!(live.is_unsure());
+    live.hear(&Heard::Outcome(ids[2], Seen::NotReached));
+    assert!(!live.is_unsure());
+    // A doc test runs with one that has an outcome, and does not count twice for the speed.
+    let tried = live.tried();
+    live.hear(&Heard::Trying(ids[0]));
+    assert!(live.is_unsure() && live.now().is_some());
+    live.hear(&Heard::Outcome(ids[0], Seen::Missed));
+    assert_eq!(live.tried(), tried);
     live.hear(&Heard::StartsOver);
+    assert!(!live.is_unsure());
     assert_eq!(live.to_go(), ids.len());
 }
 

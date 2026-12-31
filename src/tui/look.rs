@@ -54,6 +54,40 @@ pub struct Look {
     pub ascii: bool,
 }
 
+/// The light set of the kit in 256 colours, which the kit does not have itself.
+const LIGHT256: Colours = Colours {
+    text: Color::Indexed(232),
+    quiet: Color::Indexed(240),
+    quiet_selected: Color::Indexed(240),
+    accent: Color::Indexed(22),
+    second: Color::Indexed(57),
+    good: Color::Indexed(22),
+    look: Color::Indexed(58),
+    wrong: Color::Indexed(124),
+    panel: Color::Indexed(255),
+    selected: Color::Indexed(194),
+    raised: Color::Indexed(254),
+    sunken: Color::Indexed(254),
+    stripe: Color::Indexed(255),
+    line: Color::Indexed(250),
+    added: Color::Indexed(194),
+    removed: Color::Indexed(224),
+    added_text: Color::Indexed(232),
+    removed_text: Color::Indexed(232),
+};
+
+/// For a light ground with 16 colours. The bright ones, green, yellow and grey cannot be read
+/// there, and the signs keep the states apart.
+const LIGHT_BASIC: Colours = Colours {
+    quiet: Color::Reset,
+    accent: Color::Blue,
+    second: Color::Blue,
+    good: Color::Blue,
+    look: Color::Magenta,
+    wrong: Color::Red,
+    ..colours::BASIC
+};
+
 /// What the environment and the command line say.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Asked {
@@ -106,8 +140,9 @@ impl Look {
             (Depth::Full, Mode::Dark) => &colours::DARK,
             (Depth::Full, Mode::Light) => &colours::LIGHT,
             (Depth::Indexed, Mode::Dark) => &colours::DARK256,
-            // The set for 256 colours is only made for a dark ground.
-            _ => &colours::BASIC,
+            (Depth::Indexed, Mode::Light) => &LIGHT256,
+            (_, Mode::Dark) => &colours::BASIC,
+            (_, Mode::Light) => &LIGHT_BASIC,
         }
     }
 

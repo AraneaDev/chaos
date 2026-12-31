@@ -44,40 +44,61 @@ fn path(function: &str) -> (Vec<&str>, &'static str) {
     }
 }
 
-/// What a test calls for a change in `function`. A function inside another one is out of its
-/// reach, so that is the one around it. Absent when that is not sure.
-pub fn to_call(function: &str, around: Around<'_>) -> Option<String> {
-    let (names, sign) = path(function);
-    if !names.iter().all(|name| is_name(name)) {
-        return None;
-    }
-    let last = names[names.len() - 1];
-    if is_type(last, around) && !is_function(last, around) {
-        return None;
-    }
-    let inner = names[..names.len() - 1]
-        .iter()
-        .position(|name| !is_type(name, around));
-    let names = match inner {
-        None => &names[..],
-        Some(at) if is_function(names[at], around) => &names[..=at],
-        Some(_) => return None,
-    };
-    called(&names.join(sign))
+/// The function around a change, as a test sees it.
+pub(super) struct Reach {
+    /// `Cart.total()`
+    pub name: String,
+    /// The change is in this function itself, and not in another one inside it.
+    pub is_itself: bool,
 }
 
-fn follows(name: &str, around: Around<'_>, before: &[&str]) -> bool {
-    words(around.source, name).any(|at| {
-        let line = around.source[..at].trim_end_matches([' ', '&', '*']);
-        before.iter().any(|word| {
-            let rest = line.strip_suffix(word);
-            rest.is_some_and(|rest| !rest.ends_with(is_word))
-        })
-    })
+/// What a test calls to get to this change. A function inside another one is out of its reach, so
+/// that is the one around it. Absent when that is not sure, and for what no test can call by its
+/// name: a constructor, a property, or something private.
+pub(super) fn to_call(mutant: &Mutant, around: Around<'_>) -> Option<Reach> {
+    let (names, sign) = path(&mutant.function);
+    let before = around.source.get(..mutant.span.start)?;
+    let mut declared = Vec::new();
+    for name in &names {
+        let found = declaration(name, before, around);
+        // In Rust the type can be in another file than what it does.
+        let is_rust_type =
+            around.language == Language::Rust && name.starts_with(char::is_uppercase);
+        match found {
+            Some(found) if !found.is_type => {
+                declared.push(name);
+                let is_first = declared.len() == 1;
+                if !can_be_called(name, &found, before, is_first, around) {
+                    return None;
+                }
+                let name = called(&names[..declared.len()].join(sign))?;
+                let is_itself = declared.len() == names.len();
+                return Some(Reach { name, is_itself });
+            }
+            Some(found) if declared.is_empty() && !is_exported(name, &found, around) => {
+                return None;
+            }
+            None if !is_rust_type => return None,
+            _ => declared.push(name),
+        }
+    }
+    None
 }
 
-fn is_type(name: &str, around: Around<'_>) -> bool {
-    let kinds = [
+/// Where a name gets its meaning.
+struct Declared<'a> {
+    is_type: bool,
+    /// The words in front of it, such as `private static`.
+    words: Vec<&'a str>,
+    line: usize,
+    /// Where the name is over.
+    end: usize,
+}
+
+/// The last declaration of this name. Only for a line that has nothing else in front of it than
+/// what belongs there, so that a comment or a call is none.
+fn declaration<'a>(name: &str, before: &str, around: Around<'a>) -> Option<Declared<'a>> {
+    const TYPES: [&str; 7] = [
         "class",
         "struct",
         "enum",
@@ -86,32 +107,174 @@ fn is_type(name: &str, around: Around<'_>) -> bool {
         "mod",
         "union",
     ];
-    // In Rust the type can be in another file than what it does.
-    let is_rust = around.language == Language::Rust;
-    (is_rust && name.starts_with(char::is_uppercase)) || follows(name, around, &kinds)
+    const MORE: [&str; 21] = [
+        "pub",
+        "const",
+        "let",
+        "var",
+        "async",
+        "unsafe",
+        "extern",
+        "default",
+        "export",
+        "declare",
+        "abstract",
+        "final",
+        "readonly",
+        "static",
+        "public",
+        "private",
+        "protected",
+        "override",
+        "get",
+        "set",
+        "accessor",
+    ];
+    if !is_name(name) {
+        return None;
+    }
+    let all: Vec<usize> = words(before, name).collect();
+    all.into_iter().rev().find_map(|at| {
+        let source = around.source;
+        let line = source[..at]
+            .rfind(['\n', ';', '{', '}'])
+            .map_or(0, |at| at + 1);
+        let front = source[line..at].trim_end_matches([' ', '&', '*']);
+        let words: Vec<&str> = front.split_whitespace().collect();
+        let word = |word: &&str| word.split('(').next().unwrap_or_default().to_lowercase();
+        let is_function = |word: &str| matches!(word, "def" | "fn" | "function");
+        let mut plain = words.iter().map(word);
+        let fits = plain
+            .all(|w| MORE.contains(&w.as_str()) || TYPES.contains(&w.as_str()) || is_function(&w));
+        let last = words.last().map(word).unwrap_or_default();
+        let is_type = TYPES.contains(&last.as_str());
+        let end = at + name.len();
+        let is_named = is_type || is_function(&last);
+        let holds = around.language == Language::TypeScript && holds_function(&source[end..]);
+        (fits && (is_named || holds)).then_some(Declared {
+            is_type,
+            words,
+            line,
+            end,
+        })
+    })
 }
 
-fn is_function(name: &str, around: Around<'_>) -> bool {
-    follows(name, around, &["def", "fn", "function"])
+/// Whether a method or a function follows its name: `(a) {`, or `= (a) =>`.
+fn holds_function(after: &str) -> bool {
+    let after = after.trim_start();
+    let value = match after.strip_prefix(':') {
+        Some(kind) => kind.split_once(" = ").map(|(_, value)| value),
+        None => after.strip_prefix('='),
+    };
+    if let Some(value) = value {
+        let value = value.trim_start();
+        let value = value.strip_prefix("async").unwrap_or(value).trim_start();
+        let next = after_list(value).unwrap_or_else(|| value.trim_start_matches(is_word));
+        let is_arrow = next
+            .split(['\n', ';', '{'])
+            .next()
+            .is_some_and(|n| n.contains("=>"));
+        return value.starts_with("function") || is_arrow;
+    }
+    let list = match after.starts_with('<') {
+        true => after.find('(').map_or("", |at| &after[at..]),
+        false => after,
+    };
+    // A call can stand alone on a line too, but no body comes after it.
+    after_list(list).is_some_and(|next| next.trim_start().starts_with(['{', ':']))
 }
 
-/// Whether this is the body of the function that the change is listed under. A callback without a
-/// name is listed under the function around it.
-pub fn is_own_body(mutant: &Mutant, around: Around<'_>) -> bool {
-    if matches!(around.language, Language::Python | Language::Rust) {
+/// What comes after the brackets that open here.
+fn after_list(code: &str) -> Option<&str> {
+    if !code.starts_with('(') {
+        return None;
+    }
+    let ends = code.match_indices(')').map(|(at, _)| at + 1);
+    let mut ends =
+        ends.filter(|&at| open_brackets(&code[..at]).is_some_and(|open| open.is_empty()));
+    ends.next().map(|at| &code[at..])
+}
+
+fn can_be_called(
+    name: &str,
+    declared: &Declared<'_>,
+    before: &str,
+    is_first: bool,
+    around: Around<'_>,
+) -> bool {
+    let is_special = name == "constructor" || name.starts_with('#') || name.starts_with("__");
+    let is_hidden = |word: &&str| {
+        let word = word.to_lowercase();
+        matches!(
+            word.as_str(),
+            "private" | "protected" | "get" | "set" | "accessor" | "abstract"
+        )
+    };
+    !is_special
+        && !declared.words.iter().any(is_hidden)
+        && (!is_first || is_exported(name, declared, around))
+        && (around.language != Language::Python || has_plain_decorators(&before[..declared.line]))
+}
+
+/// Whether a test can import this. Only in TypeScript that has to be asked for.
+fn is_exported(name: &str, declared: &Declared<'_>, around: Around<'_>) -> bool {
+    if around.language != Language::TypeScript || declared.words.contains(&"export") {
         return true;
     }
+    around.source.lines().any(|line| {
+        let line = line.trim();
+        let is_list = line.starts_with("export {") || line.starts_with("export default ");
+        let is_old = line.starts_with("module.exports") || line.starts_with("exports.");
+        (is_list || is_old) && super::code::has_word(line, name)
+    })
+}
+
+/// A decorator can make anything of a function, such as a property. These leave it a function.
+fn has_plain_decorators(above: &str) -> bool {
+    const PLAIN: [&str; 7] = [
+        "staticmethod",
+        "classmethod",
+        "cache",
+        "cached",
+        "lru_cache",
+        "wraps",
+        "override",
+    ];
+    let lines = above.lines().rev().map(str::trim);
+    let mut decorators = lines.take_while(|line| !line.is_empty() && !line.ends_with(':'));
+    decorators.all(|line| match line.strip_prefix('@') {
+        Some(it) => {
+            let it = it.split('(').next().unwrap_or_default();
+            PLAIN.contains(&it.rsplit('.').next().unwrap_or_default().trim())
+        }
+        // The end of a decorator over several lines, or the code above.
+        None => !line.starts_with(')'),
+    })
+}
+
+/// The name of the function whose body this is. Absent for a callback, which is listed under the
+/// function around it.
+pub(super) fn body_of(mutant: &Mutant, around: Around<'_>) -> Option<String> {
     let (names, _) = path(&mutant.function);
-    let Some(before) = around.source.get(..mutant.span.start) else {
-        return false;
-    };
-    let name = names.last().copied().unwrap_or_default();
-    let Some(at) = is_name(name).then(|| words(before, name).last()).flatten() else {
-        return false;
-    };
-    let header = &before[at + name.len()..];
-    let is_other = header.contains(';') || super::code::has_word(header, "return");
-    !is_other && open_brackets(header).is_some_and(|open| open.is_empty())
+    let last = names.last().copied().filter(|name| is_name(name))?;
+    let name = || Some(format!("{last}()"));
+    // Only a function with a name has a body there.
+    if matches!(around.language, Language::Python | Language::Rust) {
+        return name();
+    }
+    let before = around.source.get(..mutant.span.start)?;
+    let declared = declaration(last, before, around)?;
+    let header = &before[declared.end..];
+    let is_other = header.contains(';')
+        || super::code::has_word(header, "return")
+        || header.matches("=>").count() > 1;
+    let is_own = !is_other && open_brackets(header).is_some_and(|open| open.is_empty());
+    is_own.then(name).flatten()
+}
+
+pub fn is_own_body(mutant: &Mutant, around: Around<'_>) -> bool {
+    body_of(mutant, around).is_some()
 }
 
 /// The brackets that are still open at the end, when none closes that did not open.
@@ -129,18 +292,51 @@ pub(super) fn open_brackets(code: &str) -> Option<Vec<char>> {
     Some(open)
 }
 
-/// What a function returns can only be promised where a `return` is next.
-pub fn returns_next(mutant: &Mutant, source: &str) -> bool {
-    let returns = |line: &str| {
-        let line = line.trim_start().strip_prefix("return");
-        line.is_some_and(|rest| !rest.starts_with(is_word))
+/// Whether this is a part of what the function itself gives back, so that a test can see it there.
+/// Not in a call, which can do anything with it.
+pub(super) fn is_returned(mutant: &Mutant, around: Around<'_>) -> bool {
+    let (names, _) = path(&mutant.function);
+    let Some(before) = around.source.get(..mutant.span.start) else {
+        return false;
     };
-    let start = source[..mutant.span.start]
-        .rfind('\n')
-        .map_or(0, |at| at + 1);
-    let after = source[mutant.span.end..].lines().skip(1);
-    let next = after
-        .map(str::trim)
-        .find(|line| !line.is_empty() && *line != "{");
-    returns(&source[start..]) || next.is_some_and(returns)
+    let last = names.last().copied().unwrap_or_default();
+    let Some(declared) = declaration(last, before, around) else {
+        return false;
+    };
+    let body = &before[declared.end..];
+    let Some(at) = words(body, "return").last() else {
+        return false;
+    };
+    let (above, value) = (&body[..at], &body[at + "return".len()..]);
+    let is_grouped = |(at, c): (usize, char)| {
+        !"([".contains(c) || !value[..at].ends_with(|c: char| is_word(c) || ")]".contains(c))
+    };
+    let is_plain = !value.contains(['\n', ';', '{', '}', '#', '"', '\'', '`', '|'])
+        && !value.contains("//")
+        && value.char_indices().all(is_grouped);
+    // A function in between has a `return` of its own.
+    let is_inner =
+        |word: &str| super::code::has_word(above, word) || super::code::has_word(value, word);
+    let has_inner = ["def", "fn", "function", "lambda", "class"]
+        .into_iter()
+        .any(is_inner);
+    let arrows = above.matches("=>").count() + value.matches("=>").count();
+    let own_arrow = usize::from(above.trim_start().starts_with('='));
+    is_plain && !has_inner && arrows <= own_arrow && !is_comment(above) && !is_in_object(above)
+}
+
+/// Whether a value with braces is still open here: its methods have a `return` of their own.
+fn is_in_object(before: &str) -> bool {
+    let braces = before.match_indices('{').map(|(at, _)| at);
+    let mut values = braces.filter(|&at| {
+        let front = before[..at].trim_end();
+        front.ends_with(['=', '(', ',', '[', '?']) || front.ends_with("return")
+    });
+    values.any(|at| open_brackets(&before[at..]).is_none_or(|open| !open.is_empty()))
+}
+
+/// Whether the line that ends here is a comment.
+fn is_comment(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    line.contains("//") || line.contains('#') || line.trim_start().starts_with('*')
 }

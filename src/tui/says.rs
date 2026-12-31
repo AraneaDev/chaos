@@ -43,7 +43,9 @@ pub fn change(mutant: &Mutant) -> String {
 
 /// The test that notices this change, when tests ran it and still passed.
 pub fn test(mutant: &Mutant, around: Around<'_>) -> String {
-    let function = owner::to_call(&mutant.function, around);
+    let function = owner::to_call(mutant, around);
+    let is_itself = function.as_ref().is_some_and(|it| it.is_itself);
+    let function = function.map(|it| it.name);
     let Mistake { fails, needs, .. } = mistake_of(mutant, around);
     let Some(needs) = needs else {
         let of = function.map_or_else(String::new, |name| format!(" of {name}"));
@@ -53,7 +55,7 @@ pub fn test(mutant: &Mutant, around: Around<'_>) -> String {
         Some(name) => format!("Call {name} so that"),
         None => "Write a test in which".to_string(),
     };
-    let check = match owner::returns_next(mutant, around.source) {
+    let check = match is_itself && owner::is_returned(mutant, around) {
         true => "check what it returns. The mistake has to change that",
         false => "check something that the mistake changes",
     };
@@ -63,11 +65,13 @@ pub fn test(mutant: &Mutant, around: Around<'_>) -> String {
 /// The test that is missing where none gets.
 pub fn first_test(mutant: &Mutant, is_uncalled: bool, around: Around<'_>) -> String {
     let line = mutant.line;
-    match owner::to_call(&mutant.function, around) {
-        Some(name) if is_uncalled => {
+    match owner::to_call(mutant, around) {
+        Some(it) if is_uncalled && it.is_itself => {
+            let name = it.name;
             format!("Write a test that calls {name}, and check what it does. No test runs it now.")
         }
-        Some(name) => {
+        Some(it) => {
+            let name = it.name;
             format!(
                 "Write a test of {name} that gets to line {line}, and check what happens there."
             )
@@ -137,7 +141,12 @@ fn mistake_of(mutant: &Mutant, around: Around<'_>) -> Mistake {
         return told;
     }
     if mutant.answer == Some(Answer::SidesNot) {
-        let sides = format!("each side of {}", short(&from, "this condition"));
+        // In Python one `not` goes in front of it all, which only holds for the first side.
+        let sides = match around.language {
+            Language::Python => "the first side",
+            _ => "each side",
+        };
+        let sides = format!("{sides} of {}", short(&from, "this condition"));
         return does(&sides, "be the opposite", "becomes the opposite");
     }
     if let Some(what) = code::opposite(&from, &to) {
@@ -159,20 +168,25 @@ fn operator_of(from: &str, to: &str, old: &str) -> Option<Mistake> {
 /// The kinds that have words of their own.
 fn by_kind(mutant: &Mutant, from: &str, to: &str, around: Around<'_>) -> Option<Mistake> {
     let is_block = from.starts_with('{') && to == "{}";
-    let is_answer = matches!(to, "true" | "false" | "True" | "False");
+    let is_false = matches!(to, "false" | "False");
+    let is_answer = is_false || matches!(to, "true" | "True");
     Some(match mutant.mutator {
         // The arm of a `match (true)`.
-        Mutator::Match if is_answer => never(from),
+        Mutator::Match if is_false => never(from),
         Mutator::Condition | Mutator::Loop | Mutator::Unwrap | Mutator::Boolean if is_answer => {
             always(from, to, around.language)
         }
-        Mutator::Block => left_out("this code"),
+        Mutator::Block if matches!(to, "{}" | ";" | "") => left_out("this code"),
         Mutator::Branch if is_block => left_out("this code"),
-        Mutator::Branch if from.starts_with("finally") => left_out("the word finally"),
-        Mutator::Loop | Mutator::Branch if is_jump(from) => match from.starts_with("continue") {
-            true => does("this loop", "stop here", "stops here"),
-            false => does("this loop", "go on here", "goes on here"),
-        },
+        Mutator::Branch if from.strip_prefix("finally").map(str::trim) == Some(to) => {
+            left_out("the word finally")
+        }
+        Mutator::Loop | Mutator::Branch if is_about_loop(mutant, from, around) => {
+            match from.starts_with("continue") {
+                true => does("this loop", "stop here", "stops here"),
+                false => does("this loop", "go on here", "goes on here"),
+            }
+        }
         Mutator::Loop if matches!(to, "[]" | "no items") => {
             does("this loop", "be skipped", "is skipped")
         }
@@ -188,7 +202,9 @@ fn by_kind(mutant: &Mutant, from: &str, to: &str, around: Around<'_>) -> Option<
             ..plain(from, to, "this pattern")
         },
         Mutator::Collection => return collection(from, to),
-        Mutator::Chain if from.matches('?').count() == 1 => left_out("the ? here"),
+        Mutator::Chain if from.matches('?').count() == 1 && from.replace('?', "") == to => {
+            left_out("the ? here")
+        }
         Mutator::Return if code::opposite(from, to).is_none() => returned(from, to),
         Mutator::Exception => uncaught(from, to),
         Mutator::Decorator => left_out(&short(&format!("@{from}"), "this decorator")),
@@ -200,9 +216,14 @@ fn by_kind(mutant: &Mutant, from: &str, to: &str, around: Around<'_>) -> Option<
     })
 }
 
-/// A jump that is about the loop around it, and not about one further out.
-fn is_jump(code: &str) -> bool {
-    matches!(code.trim_end_matches(';'), "continue" | "break")
+/// A jump that is about the loop around it both before and after the change. With a label it is
+/// about one further out, and in TypeScript a `break` in a `switch` only leaves that.
+fn is_about_loop(mutant: &Mutant, from: &str, around: Around<'_>) -> bool {
+    let is_stop = from.starts_with("continue");
+    let before = &around.source[..mutant.span.start];
+    let can_be_switch =
+        around.language == Language::TypeScript && is_stop && code::has_word(before, "switch");
+    matches!(from.trim_end_matches(';'), "continue" | "break") && !can_be_switch
 }
 
 fn exactly((what, limit): (String, String)) -> Mistake {
@@ -217,8 +238,11 @@ fn exactly((what, limit): (String, String)) -> Mistake {
 fn always(from: &str, to: &str, language: Language) -> Mistake {
     let is_literal = matches!(from.to_lowercase().as_str(), "true" | "false");
     let what = short(from, "this condition");
+    if is_literal {
+        return plain(from, to, "this condition");
+    }
     let told = plain(&what, &to.to_lowercase(), "this condition");
-    if is_literal || from.starts_with("let ") {
+    if from.starts_with("let ") {
         return told;
     }
     // `items` is not `true` itself in a language that takes anything for a condition.
@@ -234,7 +258,7 @@ fn always(from: &str, to: &str, language: Language) -> Mistake {
 }
 
 fn never(what: &str) -> Mistake {
-    let what = short(what, "this case");
+    let what = short(what, "this pattern");
     does(&what, "never match", "never matches")
 }
 
@@ -252,7 +276,7 @@ fn case(mutant: &Mutant, from: &str, to: &str, language: Language) -> Option<Mis
         });
     }
     if to == "never matches" {
-        return Some(never("this case"));
+        return Some(never(from));
     }
     if is_switch && matches!(mutant.place, Place::MatchCase { .. }) {
         return Some(left_out("the code of this case"));
@@ -275,7 +299,7 @@ fn number(from: &str, to: &str) -> Mistake {
 
 fn text(from: &str, to: &str) -> Mistake {
     let what = short(from, "this text");
-    let empty = to.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let empty = to.trim_start_matches(['f', 'F', 'r', 'R', 'u', 'U']);
     let becomes = match empty {
         "\"\"" | "''" | "``" => "an empty text".to_string(),
         _ => short(to, "another text"),
@@ -319,40 +343,41 @@ fn returned(from: &str, to: &str) -> Mistake {
 }
 
 /// A body that does nothing, or gives one fixed value. The function in which it stands can be
-/// another one than the change is listed under: a callback has no name.
+/// another one than the test calls, and then it goes by its own name.
 fn body(mutant: &Mutant, to: &str, around: Around<'_>) -> Mistake {
-    let is_own = is_own_body(mutant, around);
+    let name = owner::body_of(mutant, around);
+    let is_called = owner::to_call(mutant, around).is_some_and(|it| it.is_itself);
     let inside = to.trim_start_matches('{').trim_end_matches('}').trim();
-    let is_rust = around.language == Language::Rust;
     let is_python = around.language == Language::Python;
     let gives = match inside {
         "" | "()" => None,
         // Without a `yield` this is no generator any more.
-        "return None" if is_python && !code::has_word(body_of(mutant, around), "yield") => None,
+        "return None" if is_python && !code::has_word(text_of(mutant, around), "yield") => None,
         _ => Some(inside.strip_prefix("return ").unwrap_or(inside)),
     };
     let Some(value) = gives else {
-        return left_out(match is_own {
-            true => "the whole body",
-            false => "the body of this function",
+        return left_out(&match name {
+            Some(_) if is_called => "the whole body".to_string(),
+            Some(name) => format!("the body of {name}"),
+            None => "the body of this function".to_string(),
         });
     };
-    let what = if is_own && is_rust {
-        "it"
-    } else {
-        "this function"
+    let what = match name {
+        Some(_) if is_called => "it".to_string(),
+        Some(name) => name,
+        None => "this function".to_string(),
     };
     match value.chars().count() > MOST {
         true => unnamed(&format!("{what} can always return one fixed value")),
         false => does(
-            what,
+            &what,
             &format!("always return {value}"),
             &format!("always returns {value}"),
         ),
     }
 }
 
-fn body_of<'a>(mutant: &Mutant, around: Around<'a>) -> &'a str {
+fn text_of<'a>(mutant: &Mutant, around: Around<'a>) -> &'a str {
     around
         .source
         .get(mutant.span.start..mutant.span.end)

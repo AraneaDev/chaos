@@ -26,7 +26,7 @@ pub fn age(total: i32, items: &[i32], n: i32) -> Option<i32> {
             break 'outer;
         }
     }
-    fn inner(x: i32) -> i32 { x + 1 }
+    fn inner(x: i32) -> i32 { if x > 1 { return x; } x + 1 }
     Some(inner(total) * 2)
 }
 

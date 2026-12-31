@@ -76,10 +76,14 @@ final class Cart
             $a, $b => 'two',
             default => 'none',
         };
+        $n = match ($a) { 1, 2 => 'few', 3 => 'some', default => 'none' };
         return [$ok, $both, $sums, $signs, $some, $text, $chains, $last, true, false, $casts];
     }
 
     public function kind(int $x): bool { return $x > 1 && $this->veryLongNameOfAThing === $this->anotherLongName; }
+    public function __construct(private int $a) { $this->b = $a > 1; }
+    public static function made($a) { if ($a > 1) { log(0); }
+        return $a > 2; }
     public function none(): void { return; }
     public function self(): static { yield 1; yield from $this->a; return $this; }
 }

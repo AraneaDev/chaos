@@ -50,6 +50,7 @@ fn how_far(state: &State, job: &Job, live: &Live, c: &mut Canvas) {
         (Phase::Stopping, _) => "nothing of this audit is saved".to_string(),
         _ if to_go == 0 && again > 0 => format!("looks once more at {again}"),
         (_, Some(left)) => format!("about {} left", took(left)),
+        _ if to_go == 0 && live.is_unsure() => "the last tests run".to_string(),
         _ => String::new(),
     };
     c.right(after + 2, 3, end, shown(right), TEXT);

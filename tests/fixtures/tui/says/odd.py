@@ -70,6 +70,16 @@ class Cart:
             case _:
                 return ""
 
+    def __init__(self, a):
+        self.a = a or 1
+
+    @cached
+    def once(self, a):
+        if a > 1: log(a)
+        def wrap(x):
+            self.push(x > 1)
+        return a > 1 and wrap
+
     def flags(self):
         return self.a > 3 and self.very_long_name_of_a_thing == self.another_long_name
 

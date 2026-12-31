@@ -856,15 +856,37 @@ fn every_screen_can_be_read_in_every_look() {
     }
 }
 
+/// The colour as xterm shows it.
+fn on_screen(colour: ratatui::style::Color) -> Option<(u8, u8, u8)> {
+    use ratatui::style::Color;
+    Some(match colour {
+        Color::Rgb(r, g, b) => (r, g, b),
+        Color::Indexed(at @ 232..) => {
+            let grey = 8 + 10 * (at - 232);
+            (grey, grey, grey)
+        }
+        Color::Indexed(at @ 16..) => {
+            let part = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            let at = at - 16;
+            (part(at / 36), part(at / 6 % 6), part(at % 6))
+        }
+        Color::Red => (205, 0, 0),
+        Color::Green => (0, 205, 0),
+        Color::Yellow => (205, 205, 0),
+        Color::Blue => (0, 0, 238),
+        Color::Magenta => (205, 0, 205),
+        Color::DarkGray => (127, 127, 127),
+        Color::LightRed => (255, 0, 0),
+        Color::LightGreen => (0, 255, 0),
+        Color::LightMagenta => (255, 0, 255),
+        _ => return None,
+    })
+}
+
 fn is_fit(cell: &ratatui::buffer::Cell, look: Look, what: &str) {
     use ratatui::style::Color;
     for colour in [cell.fg, cell.bg] {
-        // The kit has no light set of 256 colours, so those terminals get the 16.
-        let depth = match (look.depth, look.mode) {
-            (Depth::Indexed, Mode::Light) => Depth::Basic,
-            (depth, _) => depth,
-        };
-        let is_right = match (depth, colour) {
+        let is_right = match (look.depth, colour) {
             (_, Color::Reset) => true,
             (Depth::Full, Color::Rgb(..)) => true,
             (Depth::Indexed, Color::Indexed(_)) => true,
@@ -876,14 +898,13 @@ fn is_fit(cell: &ratatui::buffer::Cell, look: Look, what: &str) {
         assert!(is_right, "{colour:?} in {what}");
     }
     let is_word = cell.symbol().chars().all(char::is_alphanumeric);
-    if let (Depth::Full, true, Color::Rgb(r, g, b)) = (look.depth, is_word, cell.fg) {
-        let ground = match (cell.bg, look.mode) {
-            (Color::Rgb(r, g, b), _) => (r, g, b),
+    if let (true, Some(ink)) = (is_word, on_screen(cell.fg)) {
+        let ground = on_screen(cell.bg).unwrap_or(match look.mode {
             // The ground of the terminal itself.
-            (_, Mode::Dark) => (20, 20, 20),
-            (_, Mode::Light) => (250, 250, 250),
-        };
-        let apart = contrast((r, g, b), ground);
+            Mode::Dark => (20, 20, 20),
+            Mode::Light => (250, 250, 250),
+        });
+        let apart = contrast(ink, ground);
         assert!(
             apart >= 3.0,
             "{:?} on {ground:?} is {apart:.1}, {} in {what}",

@@ -95,17 +95,17 @@ Block 3 age
     it can always return Some(-1)
     Write a test of age() that fails when it always returns Some(-1).
 Block 29 age::inner
-    { x + 1 } -> { 0 }
-    it can always return 0
-    Write a test of age() that fails when it always returns 0.
+    { if x > 1 { return x; } ... } -> { 0 }
+    inner() can always return 0
+    Write a test of age() that fails when inner() always returns 0.
 Block 29 age::inner
-    { x + 1 } -> { 1 }
-    it can always return 1
-    Write a test of age() that fails when it always returns 1.
+    { if x > 1 { return x; } ... } -> { 1 }
+    inner() can always return 1
+    Write a test of age() that fails when inner() always returns 1.
 Block 29 age::inner
-    { x + 1 } -> { -1 }
-    it can always return -1
-    Write a test of age() that fails when it always returns -1.
+    { if x > 1 { return x; } ... } -> { -1 }
+    inner() can always return -1
+    Write a test of age() that fails when inner() always returns -1.
 Block 33 half
     { x / 2 } -> { 0 }
     it can always return 0
@@ -177,11 +177,11 @@ Boundary 5 age
 Boundary 6 age
     total > 3 -> total >= 3
     exactly 3 goes unnoticed
-    Call age() so that total is exactly 3, and check what it returns. The mistake has to change that.
+    Call age() so that total is exactly 3, and check something that the mistake changes.
 Boundary 9 age
     total > LIMIT -> total >= LIMIT
     exactly LIMIT goes unnoticed
-    Call age() so that total is exactly LIMIT, and check what it returns. The mistake has to change that.
+    Call age() so that total is exactly LIMIT, and check something that the mistake changes.
 Boundary 17 age
     i < items.len() -> i <= items.len()
     < can be <=
@@ -190,6 +190,14 @@ Boundary 25 age
     *x > 2 -> *x >= 2
     exactly 2 goes unnoticed
     Call age() so that *x is exactly 2, and check something that the mistake changes.
+Boundary 29 age::inner
+    x > 1 -> x >= 1
+    exactly 1 goes unnoticed
+    Call age() so that x is exactly 1, and check something that the mistake changes.
+Boundary 29 age::inner
+    x > 1 -> x == 1
+    > can be ==
+    Write a test of age() that fails when > becomes ==.
 Boundary 34 is_big
     x >= LIMIT -> x > LIMIT
     exactly LIMIT goes unnoticed
@@ -273,11 +281,11 @@ Condition 5 age
 Condition 6 age
     !(total > 3) || items.is_empty() -> true
     !(total > 3) || items.is_empty() can be true
-    Call age() so that !(total > 3) || items.is_empty() is false, and check what it returns. The mistake has to change that.
+    Call age() so that !(total > 3) || items.is_empty() is false, and check something that the mistake changes.
 Condition 6 age
     !(total > 3) || items.is_empty() -> false
     !(total > 3) || items.is_empty() can be false
-    Call age() so that !(total > 3) || items.is_empty() is true, and check what it returns. The mistake has to change that.
+    Call age() so that !(total > 3) || items.is_empty() is true, and check something that the mistake changes.
 Condition 6 age
     !(total > 3) || items.is_empty() -> !(!(total > 3) || items.is_empty())
     !(total > 3) || items.is_empty() can be the opposite
@@ -289,11 +297,11 @@ Condition 6 age
 Condition 6 age
     total > 3 -> true
     total > 3 can be true
-    Call age() so that total > 3 is false, and check what it returns. The mistake has to change that.
+    Call age() so that total > 3 is false, and check something that the mistake changes.
 Condition 6 age
     total > 3 -> false
     total > 3 can be false
-    Call age() so that total > 3 is true, and check what it returns. The mistake has to change that.
+    Call age() so that total > 3 is true, and check something that the mistake changes.
 Condition 6 age
     items.is_empty() -> !items.is_empty()
     items.is_empty() can be the opposite
@@ -301,11 +309,11 @@ Condition 6 age
 Condition 9 age
     total == 0 || total > LIMIT && n != 2 -> true
     total == 0 || total > LIMIT && n != 2 can be true
-    Call age() so that total == 0 || total > LIMIT && n != 2 is false, and check what it returns. The mistake has to change that.
+    Call age() so that total == 0 || total > LIMIT && n != 2 is false, and check something that the mistake changes.
 Condition 9 age
     total == 0 || total > LIMIT && n != 2 -> false
     total == 0 || total > LIMIT && n != 2 can be false
-    Call age() so that total == 0 || total > LIMIT && n != 2 is true, and check what it returns. The mistake has to change that.
+    Call age() so that total == 0 || total > LIMIT && n != 2 is true, and check something that the mistake changes.
 Condition 9 age
     total == 0 || total > LIMIT && n != 2 -> !(total == 0 || total > LIMIT && n != 2)
     total == 0 || total > LIMIT && n != 2 can be the opposite
@@ -317,7 +325,7 @@ Condition 9 age
 Condition 9 age
     total == 0 -> false
     total == 0 can be false
-    Call age() so that total == 0 is true, and check what it returns. The mistake has to change that.
+    Call age() so that total == 0 is true, and check something that the mistake changes.
 Condition 9 age
     total > LIMIT && n != 2 -> !(total > LIMIT && n != 2)
     total > LIMIT && n != 2 can be the opposite
@@ -325,7 +333,7 @@ Condition 9 age
 Condition 9 age
     total > LIMIT && n != 2 -> false
     total > LIMIT && n != 2 can be false
-    Call age() so that total > LIMIT && n != 2 is true, and check what it returns. The mistake has to change that.
+    Call age() so that total > LIMIT && n != 2 is true, and check something that the mistake changes.
 Condition 9 age
     total > LIMIT && n != 2 -> !(total > LIMIT) && !(n != 2)
     each side of total > LIMIT && n != 2 can be the opposite
@@ -333,11 +341,11 @@ Condition 9 age
 Condition 9 age
     total > LIMIT -> true
     total > LIMIT can be true
-    Call age() so that total > LIMIT is false, and check what it returns. The mistake has to change that.
+    Call age() so that total > LIMIT is false, and check something that the mistake changes.
 Condition 9 age
     n != 2 -> true
     n != 2 can be true
-    Call age() so that n != 2 is false, and check what it returns. The mistake has to change that.
+    Call age() so that n != 2 is false, and check something that the mistake changes.
 Condition 13 age
     left > 0 -> false
     left > 0 can be false
@@ -370,6 +378,14 @@ Condition 25 age
     *x > 2 -> false
     *x > 2 can be false
     Call age() so that *x > 2 is true, and check something that the mistake changes.
+Condition 29 age::inner
+    x > 1 -> true
+    x > 1 can be true
+    Call age() so that x > 1 is false, and check something that the mistake changes.
+Condition 29 age::inner
+    x > 1 -> false
+    x > 1 can be false
+    Call age() so that x > 1 is true, and check something that the mistake changes.
 Condition 34 is_big
     x >= LIMIT -> true
     x >= LIMIT can be true
@@ -580,8 +596,8 @@ Loop 26 age
     Write a test of age() that fails when break becomes continue.
 Match 41 Cart::kind
     1 | 2 -> never matches
-    this case can never match
-    Write a test of Cart::kind() that fails when this case never matches.
+    1 | 2 can never match
+    Write a test of Cart::kind() that fails when 1 | 2 never matches.
 Match 41 Cart::kind
     1 -> without 1
     1 can be left out
@@ -591,6 +607,10 @@ Match 41 Cart::kind
     2 can be left out
     Write a test of Cart::kind() that fails when 2 is left out.
 Match 42 Cart::kind
+    3..=9 -> never matches
+    3..=9 can never match
+    Write a test of Cart::kind() that fails when 3..=9 never matches.
+Match 42 Cart::kind
     3..=9 -> without 3
     3 can be left out of 3..=9
     Write a test of Cart::kind() that fails when 3 is left out of 3..=9.
@@ -598,6 +618,10 @@ Match 42 Cart::kind
     3..=9 -> without 9
     9 can be left out of 3..=9
     Write a test of Cart::kind() that fails when 9 is left out of 3..=9.
+Match 43 Cart::kind
+    10..20 -> never matches
+    10..20 can never match
+    Write a test of Cart::kind() that fails when 10..20 never matches.
 Match 43 Cart::kind
     10..20 -> without 10
     10 can be left out of 10..20
@@ -678,6 +702,10 @@ Return 10 age
     Some(-total) -> None
     this can return None
     Write a test of age() that fails when this returns None.
+Return 29 age::inner
+    x -> 0
+    this can return 0
+    Write a test of age() that fails when this returns 0.
 Return 41 Cart::kind
     "few" -> ""
     this can return an empty text

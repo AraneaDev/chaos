@@ -14,6 +14,14 @@ export function age(total: number, items: number[], n = 3): number | null {
     if (items[i] !== 4) break;
     total += items[i];
   }
+  for (const x of items) {
+    switch (x) {
+      case 1: continue;
+      default: log(x);
+    }
+    stop();
+  }
+  if (items.length > 3) { log(0); }
   outer: for (const x of items) {
     for (;;) {
       if (x > 2) continue outer;
@@ -75,4 +83,9 @@ export class Cart {
   arrow = (x: number) => x > 1;
   flags = () => this.a > 3 && this.veryLongNameOfAThing === this.anotherLongName;
   none() { return; }
+  #secret(a: number) { return a > 1; }
+  private hidden(a: number) { return a > 1; }
 }
+
+function helper(a: number) { return a > 1; }
+export const main = (a: number) => { return a > 1 && helper(a); };

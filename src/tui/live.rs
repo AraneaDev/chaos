@@ -8,7 +8,7 @@ use crate::mutant::{Mutant, Mutator, Outcome, Place};
 use crate::project::Language;
 use crate::reopen::Count;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 /// What the audit tells, as the screen gets it.
@@ -72,6 +72,10 @@ pub struct Live {
     /// Each with a number that says which one is newer.
     outcomes: BTreeMap<u32, (Seen, usize)>,
     heard: usize,
+    /// What the first run did not get to, and has no outcome of its own yet.
+    unsure: BTreeSet<u32>,
+    /// The tests run with a change that has an outcome already.
+    is_again: bool,
     now: Option<u32>,
     /// What `found` gives, until an outcome changes it.
     found: OnceLock<Vec<Found>>,
@@ -166,6 +170,8 @@ impl Live {
             known: begun.known,
             outcomes: BTreeMap::new(),
             heard: 0,
+            unsure: BTreeSet::new(),
+            is_again: false,
             now: None,
             found: OnceLock::new(),
         };
@@ -179,6 +185,8 @@ impl Live {
             .map(|(id, seen)| (*id, (*seen, 0)))
             .collect();
         self.now = None;
+        self.unsure.clear();
+        self.is_again = false;
         self.found = OnceLock::new();
     }
 
@@ -187,8 +195,12 @@ impl Live {
         match heard {
             Heard::Begins(_) => {}
             Heard::StartsOver => self.start_over(),
-            Heard::Trying(id) => self.now = Some(*id),
+            Heard::Trying(id) => {
+                self.now = Some(*id);
+                self.is_again = self.outcomes.contains_key(id);
+            }
             Heard::Outcome(id, seen) if self.changes.contains_key(id) => {
+                self.unsure.remove(id);
                 self.heard += 1;
                 self.see(*id, *seen);
             }
@@ -197,6 +209,7 @@ impl Live {
                 for id in ids {
                     if self.changes.contains_key(id) && !self.outcomes.contains_key(id) {
                         self.see(*id, Seen::NotReached);
+                        self.unsure.insert(*id);
                     }
                 }
             }
@@ -237,6 +250,11 @@ impl Live {
     /// How many have no outcome yet.
     pub fn to_go(&self) -> usize {
         self.changes.len() - self.outcomes.len()
+    }
+
+    /// Whether tests can still change an outcome: those of a later file, or a doc test in Rust.
+    pub fn is_unsure(&self) -> bool {
+        self.is_again || !self.unsure.is_empty()
     }
 
     /// How many the tests ran with in this audit: not what no test gets to, nor what was known.

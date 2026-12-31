@@ -78,7 +78,7 @@ Assignment 58 Cart.rows
     a //= 2 -> a *= 2
     //= can be *=
     Write a test of Cart.rows() that fails when //= becomes *=.
-Assignment 85 Cart.keeps
+Assignment 95 Cart.keeps
     self.size -= 1 -> self.size += 1
     -= can be +=
     Write a test of Cart.keeps() that fails when -= becomes +=.
@@ -92,28 +92,40 @@ Block 37 Cart.total
     Write a test of Cart.total() that fails when the whole body is left out.
 Block 49 Cart.rows
     async for row in a: yield row ... -> return None
-    this function can always return None
-    Write a test of Cart.rows() that fails when this function always returns None.
+    it can always return None
+    Write a test of Cart.rows() that fails when it always returns None.
 Block 63 Cart.kind
     match shape: case 1 | 2: return "few" case [x, *rest] if x > 3: return rest case {"a": y}:
     the whole body can be left out
     Write a test of Cart.kind() that fails when the whole body is left out.
-Block 84 Cart.keeps
+Block 74 Cart.__init__
+    self.a = a or 1 ... -> return None
+    the body of __init__() can be left out
+    Write a test that fails when the body of __init__() is left out.
+Block 78 Cart.once
+    if a > 1: log(a) ... -> return None
+    the whole body can be left out
+    Write a test of Cart.once() that fails when the whole body is left out.
+Block 80 Cart.once.wrap
+    self.push(x > 1) ... -> return None
+    the body of wrap() can be left out
+    Write a test of Cart.once() that fails when the body of wrap() is left out.
+Block 94 Cart.keeps
     while self.size > 0 and not self.done(): self.size -= 1 ... -> return None
     the whole body can be left out
     Write a test of Cart.keeps() that fails when the whole body is left out.
 Boolean 59 Cart.rows
     True -> False
-    True can be false
-    Write a test of Cart.rows() that fails when True becomes false.
+    True can be False
+    Write a test of Cart.rows() that fails when True becomes False.
 Boolean 59 Cart.rows
     False -> True
-    False can be true
-    Write a test of Cart.rows() that fails when False becomes true.
+    False can be True
+    Write a test of Cart.rows() that fails when False becomes True.
 Boundary 14 age
     total > LIMIT -> total >= LIMIT
     exactly LIMIT goes unnoticed
-    Call age() so that total is exactly LIMIT, and check what it returns. The mistake has to change that.
+    Call age() so that total is exactly LIMIT, and check something that the mistake changes.
 Boundary 14 age
     total > LIMIT -> total != LIMIT
     > can be !=
@@ -197,7 +209,7 @@ Boundary 22 age
 Boundary 45 Cart.total
     value > 0 -> value >= 0
     exactly 0 goes unnoticed
-    Call Cart.total() so that value is exactly 0, and check what it returns. The mistake has to change that.
+    Call Cart.total() so that value is exactly 0, and check something that the mistake changes.
 Boundary 45 Cart.total
     value > 0 -> value != 0
     > can be !=
@@ -213,28 +225,44 @@ Boundary 55 Cart.rows
 Boundary 66 Cart.kind
     x > 3 -> x >= 3
     exactly 3 goes unnoticed
-    Call Cart.kind() so that x is exactly 3, and check what it returns. The mistake has to change that.
+    Call Cart.kind() so that x is exactly 3, and check something that the mistake changes.
 Boundary 66 Cart.kind
     x > 3 -> x != 3
     > can be !=
     Write a test of Cart.kind() that fails when > becomes !=.
-Boundary 74 Cart.flags
+Boundary 78 Cart.once
+    a > 1 -> a >= 1
+    exactly 1 goes unnoticed
+    Call Cart.once() so that a is exactly 1, and check something that the mistake changes.
+Boundary 78 Cart.once
+    a > 1 -> a != 1
+    > can be !=
+    Write a test of Cart.once() that fails when > becomes !=.
+Boundary 80 Cart.once.wrap
+    x > 1 -> x >= 1
+    exactly 1 goes unnoticed
+    Call Cart.once() so that x is exactly 1, and check something that the mistake changes.
+Boundary 80 Cart.once.wrap
+    x > 1 -> x != 1
+    > can be !=
+    Write a test of Cart.once() that fails when > becomes !=.
+Boundary 84 Cart.flags
     self.a > 3 -> self.a >= 3
     exactly 3 goes unnoticed
     Call Cart.flags() so that self.a is exactly 3, and check what it returns. The mistake has to change that.
-Boundary 74 Cart.flags
+Boundary 84 Cart.flags
     self.a > 3 -> self.a != 3
     > can be !=
     Write a test of Cart.flags() that fails when > becomes !=.
-Boundary 81 Cart.name
+Boundary 91 Cart.name
     x > 1 -> x >= 1
     exactly 1 goes unnoticed
-    Call Cart.name() so that x is exactly 1, and check what it returns. The mistake has to change that.
-Boundary 81 Cart.name
+    Write a test in which x is exactly 1, and check something that the mistake changes.
+Boundary 91 Cart.name
     x > 1 -> x != 1
     > can be !=
-    Write a test of Cart.name() that fails when > becomes !=.
-Boundary 84 Cart.keeps
+    Write a test that fails when > becomes !=.
+Boundary 94 Cart.keeps
     self.size > 0 -> self.size >= 0
     > can be >=
     Write a test of Cart.keeps() that fails when > becomes >=.
@@ -248,8 +276,20 @@ Branch 25 age
     Write a test of age() that fails when this loop stops here.
 Branch 64 Cart.kind
     1 | 2 -> never matches
-    this case can never match
-    Write a test of Cart.kind() that fails when this case never matches.
+    1 | 2 can never match
+    Write a test of Cart.kind() that fails when 1 | 2 never matches.
+Branch 66 Cart.kind
+    [x, *rest] -> never matches
+    [x, *rest] can never match
+    Write a test of Cart.kind() that fails when [x, *rest] never matches.
+Branch 68 Cart.kind
+    {"a": y} -> never matches
+    {"a": y} can never match
+    Write a test of Cart.kind() that fails when {"a": y} never matches.
+Branch 70 Cart.kind
+    _ -> never matches
+    _ can never match
+    Write a test of Cart.kind() that fails when _ never matches.
 Call 29 age
     log(item.name, total) -> None
     log() can be left out
@@ -258,7 +298,15 @@ Call 44 Cart.total
     self.close() -> None
     self.close() can be left out
     Write a test of Cart.total() that fails when self.close() is left out.
-Call 86 Cart.keeps
+Call 78 Cart.once
+    log(a) -> None
+    log() can be left out
+    Write a test of Cart.once() that fails when log() is left out.
+Call 80 Cart.once.wrap
+    self.push(x > 1) -> None
+    self.push() can be left out
+    Write a test of Cart.once() that fails when self.push() is left out.
+Call 96 Cart.keeps
     self.push(self.size).then(3) -> None
     self.push().then() can be left out
     Write a test of Cart.keeps() that fails when self.push().then() is left out.
@@ -281,19 +329,19 @@ Collection 55 Cart.rows
 Condition 14 age
     not total or total > LIMIT and items -> True
     not total or total > LIMIT and items can be true
-    Call age() so that not total or total > LIMIT and items counts as false, and check what it returns. The mistake has to change that.
+    Call age() so that not total or total > LIMIT and items counts as false, and check something that the mistake changes.
 Condition 14 age
     not total or total > LIMIT and items -> False
     not total or total > LIMIT and items can be false
-    Call age() so that not total or total > LIMIT and items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that not total or total > LIMIT and items counts as true, and check something that the mistake changes.
 Condition 16 age
     0 < total < 10 -> True
     0 < total < 10 can be true
-    Call age() so that 0 < total < 10 is false, and check what it returns. The mistake has to change that.
+    Call age() so that 0 < total < 10 is false, and check something that the mistake changes.
 Condition 16 age
     0 < total < 10 -> False
     0 < total < 10 can be false
-    Call age() so that 0 < total < 10 is true, and check what it returns. The mistake has to change that.
+    Call age() so that 0 < total < 10 is true, and check something that the mistake changes.
 Condition 16 age
     0 < total < 10 -> not 0 < total < 10
     0 < total < 10 can be the opposite
@@ -301,19 +349,19 @@ Condition 16 age
 Condition 18 age
     len(items) >= n + 1 == total -> True
     len(items) >= n + 1 == total can be true
-    Call age() so that len(items) >= n + 1 == total is false, and check what it returns. The mistake has to change that.
+    Call age() so that len(items) >= n + 1 == total is false, and check something that the mistake changes.
 Condition 18 age
     len(items) >= n + 1 == total -> False
     len(items) >= n + 1 == total can be false
-    Call age() so that len(items) >= n + 1 == total is true, and check what it returns. The mistake has to change that.
+    Call age() so that len(items) >= n + 1 == total is true, and check something that the mistake changes.
 Condition 18 age
     len(items) >= n + 1 == total -> not len(items) >= n + 1 == total
     len(items) >= n + 1 == total can be the opposite
     Write a test of age() that fails when len(items) >= n + 1 == total becomes the opposite.
 Condition 20 age
     True -> False
-    True can be false
-    Write a test of age() that fails when True becomes false.
+    True can be False
+    Write a test of age() that fails when True becomes False.
 Condition 22 age
     total < 5 -> True
     total < 5 can be true
@@ -337,11 +385,11 @@ Condition 27 age
 Condition 30 age
     items -> True
     items can be true
-    Call age() so that items counts as false, and check what it returns. The mistake has to change that.
+    Call age() so that items counts as false, and check something that the mistake changes.
 Condition 30 age
     items -> False
     items can be false
-    Call age() so that items counts as true, and check what it returns. The mistake has to change that.
+    Call age() so that items counts as true, and check something that the mistake changes.
 Condition 30 age
     items -> not items
     items can be the opposite
@@ -349,11 +397,11 @@ Condition 30 age
 Condition 45 Cart.total
     value > 0 -> True
     value > 0 can be true
-    Call Cart.total() so that value > 0 is false, and check what it returns. The mistake has to change that.
+    Call Cart.total() so that value > 0 is false, and check something that the mistake changes.
 Condition 45 Cart.total
     value > 0 -> False
     value > 0 can be false
-    Call Cart.total() so that value > 0 is true, and check what it returns. The mistake has to change that.
+    Call Cart.total() so that value > 0 is true, and check something that the mistake changes.
 Condition 45 Cart.total
     value > 0 -> not value > 0
     value > 0 can be the opposite
@@ -374,23 +422,35 @@ Condition 66 Cart.kind
     x > 3 -> not x > 3
     x > 3 can be the opposite
     Write a test of Cart.kind() that fails when x > 3 becomes the opposite.
-Condition 84 Cart.keeps
+Condition 78 Cart.once
+    a > 1 -> True
+    a > 1 can be true
+    Call Cart.once() so that a > 1 is false, and check something that the mistake changes.
+Condition 78 Cart.once
+    a > 1 -> False
+    a > 1 can be false
+    Call Cart.once() so that a > 1 is true, and check something that the mistake changes.
+Condition 78 Cart.once
+    a > 1 -> not a > 1
+    a > 1 can be the opposite
+    Write a test of Cart.once() that fails when a > 1 becomes the opposite.
+Condition 94 Cart.keeps
     self.size > 0 and not self.done() -> False
     self.size > 0 and not self.done() can be false
     Call Cart.keeps() so that self.size > 0 and not self.done() counts as true, and check something that the mistake changes.
-Condition 84 Cart.keeps
+Condition 94 Cart.keeps
     self.size > 0 and not self.done() -> not self.size > 0 and not self.done()
-    each side of self.size > 0 and not self.done() can be the opposite
-    Write a test of Cart.keeps() that fails when each side of self.size > 0 and not self.done() becomes the opposite.
-Condition 88 Cart.keeps
+    the first side of self.size > 0 and not self.done() can be the opposite
+    Write a test of Cart.keeps() that fails when the first side of self.size > 0 and not self.done() becomes the opposite.
+Condition 98 Cart.keeps
     x.ok -> True
     x.ok can be true
     Call Cart.keeps() so that x.ok counts as false, and check what it returns. The mistake has to change that.
-Condition 88 Cart.keeps
+Condition 98 Cart.keeps
     x.ok -> False
     x.ok can be false
     Call Cart.keeps() so that x.ok counts as true, and check what it returns. The mistake has to change that.
-Condition 88 Cart.keeps
+Condition 98 Cart.keeps
     x.ok -> not x.ok
     x.ok can be the opposite
     Write a test of Cart.keeps() that fails when x.ok becomes the opposite.
@@ -398,7 +458,11 @@ Decorator 9 <module>
     cached -> lambda f: f
     @cached can be left out
     Write a test that fails when @cached is left out.
-Decorator 79 Cart
+Decorator 76 Cart
+    cached -> lambda f: f
+    @cached can be left out
+    Write a test that fails when @cached is left out.
+Decorator 89 Cart
     property -> lambda f: f
     @property can be left out
     Write a test that fails when @property is left out.
@@ -514,15 +578,15 @@ Equality 51 Cart.rows
     a not in b -> a in b
     not in can be in
     Write a test of Cart.rows() that fails when not in becomes in.
-Equality 74 Cart.flags
+Equality 84 Cart.flags
     self.very_long_name_of_a_thing == self.another_long_name -> self.very_long_name_of_a_thing
     == can be !=
     Write a test of Cart.flags() that fails when == becomes !=.
-Equality 74 Cart.flags
+Equality 84 Cart.flags
     self.very_long_name_of_a_thing == self.another_long_name -> self.very_long_name_of_a_thing
     == can be is
     Write a test of Cart.flags() that fails when == becomes is.
-Equality 74 Cart.flags
+Equality 84 Cart.flags
     self.very_long_name_of_a_thing == self.another_long_name -> self.very_long_name_of_a_thing
     == can be is not
     Write a test of Cart.flags() that fails when == becomes is not.
@@ -578,15 +642,23 @@ Logic 55 Cart.rows
     max -> min
     max can be min
     Write a test of Cart.rows() that fails when max becomes min.
-Logic 74 Cart.flags
+Logic 74 Cart.__init__
+    a or 1 -> a and 1
+    or can be and
+    Write a test that fails when or becomes and.
+Logic 81 Cart.once
+    a > 1 and wrap -> a > 1 or wrap
+    and can be or
+    Write a test of Cart.once() that fails when and becomes or.
+Logic 84 Cart.flags
     self.a > 3 and self.very_long_name_of_a_thing == self.another_long_name -> self.a > 3 or s
     and can be or
     Write a test of Cart.flags() that fails when and becomes or.
-Logic 84 Cart.keeps
+Logic 94 Cart.keeps
     self.size > 0 and not self.done() -> self.size > 0 or not self.done()
     and can be or
     Write a test of Cart.keeps() that fails when and becomes or.
-Logic 84 Cart.keeps
+Logic 94 Cart.keeps
     not self.done() -> self.done()
     self.done() can be the opposite
     Write a test of Cart.keeps() that fails when self.done() becomes the opposite.
@@ -674,23 +746,35 @@ Number 66 Cart.kind
     3 -> 3 + 1
     3 can be another number
     Write a test of Cart.kind() that fails when 3 becomes 4.
-Number 74 Cart.flags
+Number 74 Cart.__init__
+    1 -> 1 + 1
+    1 can be another number
+    Write a test that fails when 1 becomes 2.
+Number 78 Cart.once
+    1 -> 1 + 1
+    1 can be another number
+    Write a test of Cart.once() that fails when 1 becomes 2.
+Number 80 Cart.once.wrap
+    1 -> 1 + 1
+    1 can be another number
+    Write a test of Cart.once() that fails when 1 becomes 2.
+Number 84 Cart.flags
     3 -> 3 + 1
     3 can be another number
     Write a test of Cart.flags() that fails when 3 becomes 4.
-Number 81 Cart.name
+Number 91 Cart.name
     1 -> 1 + 1
     1 can be another number
-    Write a test of Cart.name() that fails when 1 becomes 2.
-Number 84 Cart.keeps
+    Write a test that fails when 1 becomes 2.
+Number 94 Cart.keeps
     0 -> 0 + 1
     0 can be another number
     Write a test of Cart.keeps() that fails when 0 becomes 1.
-Number 85 Cart.keeps
+Number 95 Cart.keeps
     1 -> 1 + 1
     1 can be another number
     Write a test of Cart.keeps() that fails when 1 becomes 2.
-Number 86 Cart.keeps
+Number 96 Cart.keeps
     3 -> 3 + 1
     3 can be another number
     Write a test of Cart.keeps() that fails when 3 becomes 4.
@@ -714,15 +798,19 @@ Return 65 Cart.kind
     "few" -> None
     this can return None
     Write a test of Cart.kind() that fails when this returns None.
-Return 74 Cart.flags
+Return 81 Cart.once
+    a > 1 and wrap -> not (a > 1 and wrap)
+    a > 1 and wrap can be the opposite
+    Write a test of Cart.once() that fails when a > 1 and wrap becomes the opposite.
+Return 84 Cart.flags
     self.a > 3 and self.very_long_name_of_a_thing == self.another_long_name -> not (self.a > 3
     this condition can be the opposite
     Write a test of Cart.flags() that fails when this condition becomes the opposite.
-Return 81 Cart.name
+Return 91 Cart.name
     lambda x: x > 1 -> None
     this can return None
-    Write a test of Cart.name() that fails when this returns None.
-Return 88 Cart.keeps
+    Write a test that fails when this returns None.
+Return 98 Cart.keeps
     [x for x in self.items if x.ok] -> None
     this can return None
     Write a test of Cart.keeps() that fails when this returns None.
