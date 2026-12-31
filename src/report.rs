@@ -184,10 +184,10 @@ fn hint_of(mutant: &Mutant) -> &'static str {
         }
         (Mutator::Logic, "min" | "max") => "No test tells the smallest from the largest here.",
         // In TypeScript a label can follow.
-        (Mutator::Branch, jump) if jump.split(' ').next() == Some("continue") => {
+        (Mutator::Branch | Mutator::Loop, jump) if jump.split(' ').next() == Some("continue") => {
             "No test notices when this loop stops instead of going on with the next item."
         }
-        (Mutator::Branch, jump) if jump.split(' ').next() == Some("break") => {
+        (Mutator::Branch | Mutator::Loop, jump) if jump.split(' ').next() == Some("break") => {
             "No test notices when this loop goes on instead of stopping."
         }
         (Mutator::Number, _) if mutant.default_value => {
@@ -2488,6 +2488,7 @@ Survived, worst first (10 of 10 places):
         assert!(hint("$a ?? $b", "$a").contains("this logic"));
         assert!(hint("[1, 2]", "[]").contains("is empty"));
         assert!(hint("[1, 2]", "[1]").contains("this value"));
+        assert!(hint("continue", "break").contains("this loop stops"));
         for mutant in &found.mutants {
             let hint = hint_in(mutant, Language::Php);
             for word in ["True", "False", "`not`", "dict", "undefined", "decorator"] {
