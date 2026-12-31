@@ -558,7 +558,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
     }
     let not_scored = report.not_scored.reasons.iter();
     let not_scored =
-        not_scored.map(|r| format!("{} {}: {}", many(r.count, "change"), r.kind, r.reason));
+        not_scored.map(|r| format!("{} {}: {}", many(r.count, "mistake"), r.kind, r.reason));
     let covered = (report.covered > 0).then(|| covered_line(report.covered));
     for note in not_scored
         .chain(covered)

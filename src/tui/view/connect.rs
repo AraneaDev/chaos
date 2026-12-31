@@ -7,22 +7,22 @@ use super::super::connect::{ConnectView, Phase, Step};
 use super::super::look::Ground;
 use super::super::state::State;
 use super::super::text::{Shown, many, shown};
-use super::{Hint, top};
+use super::{Hints, is_big, top};
 use ratatui::layout::Rect;
 
-pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
+pub fn draw(state: &State, c: &mut Canvas) -> Hints {
     let Some(view) = &state.connect else {
-        return &[];
+        return Vec::new();
     };
     top(
+        state,
         c,
-        &[("connect".into(), BOLD)],
+        &["connect".into()],
         &[("nothing is done without your yes".into(), QUIET)],
     );
     let area = c.area();
-    let bottom = area.height - 2;
-    let is_big = area.width >= 100 && area.height >= 28;
-    if is_big {
+    let bottom = c.bottom();
+    if is_big(area) {
         let left = area.width * 7 / 20;
         let half = (bottom - 2) / 2;
         machine(view, c, Rect::new(0, 2, left, half));
@@ -45,13 +45,13 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
         set_up(view, c, Rect::new(0, 2, area.width, bottom - 2));
     }
     match &view.phase {
-        Phase::Ready => &[("enter", "start setup"), ("esc", "back")],
-        Phase::Works => &[],
+        Phase::Ready => vec![("enter", "start setup"), ("esc", "back")],
+        Phase::Works => Vec::new(),
         Phase::Asks(question) if question.field.is_some() => {
-            &[("enter", "answer"), ("esc", "skip")]
+            vec![("enter", "answer"), ("esc", "skip")]
         }
-        Phase::Asks(_) => &[("y", "yes"), ("n", "no"), ("↑↓", "read back")],
-        Phase::Ended(_) => &[
+        Phase::Asks(_) => vec![("y", "yes, do this"), ("n", "no"), ("↑↓", "read back")],
+        Phase::Ended(_) => vec![
             ("esc", "back"),
             ("↑↓", "read back"),
             ("enter", "start again"),
@@ -70,7 +70,7 @@ fn language(line: &Shown) -> Option<(&str, bool, &str)> {
 
 fn machine(view: &ConnectView, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     c.put(x, area.y + 1, end, "THIS MACHINE", TITLE);
     let bottom = area.bottom() - 1;
     let mut y = area.y + 3;
@@ -111,7 +111,7 @@ fn machine(view: &ConnectView, c: &mut Canvas, area: Rect) {
 
 fn steps(view: &ConnectView, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     c.put(x, area.y + 1, end, "STEPS OF SETUP", TITLE);
     for (y, (name, step)) in (area.y + 3..area.bottom() - 1).zip(view.steps()) {
         let is_now = step == Step::Now;
@@ -139,7 +139,7 @@ fn steps(view: &ConnectView, c: &mut Canvas, area: Rect) {
 }
 
 fn set_up(view: &ConnectView, c: &mut Canvas, area: Rect) {
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     if area.height < 8 {
         return;
     }
@@ -147,7 +147,7 @@ fn set_up(view: &ConnectView, c: &mut Canvas, area: Rect) {
         c.panel(area, Ground::Panel, None);
         c.put(x, area.y + 1, end, "SETUP", TITLE);
         let lines = [
-            "Setup connects Chaos to Claude Code, Claude Desktop and Cursor, and can name the folder with your code in your own settings.",
+            "Press enter to connect Chaos to Claude Code, Claude Desktop and Cursor. It can also name the folder with your code in your own settings.",
             "It shows each file and what it adds first, and does it only when you press y. A file that it changes keeps a copy beside it.",
             "Undoing it is a command: chaos uninstall.",
         ];
@@ -166,7 +166,7 @@ fn set_up(view: &ConnectView, c: &mut Canvas, area: Rect) {
 
 /// What setup waits for, or how it ended, at the bottom of `area`. Returns how high it is.
 fn answer(view: &ConnectView, c: &mut Canvas, area: Rect) -> u16 {
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     let (title, edge, text, ink): (&'static str, Ink, Shown, Ink) = match &view.phase {
         Phase::Ready | Phase::Works => ("SETUP", ACCENT, "Working.".into(), QUIET),
         Phase::Asks(question) => ("YOUR ANSWER", LOOK, question.text.clone(), BOLD),
@@ -197,7 +197,7 @@ fn answer(view: &ConnectView, c: &mut Canvas, area: Rect) -> u16 {
 /// The end of what setup has said, unless the reader looks back.
 fn transcript(view: &ConnectView, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     c.put(x, area.y + 1, end, "WHAT SETUP SAYS", TITLE);
     if view.lines.is_empty() && matches!(view.phase, Phase::Works) {
         let text = "Looks which clients are here. Claude Code can take a while to answer.";

@@ -1,8 +1,8 @@
-//! All keys. They do the same on every screen.
+//! All keys, which do the same on every screen, and the words of the app.
 
 use super::super::canvas::{BOLD, Canvas, KEY, QUIET, TEXT};
 use super::super::text::shown;
-use super::{Hint, dialog};
+use super::{Hint, dialog, is_big};
 
 const LEFT: &[(&str, &[Hint])] = &[
     (
@@ -11,10 +11,10 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("↑ ↓  j k", "one row"),
             ("pgup pgdn", "one page"),
             ("home end", "first and last"),
-            ("tab", "next part of the screen"),
+            ("tab", "next part, or next folder"),
             ("enter", "open, or change"),
             ("esc", "back, or close"),
-            ("/", "search"),
+            ("/", "search a file by name"),
         ],
     ),
     (
@@ -24,7 +24,7 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("m", "connect to Claude and others"),
             ("p", "progress of the audit"),
             ("r", "read the results again"),
-            ("n", "notes about the files"),
+            ("n", "which files are left out"),
             ("t", "dark or light"),
             ("?", "this help"),
             ("q", "quit"),
@@ -36,12 +36,21 @@ const LEFT: &[(&str, &[Hint])] = &[
 
 const RIGHT: &[(&str, &[Hint])] = &[
     (
+        "WORDS",
+        &[
+            ("mistake", "a small change in a copy"),
+            ("caught", "a test failed because of it"),
+            ("missed", "tests ran it and still passed"),
+            ("not run", "no test gets to that code"),
+        ],
+    ),
+    (
         "TEST",
         &[
             ("a", "audit this file"),
             ("A", "audit all files in the list"),
             ("o", "audit with options"),
-            ("v", "verify what was missed"),
+            ("v", "try what was missed again"),
             ("x", "stop what runs"),
         ],
     ),
@@ -66,7 +75,7 @@ const RIGHT: &[(&str, &[Hint])] = &[
 const LAST: &str = "With an audit running, q asks first. ctrl+c stops it, cleans up and quits.";
 
 pub fn draw(c: &mut Canvas, scrolled: usize) {
-    let is_wide = c.area().width >= 100 && c.area().height >= 28;
+    let is_wide = is_big(c.area());
     let columns: Vec<Vec<Line>> = match is_wide {
         true => vec![lines(LEFT), lines(RIGHT)],
         false => vec![[lines(LEFT), vec![Line::Blank], lines(RIGHT)].concat()],

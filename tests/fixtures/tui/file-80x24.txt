@@ -1,24 +1,24 @@
-乱 chaos   ▸ src/Cart/Discount.php                           run 4f2a02 · 2h ago
-▲ score 79   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
-  SURVIVED                                                                   6
-▌   23  boundary    discount()                                               1
-    24  arithmetic  discount()                                               2
-    38  logic       isMember()                                               3
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php            run 4f2a02 · 2h ago
+   ▲ score 79   43 scored   34 caught   6 survived   3 not reached
 
-  NOT REACHED BY ANY TEST                                                    3
-    43  arithmetic  refund()                                                 2
-    43  number      refund()                                                 1
+     SURVIVED                                                             6
+   ▌   23  boundary    discount()                                         1
+       24  arithmetic  discount()                                         2
+       38  logic       isMember()                                         3
 
+     NOT REACHED BY ANY TEST                                              3
+       43  arithmetic  refund()                                           2
+       43  number      refund()                                           1
 
-  CODE                                line 23 · boundary · Discount.discount()
-  21       public function discount(int $age, float $sum): float
-  22       {
-  23 -         if ($age > 65) {
-     +         if ($age >= 65) {
-  24               return $sum * 0.9;
-  25           }
+     CODE                          line 23 · boundary · Discount.discount()
+     21       public function discount(int $age, float $sum): float
+     22       {
+     23 -         if ($age > 65) {
+        +         if ($age >= 65) {
+     24               return $sum * 0.9;
+     25           }
 
-  No test notices what happens exactly on this limit.
+     No test notices what happens exactly on this limit.
 
-↑↓ move   esc back   a audit   v verify   i ignore               ? help   q quit
+     v verify with a new test     a audit again   i ignore         ? all keys

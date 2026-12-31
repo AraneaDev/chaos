@@ -1,29 +1,27 @@
-乱 chaos   ▸ / to search                                                                  shop · 15 files · no audit yet
 
-▌                             ▌                             ▌                             ▌
-▌ SCORE OF ALL FILES          ▌ SURVIVED                    ▌ WITHOUT AN AUDIT            ▌ IGNORED
-▌ -                           ▌ -                           ▌ 14                          ▌ -
-▌ comes with the first audit  ▌ nothing is known yet        ▌ press A for all of them     ▌ changes, each with a reason
-▌                             ▌                             ▌                             ▌
+   乱 chaos  ›  shop                                                                          15 files · no audit yet
+
+   ▌                           ▌                            ▌                            ▌
+   ▌ SCORE OF ALL FILES        ▌ SURVIVED                   ▌ WITHOUT AN AUDIT           ▌ IGNORED
+   ▌ -                         ▌ -                          ▌ 14                         ▌ -
+   ▌ comes with the first au…  ▌ nothing is known yet       ▌ press A for all of them    ▌ changes, each with a rea…
+   ▌                           ▌                            ▌                            ▌
 
 
-  FOLDERS                FILE                                      SCORE        SURVIVED  NOT REACHED  SCORED      AGE
+     FOLDERS                FILE                                SCORE        SURVIVED  NOT REACHED  SCORED      AGE
 
-▌ all             15   ▌ src/Cart/Coupon.php                                no audit yet                             -
-  src              1     src/Invoice/Round.php                              no audit yet                             -
-  src/Cart         3     src/Cart/Discount.php                              no audit yet                             -
-  src/Invoice      2     src/Stock/Reserve.php                              no audit yet                             -
-  src/Mail         1     web/table/sort.ts                                  no audit yet                             -
-  src/Stock        2     src/Invoice/Total.php                              no audit yet                             -
-  src/Tax          1     web/forms/address.ts                               no audit yet                             -
-  tools            1     src/Tax/Rates.php                                  no audit yet                             -
-  web/forms        2     src/Cart/Basket.php                                no audit yet                             -
-  web/table        1     src/Stock/Level.php                                no audit yet                             -
-  web/table/ve…/on 1
-
-                         NO AUDIT YET
-
-                         Press a to change this file in small ways and see whether the tests notice.
+   ▌ all             15   ▌ src/Cart/Coupon.php                          no audit yet                             -
+     src              1     src/Invoice/Round.php                        no audit yet                             -
+     src/Cart         3     src/Cart/Discount.php                        no audit yet                             -
+     src/Invoice      2     src/Stock/Reserve.php                        no audit yet                             -
+     src/Mail         1     web/table/sort.ts                            no audit yet                             -
+     src/Stock        2     src/Invoice/Total.php                        no audit yet                             -
+     src/Tax          1     web/forms/address.ts                         no audit yet                             -
+     tools            1
+     web/forms        2
+     web/table        1     NO AUDIT YET
+     web/table/ve…/on 1
+                            Press a to change this file in small ways and see whether the tests notice.
 
 
 
@@ -33,4 +31,6 @@
 
 
 
-↑↓ move   enter open   a audit   A audit all   v verify   / search   s settings   m connect              ? help   q quit
+
+     enter see what the tests miss     a audit   / search   q quit                                         ? all keys
+

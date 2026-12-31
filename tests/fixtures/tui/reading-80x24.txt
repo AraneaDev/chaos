@@ -1,11 +1,8 @@
-乱 chaos   ▸ / to search                                                    shop
+
+   乱 chaos  ›  shop
 
 
-  Looking for source files.
-
-
-
-
+     Looking for source files.
 
 
 
@@ -21,4 +18,7 @@
 
 
 
-↑↓ move   enter open   a audit   A audit all   v verify          ? help   q quit
+
+
+
+     enter see what the tests miss     a audit   / search          ? all keys

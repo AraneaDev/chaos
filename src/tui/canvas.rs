@@ -2,8 +2,8 @@
 
 use super::look::{Ground, Look, Role};
 use super::text::{Shown, cells, shown};
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::buffer::{Buffer, Cell};
+use ratatui::layout::{Offset, Positions, Rect};
 
 /// How a text looks.
 #[derive(Debug, Clone, Copy)]
@@ -34,23 +34,74 @@ pub fn bold_if(is_bold: bool) -> Ink {
 pub struct Canvas<'a> {
     buffer: &'a mut Buffer,
     pub look: Look,
+    /// The part of the terminal that is drawn on. Everything counts from its first cell.
+    page: Rect,
+}
+
+/// Wider than this a row of text and its number are too far apart.
+const WIDEST: u16 = 160;
+/// Empty cells at the left and the right.
+const MARGIN: u16 = 3;
+
+/// The page in a terminal of this size: not against its edges when there is room.
+fn page(all: Rect) -> Rect {
+    let width = (all.width.saturating_sub(2 * MARGIN)).clamp(1, WIDEST);
+    let above = u16::from(all.height >= 20);
+    let below = u16::from(is_high(all.height));
+    Rect::new(
+        all.width.saturating_sub(width) / 2,
+        above,
+        width.min(all.width),
+        all.height.saturating_sub(above + below),
+    )
+}
+
+/// Whether a terminal of this height has rows to spare.
+fn is_high(height: u16) -> bool {
+    height >= 30
 }
 
 impl<'a> Canvas<'a> {
+    /// On all of it.
     pub fn new(buffer: &'a mut Buffer, look: Look) -> Canvas<'a> {
-        Canvas { buffer, look }
+        let page = buffer.area;
+        Canvas { buffer, look, page }
+    }
+
+    /// On its page.
+    pub fn with_edges(buffer: &'a mut Buffer, look: Look) -> Canvas<'a> {
+        let page = page(buffer.area);
+        Canvas { buffer, look, page }
     }
 
     pub fn area(&self) -> Rect {
-        self.buffer.area
+        Rect::new(0, 0, self.page.width, self.page.height)
+    }
+
+    /// The row after the last one for the content of a screen. Below it come the message and the
+    /// keys.
+    pub fn bottom(&self) -> u16 {
+        let is_high = is_high(self.buffer.area.height);
+        self.page.height - 2 - u16::from(is_high)
+    }
+
+    fn cell(&mut self, x: u16, y: u16) -> &mut Cell {
+        &mut self.buffer[(self.page.x + x, self.page.y + y)]
+    }
+
+    /// The cells of an area that are on the page, as positions of the terminal.
+    fn positions(&self, area: Rect) -> Positions {
+        let area = area.intersection(self.area());
+        area.offset(Offset::new(self.page.x.into(), self.page.y.into()))
+            .positions()
     }
 
     /// Text from `x`. Cells from `end` on stay as they are: longer text is cut. Returns the cell
     /// after it.
     pub fn put(&mut self, x: u16, y: u16, end: u16, text: impl Into<Shown>, ink: Ink) -> u16 {
         let text: Shown = text.into();
-        let end = end.min(self.buffer.area.width);
-        if x >= end || y >= self.buffer.area.height {
+        let end = end.min(self.page.width);
+        if x >= end || y >= self.page.height {
             return x;
         }
         let style = self.look.style(ink.0, ink.1);
@@ -60,20 +111,20 @@ impl<'a> Canvas<'a> {
             let c = self.look.character(c);
             let wide = cells(c) as u16;
             if wide == 0 {
-                let cell = &mut self.buffer[(at.saturating_sub(1).max(x), y)];
+                let cell = self.cell(at.saturating_sub(1).max(x), y);
                 let symbol = format!("{}{c}", cell.symbol());
                 cell.set_symbol(&symbol);
                 continue;
             }
             #[cfg(test)]
             assert!(
-                c == ' ' || self.buffer[(at, y)].symbol() == " ",
+                c == ' ' || self.cell(at, y).symbol() == " ",
                 "{:?} at {x},{y} runs over other text",
                 text.as_str()
             );
-            self.buffer[(at, y)].set_char(c).set_style(style);
+            self.cell(at, y).set_char(c).set_style(style);
             if wide == 2 {
-                self.buffer[(at + 1, y)].set_char(' ').set_style(style);
+                self.cell(at + 1, y).set_char(' ').set_style(style);
             }
             at += wide;
         }
@@ -114,14 +165,14 @@ impl<'a> Canvas<'a> {
 
     pub fn fill(&mut self, area: Rect, ground: Ground) {
         let colour = self.look.ground(ground);
-        for at in area.intersection(self.buffer.area).positions() {
+        for at in self.positions(area) {
             self.buffer[at].set_bg(colour);
         }
     }
 
     /// Empties the cells, for what comes on top.
     pub fn clear(&mut self, area: Rect) {
-        for at in area.intersection(self.buffer.area).positions() {
+        for at in self.positions(area) {
             self.buffer[at].reset();
         }
     }

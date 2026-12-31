@@ -1,24 +1,24 @@
-乱 chaos   ▸ src/Cart/Discount.php                           run 4f2a02 · 2h ago
-▲ score 79   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
-  IGNORED                                                                    1
-    43  arithmetic  refund()                                                 2
-    43  number      refund()                                                 1
-  ▌
-  ▌  BRING BACK CHANGE #25
-▌ ▌
-  ▌  #25  100  ->  101
-  ▌  The price list is only read by people.
-  ▌
-  ▌  Bring it back? It counts again. Without a result in this run it waits
-  ▌  for the next audit.   y  yes     n  no
-  ▌
-  ▌
-  33 -         return range(0, 100, 10);
-     +         return range(0, 101, 10);
-  34       }
-  35
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php            run 4f2a02 · 2h ago
+   ▲ score 79   43 scored   34 caught   6 survived   3 not reached
 
-  The price list is only read by people.
+     IGNORED                                                              1
+       43  number      refund()                                           1
 
-y yes   n no
+   ▌
+   ▌  BRING BACK MISTAKE #25
+   ▌
+   ▌  #25  100  ->  101
+   ▌  The price list is only read by people.
+   ▌
+   ▌  Bring it back? It counts again. Without a result in this run it
+   ▌  waits for the next audit.   y  yes     n  no
+   ▌
+   ▌
+        +         return range(0, 101, 10);
+     34       }
+     35
+
+     The price list is only read by people.
+
+     y yes, bring it back     n no

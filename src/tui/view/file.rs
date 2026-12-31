@@ -8,10 +8,20 @@ use super::super::job::Checked;
 use super::super::look::Ground;
 use super::super::state::{FilePanel, FileView, State};
 use super::super::text::{Shown, ago, many, shown};
-use super::{code, files, scroll, top};
+use super::{Hints, code, files, scroll, top};
 use ratatui::layout::Rect;
 
-pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
+pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
+    show(state, view, c);
+    vec![
+        ("v", "verify with a new test"),
+        ("a", "audit again"),
+        ("i", "ignore"),
+        ("esc", "back"),
+    ]
+}
+
+fn show(state: &State, view: &FileView, c: &mut Canvas) {
     let area = c.area();
     let row = state.row_of(&view.file);
     let known = row.and_then(|row| row.known.as_ref());
@@ -20,9 +30,6 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
         |row| row.name.clone(),
     );
     let mut facts = Vec::new();
-    if let Some(fact) = super::job_fact(state) {
-        facts.extend([fact, (" · ".into(), QUIET)]);
-    }
     if let Some(known) = known {
         if known.is_edited {
             facts.push(("edited since · ".into(), LOOK));
@@ -34,12 +41,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
         );
         facts.push((shown(run), QUIET));
     }
-    let taken: u16 = facts.iter().map(|(text, _)| text.width()).sum();
-    top(
-        c,
-        &[(name.cut_path(area.width.saturating_sub(taken + 16)), BOLD)],
-        &facts,
-    );
+    top(state, c, &[name], &facts);
     let detail = match known.map(|known| state.detail(&known.run)) {
         None => return say(c, "NO AUDIT YET", "Press a to audit this file.".into()),
         Some(None) => return say(c, "READING THE RUN", Shown::default()),
@@ -49,7 +51,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
     if let Some(problem) = known.and_then(|known| known.problem.as_ref()) {
         return say(c, "NO SCORE", problem.clone());
     }
-    let is_big = super::has_changes_list((area.width, area.height));
+    let is_big = super::is_big(area);
     let y = if is_big { 2 } else { 1 };
     summary(c, detail, y, is_big);
     if detail.places.is_empty() {
@@ -62,7 +64,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
     }
     let place = &detail.places[view.place.min(detail.places.len() - 1)];
     let change = view.change.min(place.changes.len().saturating_sub(1));
-    let bottom = area.height - 2;
+    let bottom = c.bottom();
     if is_big {
         let y = y + 2;
         let split = (area.width / 3 - 1).clamp(36, 64);
@@ -99,7 +101,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) {
 fn say(c: &mut Canvas, title: &'static str, text: Shown) {
     let end = c.area().width - 2;
     c.put(2, 2, end, title, TITLE);
-    for (y, line) in (4..c.area().height - 2).zip(text.wrap(end - 2)) {
+    for (y, line) in (4..c.bottom()).zip(text.wrap(end - 2)) {
         c.put(2, y, end, line, TEXT);
     }
 }

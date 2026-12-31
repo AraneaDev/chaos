@@ -8,7 +8,7 @@ use super::super::kit::colours::signs;
 use super::super::look::Ground;
 use super::super::state::{FilesPanel, State};
 use super::super::text::{Shown, age, ago, many, shown};
-use super::{code, scroll, top};
+use super::{Hints, code, scroll, top};
 use crate::reopen::Count;
 use ratatui::layout::Rect;
 
@@ -24,7 +24,20 @@ pub fn sign(score: u8) -> (&'static str, Ink) {
     }
 }
 
-pub fn draw(state: &State, c: &mut Canvas) {
+pub fn draw(state: &State, c: &mut Canvas) -> Hints {
+    show(state, c);
+    match state.files.is_searching {
+        true => vec![("enter", "to the list"), ("esc", "clear")],
+        false => vec![
+            ("enter", "see what the tests miss"),
+            ("a", "audit"),
+            ("/", "search"),
+            ("q", "quit"),
+        ],
+    }
+}
+
+fn show(state: &State, c: &mut Canvas) {
     let area = c.area();
     let Some(listing) = &state.listing else {
         search(state, c, &[]);
@@ -65,7 +78,7 @@ pub fn draw(state: &State, c: &mut Canvas) {
         lines.extend(listing.notes.iter().cloned());
         return text(c, 3, "No files", &lines);
     }
-    let has_tiles = area.width >= 100 && area.height >= 32;
+    let has_tiles = area.width >= 94 && area.height >= 30;
     let y = if has_tiles {
         tiles(state, c);
         9
@@ -75,14 +88,14 @@ pub fn draw(state: &State, c: &mut Canvas) {
     };
     // Panels have an empty row above and below their text when there is room.
     let pad = u16::from(has_tiles);
-    let has_folders = area.width >= 110;
+    let has_folders = area.width >= 104;
     let x = if has_folders {
         let width = (area.width / 6).clamp(23, 40);
         let top = y - pad;
         folders(
             state,
             c,
-            Rect::new(0, top, width - 1, area.height - 2 - top),
+            Rect::new(0, top, width - 1, c.bottom() - top),
             pad,
         );
         width
@@ -91,7 +104,7 @@ pub fn draw(state: &State, c: &mut Canvas) {
     };
     let gap = if has_tiles { 2 } else { 1 };
     let rows = state.rows();
-    let end = area.height - 2;
+    let end = c.bottom();
     // The panels below get what the table does not need.
     let least = match area.height {
         ..20 => 0,
@@ -125,46 +138,27 @@ fn text(c: &mut Canvas, y: u16, title: &'static str, lines: &[Shown]) {
     let end = c.area().width - 2;
     c.put(2, y, end, title, TITLE);
     let lines = lines.iter().flat_map(|line| line.wrap(end - 2));
-    for (at, line) in (y + 2..c.area().height - 2).zip(lines) {
+    for (at, line) in (y + 2..c.bottom()).zip(lines) {
         c.put(2, at, end, line, TEXT);
     }
 }
 
 fn search(state: &State, c: &mut Canvas, facts: &[(Shown, Ink)]) {
     let files = &state.files;
-    let mut left = Vec::new();
-    if files.is_searching || !files.search.is_empty() {
-        left.push(("/".into(), QUIET));
-        left.extend(files.search.parts(files.is_searching));
-    } else {
-        left.push(("/ to search".into(), QUIET));
-    }
-    if let Some(folder) = &files.folder
-        && c.area().width < 110
-    {
-        let name = if folder.is_empty() {
-            "."
+    let mut places = Vec::new();
+    if let Some(folder) = &files.folder {
+        places.push(if folder.is_empty() {
+            ".".into()
         } else {
-            folder.as_str()
-        };
-        left.push((shown(format!("  in {name}")), BOLD));
+            folder.clone()
+        });
     }
-    let mut right = vec![(state.place.clone(), BOLD), (" · ".into(), QUIET)];
-    if let Some(fact) = super::job_fact(state) {
-        right.splice(..0, [fact, (" · ".into(), QUIET)]);
+    if files.is_searching || !files.search.is_empty() {
+        let typed = files.search.parts(files.is_searching);
+        let typed: String = typed.iter().map(|(text, _)| text.as_str()).collect();
+        places.push(shown(format!("/{typed}")));
     }
-    match facts.is_empty() {
-        true => _ = right.pop(),
-        false => right.extend(facts.iter().cloned()),
-    }
-    if c.area().width < 100 {
-        right.truncate(if state.is_busy() { 4 } else { 3 });
-        if state.is_busy() {
-            // What runs, without how old the last audit is.
-            right.truncate(3);
-        }
-    }
-    top(c, &left, &right);
+    top(state, c, &places, facts);
 }
 
 /// What there is to know about the list, on the row above the keys.
@@ -388,12 +382,12 @@ struct Columns {
 impl Columns {
     fn of(area: Rect, screen: u16) -> Columns {
         let age = area.right() - 2;
-        let scored = (screen >= 110).then_some(age - 9);
-        let not_reached = (screen >= 76).then(|| scored.map_or(age - 9, |x| x - 8));
+        let scored = (screen >= 104).then_some(age - 9);
+        let not_reached = (screen >= 70).then(|| scored.map_or(age - 9, |x| x - 8));
         let survived = not_reached.map_or(age - 9, |x| x - 13);
         let width = (area.width / 9).clamp(8, 20);
         let bar_end = survived - 10;
-        let bar = (screen >= 76).then(|| (bar_end - width, bar_end));
+        let bar = (screen >= 70).then(|| (bar_end - width, bar_end));
         let score = bar.map_or(survived - 10, |(from, _)| from - 1);
         Columns {
             name: score - 7,

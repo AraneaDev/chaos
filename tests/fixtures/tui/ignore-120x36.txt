@@ -1,36 +1,36 @@
-乱 chaos   ▸ src/Cart/Discount.php                                                                   run 4f2a02 · 2h ago
 
-▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                    run 4f2a02 · 2h ago
+
+   ▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
 
-  SURVIVED                         6     CODE                                 line 23 · boundary · Discount.discount()
+     SURVIVED                       6     CODE                             line 23 · boundary · Discount.discount()
 
-▌   23  boundary    discount()     1     18       ) {}
-    24  arithmetic  discount()     2     19
-    38  logic       isMember()     3     20       /** Lower price for older customers. */
-                                         21       public function discount(int $age, float $sum): float
-  NOT REACHED BY ANY TEST          3     22       {
+   ▌   23  boundary    discount()   1     19
+       24  arithmetic  discount()   2     20       /** Lower price for older customers. */
+       38  logic       isMember()   3     21       public function discount(int $age, float $sum): float
+                                          22       {
+     NOT REACHED BY A ▌
+                      ▌  IGNORE MISTAKE #17
+       43  arithmetic ▌
+       43  number     ▌  #17  $age > 65  ->  $age >= 65
+                      ▌  Why does no test need to notice this?
+     IGNORED          ▌  Nobody is exactly 65▌
                       ▌
-    43  arithmetic  r ▌  IGNORE CHANGE #17
-    43  number      r ▌
-                      ▌  #17  $age > 65  ->  $age >= 65
-  IGNORED             ▌  Why does no test need to notice this?
-                      ▌  Nobody is exactly 65▌
-    33  number      s ▌
-                      ▌  This goes into .chaos/ignored.json of the project.
-  GONE SINCE THE AUDI ▌
+       33  number     ▌  This goes into .chaos/ignored.json of the project.
                       ▌
-    12  number      o ▌
+     GONE SINCE THE A ▌
+                      ▌
+       12  number      old()        1   ▌
+                                        ▌ WHAT THE TESTS MISS                    CHANGES HERE                     1
+     NOTES                          1   ▌
+                                        ▌ No test notices what happens           #17  $age > 65  ->  $age >= 65
+     The folder `var` is not copied,…   ▌ exactly on this limit.
+                                        ▌
+                                        ▌ Add a test, then press v to            4 tests ran with this change, and
+                                        ▌ verify.                                all passed.
+                                        ▌
 
-  NOTES                            1   ▌
-                                       ▌ WHAT THE TESTS MISS                      CHANGES HERE                       1
-  The folder `var` is not copied, b…   ▌
-                                       ▌ No test notices what happens exactly     #17  $age > 65  ->  $age >= 65
-                                       ▌ on this limit.
-                                       ▌
-                                       ▌ Add a test, then press v to verify.
-                                       ▌                                          4 tests ran with this change, and
-                                       ▌                                          all passed.
-                                       ▌
 
-enter ignore   esc cancel
+     enter ignore for this reason     esc cancel
+

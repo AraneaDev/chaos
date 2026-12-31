@@ -7,12 +7,12 @@ use super::super::job::{Job, Part, Phase, Task, Worst};
 use super::super::look::{Ground, Role};
 use super::super::state::State;
 use super::super::text::{Shown, many, shown, took};
-use super::{Hint, files, scroll, top};
+use super::{Hints, files, scroll, top};
 use ratatui::layout::Rect;
 
-pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
+pub fn draw(state: &State, c: &mut Canvas) -> Hints {
     let Some(job) = &state.job else {
-        return &[];
+        return Vec::new();
     };
     let what = match job.task {
         Task::Audit => "audit of ",
@@ -25,17 +25,20 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
         Some(_) => format!("took {}", took(time)),
     });
     top(
+        state,
         c,
-        &[(what.into(), QUIET), (job.name.clone(), BOLD)],
+        &[shown(format!("{what}{}", job.name.as_str()))],
         &[(time, QUIET)],
     );
     bar(state, job, c);
     below(state, job, c);
     match job.is_busy() {
-        true if state.leaving.is_some() => &[],
-        true => &[("esc", "back, it goes on"), ("x", "stop")],
-        false if !job.parts.is_empty() => &[("↑↓", "move"), ("enter", "open"), ("esc", "back")],
-        false => &[("esc", "back"), ("↑↓", "move"), ("a", "audit again")],
+        true if state.leaving.is_some() => Vec::new(),
+        true => vec![("esc", "look at other files, this goes on"), ("x", "stop")],
+        false if !job.parts.is_empty() => {
+            vec![("enter", "see this file"), ("↑↓", "move"), ("esc", "back")]
+        }
+        false => vec![("esc", "back"), ("↑↓", "move"), ("a", "audit again")],
     }
 }
 
@@ -43,7 +46,7 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
     let area = Rect::new(0, 2, c.area().width, 7);
     let (title, ink) = match &job.phase {
         Phase::Starting => ("STARTING", ACCENT),
-        Phase::Testing(_) => ("TESTING CHANGES", ACCENT),
+        Phase::Testing(_) => ("TRYING MISTAKES", ACCENT),
         Phase::Stopping => ("STOPPING, CLEANING UP", LOOK),
         Phase::Stopped => ("STOPPED", LOOK),
         Phase::Failed(_) => ("THIS AUDIT FAILED", WRONG),
@@ -71,15 +74,16 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
         shown(format!("file {} of {} · {name}", at + 1, job.parts.len()))
     });
     let (left, right): (Shown, Shown) = match &job.phase {
-        Phase::Starting if job.task == Task::Several && job.parts.is_empty() => {
-            ("Counts the changes in each file.".into(), Shown::default())
-        }
+        Phase::Starting if job.task == Task::Several && job.parts.is_empty() => (
+            "Counts the mistakes to try in each file.".into(),
+            Shown::default(),
+        ),
         Phase::Starting => (
-            "Copies the project and runs the tests once without a change.".into(),
+            "Copies the project and runs the tests once without a mistake.".into(),
             Shown::default(),
         ),
         Phase::Testing(_) => (
-            "Each change is put in the copy, and the tests that reach it run.".into(),
+            "Each mistake is put in the copy, and the tests that get there run.".into(),
             match job.left(state.now) {
                 Some(left) => shown(format!("about {} left", took(left))),
                 None => Shown::default(),
@@ -104,7 +108,7 @@ fn bar(state: &State, job: &Job, c: &mut Canvas) {
 
 fn below(state: &State, job: &Job, c: &mut Canvas) {
     let end = c.area().width - 2;
-    let bottom = c.area().height - 2;
+    let bottom = c.bottom();
     if !job.parts.is_empty() {
         return parts(state, job, c);
     }
@@ -218,7 +222,7 @@ fn worst(job: &Job, c: &mut Canvas, area: Rect) {
 /// Several files, each with how far it is.
 fn parts(state: &State, job: &Job, c: &mut Canvas) {
     let width = c.area().width;
-    let (end, bottom) = (width - 2, c.area().height - 2);
+    let (end, bottom) = (width - 2, c.bottom());
     let (time, missed, count) = (end, end - 9, end - 20);
     let bar = (width / 5).clamp(8, 40);
     let name = count - 10 - bar;
@@ -267,7 +271,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
     };
     c.put(4, 10, name, "FILE", TITLE);
     if bar >= 16 {
-        c.put(name, 10, count - 6, "TESTED", TITLE);
+        c.put(name, 10, count - 6, "TRIED", TITLE);
     }
     c.right(4, 10, count, "DONE", TITLE);
     c.right(4, 10, missed, "MISSED", TITLE);
@@ -305,7 +309,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
         c.put(2, y, 4, sign, ink);
         match &part.part {
             Part::Failed(_) => c.right(name, y, missed, "failed", WRONG),
-            Part::Nothing => c.right(name, y, missed, "nothing to change", quiet),
+            Part::Nothing => c.right(name, y, missed, "no code to test", quiet),
             _ => {
                 c.bar(name, y, bar, done, part.total, ink);
                 c.right(

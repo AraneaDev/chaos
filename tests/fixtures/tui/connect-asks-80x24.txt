@@ -1,24 +1,24 @@
-乱 chaos   ▸ connect                            nothing is done without your yes
+
+   乱 chaos  ›  shop  ›  connect             nothing is done without your yes
 
 
-  WHAT SETUP SAYS                                              ↑ 2 lines above
+      WHAT SETUP SAYS                                      ↑ 3 lines above
 
-  Cursor: add the MCP server `chaos` to /home/sam/.cursor/mcp.json under
-  "mcpServers":
-    "chaos": {
-      "args": [
-        "mcp"
-      ],
-      "command": "/home/sam/.local/bin/chaos"
-    }
-  Every other byte of the file stays as it is, and the file as it was is kept
-  in /home/sam/.cursor/mcp.json.bak.
+      under "mcpServers":
+        "chaos": {
+          "args": [
+            "mcp"
+          ],
+          "command": "/home/sam/.local/bin/chaos"
+        }
+      Every other byte of the file stays as it is, and the file as it was
+      is kept in /home/sam/.cursor/mcp.json.bak.
 
 
-▌
-▌ YOUR ANSWER
-▌
-▌ Add it?
-▌
+   ▌
+   ▌  YOUR ANSWER
+   ▌
+   ▌  Add it?
+   ▌
 
-y yes   n no   ↑↓ read back                                      ? help   q quit
+     y yes, do this     n no   ↑↓ read back                        ? all keys

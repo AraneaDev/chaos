@@ -1,24 +1,24 @@
-乱 chaos   ▸ connect                            nothing is done without your yes
+
+   乱 chaos  ›  shop  ›  connect             nothing is done without your yes
 
 
-  WHAT SETUP SAYS                                            ↑ 231 lines above
+      WHAT SETUP SAYS                                    ↑ 232 lines above
 
-  "mcpServers":
-    "chaos": {
-      "args": [
-        "mcp"
-      ],
-      "command": "/home/sam/.local/bin/chaos"
-    }
-  Every other byte of the file stays as it is, and the file as it was is kept
-  in /home/sam/.cursor/mcp.json.bak.
+        "chaos": {
+          "args": [
+            "mcp"
+          ],
+          "command": "/home/sam/.local/bin/chaos"
+        }
+      Every other byte of the file stays as it is, and the file as it was
+      is kept in /home/sam/.cursor/mcp.json.bak.
 
 
-▌
-▌ YOUR ANSWER
-▌
-▌ The folder that holds your code (Enter to skip):
-▌ ▌
-▌
+   ▌
+   ▌  YOUR ANSWER
+   ▌
+   ▌  The folder that holds your code (Enter to skip):
+   ▌  ▌
+   ▌
 
-enter answer   esc skip                                          ? help   q quit
+     enter answer     esc skip

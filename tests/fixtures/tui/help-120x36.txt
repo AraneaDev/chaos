@@ -1,36 +1,36 @@
-乱 chaos   ▸ / to search                                                                                            shop
 
+   乱 chaos  ›  shop
 
-  Looking for source files.
               ▌
-              ▌  KEYS                                                          the same on every screen
+     Looking  ▌  KEYS                                                          the same on every screen
               ▌
-              ▌  MOVE                                       TEST
-              ▌  ↑ ↓  j k   one row                         a          audit this file
-              ▌  pgup pgdn  one page                        A          audit all files in the list
-              ▌  home end   first and last                  o          audit with options
-              ▌  tab        next part of the screen         v          verify what was missed
-              ▌  enter      open, or change                 x          stop what runs
-              ▌  esc        back, or close
-              ▌  /          search                          IGNORE
-              ▌                                             i          ignore, with a reason
-              ▌  APP                                        u          bring it back
-              ▌  s          settings                        space      choose more than one
-              ▌  m          connect to Claude and others
-              ▌  p          progress of the audit           SETTINGS
-              ▌  r          read the results again          d          back to the default
-              ▌  n          notes about the files           w          write the file
-              ▌  t          dark or light                   z          undo what is not written
-              ▌  ?          this help
+              ▌  MOVE                                       WORDS
+              ▌  ↑ ↓  j k   one row                         mistake    a small change in a copy
+              ▌  pgup pgdn  one page                        caught     a test failed because of it
+              ▌  home end   first and last                  missed     tests ran it and still passed
+              ▌  tab        next part, or next folder       not run    no test gets to that code
+              ▌  enter      open, or change
+              ▌  esc        back, or close                  TEST
+              ▌  /          search a file by name           a          audit this file
+              ▌                                             A          audit all files in the list
+              ▌  APP                                        o          audit with options
+              ▌  s          settings                        v          try what was missed again
+              ▌  m          connect to Claude and others    x          stop what runs
+              ▌  p          progress of the audit
+              ▌  r          read the results again          IGNORE
+              ▌  n          which files are left out        i          ignore, with a reason
+              ▌  t          dark or light                   u          bring it back
+              ▌  ?          this help                       space      choose more than one
               ▌  q          quit
-              ▌  ctrl+c     quit at once
-              ▌  ctrl+z     back to the shell for now
+              ▌  ctrl+c     quit at once                    SETTINGS
+              ▌  ctrl+z     back to the shell for now       d          back to the default
+              ▌                                             w          write the file
+              ▌                                             z          undo what is not written
               ▌
               ▌  With an audit running, q asks first. ctrl+c stops it, cleans up and quits.
               ▌
               ▌
 
 
+     esc close     ↑↓ move
 
-
-↑↓ move   esc close

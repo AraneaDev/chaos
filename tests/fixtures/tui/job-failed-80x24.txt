@@ -1,24 +1,24 @@
-乱 chaos   ▸ audit of src/Cart/Coupon.php                                took 0s
 
-▌
-▌ THIS AUDIT FAILED
-▌
-▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-▌
-▌ Nothing in your project was changed.
-▌
+   乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php                 took 0s
 
-
-  WHY
-
-  These tests fail without any change to the code:
-  tests/CartTest.php::testTotal
-  Fix them first.
+   ▌
+   ▌ THIS AUDIT FAILED
+   ▌
+   ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▌
+   ▌ Nothing in your project was changed.
+   ▌
 
 
+     WHY
 
+     These tests fail without any change to the code:
+     tests/CartTest.php::testTotal
+     Fix them first.
 
 
 
 
-esc back   ↑↓ move   a audit again                               ? help   q quit
+
+
+     esc back     ↑↓ move   a audit again                          ? all keys

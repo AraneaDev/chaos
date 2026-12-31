@@ -1,24 +1,24 @@
-乱 chaos   ▸ src/Cart/Discount.php                           run 4f2a02 · 2h ago
-▲ score 79   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
-  SURVIVED                                                                   6
-▌   23  boundary    discount()                                               1
-    24  arithmetic  discount()                                               2
-  ▌
-  ▌  IGNORE CHANGE #17
-  ▌
-  ▌  #17  $age > 65  ->  $age >= 65
-  ▌  Why does no test need to notice this?
-  ▌  Nobody is exactly 65▌
-  ▌
-  ▌  This goes into .chaos/ignored.json of the project.
-  ▌
-  ▌
-  ▌
-     +         if ($age >= 65) {
-  24               return $sum * 0.9;
-  25           }
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php            run 4f2a02 · 2h ago
+   ▲ score 79   43 scored   34 caught   6 survived   3 not reached
 
-  No test notices what happens exactly on this limit.
+     SURVIVED                                                             6
+   ▌   23  boundary    discount()                                         1
+   ▌
+   ▌  IGNORE MISTAKE #17
+   ▌
+   ▌  #17  $age > 65  ->  $age >= 65
+   ▌  Why does no test need to notice this?
+   ▌  Nobody is exactly 65▌
+   ▌
+   ▌  This goes into .chaos/ignored.json of the project.
+   ▌
+   ▌
+   ▌
+        +         if ($age >= 65) {
+     24               return $sum * 0.9;
+     25           }
 
-enter ignore   esc cancel
+     No test notices what happens exactly on this limit.
+
+     enter ignore for this reason     esc cancel

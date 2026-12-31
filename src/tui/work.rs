@@ -185,15 +185,15 @@ fn lines(text: &str) -> Vec<Shown> {
 
 fn audited(report: &Report) -> Ended {
     let mut says = match report.score {
-        _ if report.mutants == 0 => "There is nothing in this file to change.".to_string(),
+        _ if report.mutants == 0 => "This file has no code to test.".to_string(),
         None => "Audited, but nothing has a result. The notes say why.".to_string(),
         Some(score) => format!(
-            "Audited: score {score}, {} survived, {} not reached by any test.",
+            "Audited: score {score}, {} missed, {} in code that no test runs.",
             report.survived, report.not_reached
         ),
     };
     if report.stopped_at_time_limit {
-        says += " The time was up before all were tested.";
+        says += " The time was up before all mistakes were tried.";
     }
     let has_run = report.run.is_some();
     if !has_run && report.mutants > 0 {
@@ -262,10 +262,10 @@ fn triaged(report: &TriageReport) -> Shown {
 }
 
 fn ignored(report: &IgnoreReport) -> (Shown, Vec<Shown>) {
-    let changes = many(report.changes.len(), "change");
+    let mistakes = many(report.changes.len(), "mistake");
     let what = match report.removed {
-        true => format!("Brought back {changes}. .chaos/ignored.json is written."),
-        false => format!("Ignored {changes}, in .chaos/ignored.json."),
+        true => format!("Brought back {mistakes}. .chaos/ignored.json is written."),
+        false => format!("Ignored {mistakes}, in .chaos/ignored.json."),
     };
     (shown(what), report.notes.iter().map(shown).collect())
 }

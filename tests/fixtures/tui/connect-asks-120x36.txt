@@ -1,36 +1,36 @@
-乱 chaos   ▸ connect                                                                    nothing is done without your yes
+
+   乱 chaos  ›  shop  ›  connect                                                     nothing is done without your yes
 
 
-  THIS MACHINE                               WHAT SETUP SAYS
+      THIS MACHINE                            WHAT SETUP SAYS
 
-  ● Python       Python 3.14.2        on     Claude Code: the plugin is there already. Nothing to do.
-  ● TypeScript   Node 24.11.0         on
-  ✕ PHP                              off     Cursor: add the MCP server `chaos` to /home/sam/.cursor/mcp.json under
-                                             "mcpServers":
-  PHP is off. There is no `php` on your        "chaos": {
-  path.                                          "args": [
-                                                   "mcp"
-                                                 ],
-                                                 "command": "/home/sam/.local/bin/chaos"
-                                               }
-                                             Every other byte of the file stays as it is, and the file as it was is
-                                             kept in /home/sam/.cursor/mcp.json.bak.
+      ● Python       Python 3.14.2   on       Claude Code: the plugin is there already. Nothing to do.
+      ● TypeScript   Node 24.11.0    on
+      ✕ PHP                         off       Cursor: add the MCP server `chaos` to /home/sam/.cursor/mcp.json
+                                              under "mcpServers":
+      PHP is off. There is no `php` on          "chaos": {
+      your path.                                  "args": [
+                                                    "mcp"
+                                                  ],
+                                                  "command": "/home/sam/.local/bin/chaos"
+                                                }
+                                              Every other byte of the file stays as it is, and the file as it was
+                                              is kept in /home/sam/.cursor/mcp.json.bak.
 
+      STEPS OF SETUP
 
-
-  STEPS OF SETUP
-
-  ● Claude Code           nothing to ask
-  - Claude Desktop             not asked
-▌ ▸ Cursor                   your answer
-  · Folder with your code
-
+      ● Claude Code      nothing to ask
+      - Claude Desktop        not asked
+   ▌  ▸ Cursor              your answer
+      · Folder with you…
 
 
                                            ▌
-                                           ▌ YOUR ANSWER
+                                           ▌  YOUR ANSWER
                                            ▌
-                                           ▌ Add it?
+                                           ▌  Add it?
                                            ▌
 
-y yes   n no   ↑↓ read back                                                                              ? help   q quit
+
+     y yes, do this     n no   ↑↓ read back                                                                ? all keys
+

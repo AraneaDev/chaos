@@ -1,50 +1,50 @@
-乱 chaos   ▸ src/Cart/Discount.php                                                                                                                                                   run 4f2a02 · 2h ago
 
-▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
+                    乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                                                                  run 4f2a02 · 2h ago
 
-
-  SURVIVED                                                  6     CODE                                                                                        line 23 · boundary · Discount.discount()
-
-▌   23  boundary    discount()                              1     15       public function __construct(
-    24  arithmetic  discount()                              2     16           private Clock $clock,
-    38  logic       isMember()                              3     17           private Prices $prices,
-                                                                  18       ) {}
-  NOT REACHED BY ANY TEST                                   3     19
-                                                                  20       /** Lower price for older customers. */
-    43  arithmetic  refund()                                2     21       public function discount(int $age, float $sum): float
-    43  number      refund()                                1     22       {
-                                                                  23 -         if ($age > 65) {
-  IGNORED                                                   1        +         if ($age >= 65) {
-                                                                  24               return $sum * 0.9;
-    33  number      steps()                                 1     25           }
-                                                                  26
-  GONE SINCE THE AUDIT                                      1     27           return $sum;
-                                                                  28       }
-    12  number      old()                                   1     29
-                                                                  30       /** Steps of ten, for the price list. */
-  NOTES                                                     1     31       public function steps(): array
-                                                                  32       {
-  The folder `var` is not copied, because git ignores it.         33           return range(0, 100, 10);
-                                                                  34       }
-                                                                  35
-                                                                  36       public function isMember(User $user): bool
-                                                                  37       {
-                                                                  38           return $user->since() && $user->active();
+                    ▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
 
-                                                                ▌
-                                                                ▌ WHAT THE TESTS MISS                                                  CHANGES HERE                                                  1
-                                                                ▌
-                                                                ▌ No test notices what happens exactly on this limit.                  #17  $age > 65  ->  $age >= 65
-                                                                ▌
-                                                                ▌ Add a test, then press v to verify.
-                                                                ▌
-                                                                ▌
-                                                                ▌
-                                                                ▌
-                                                                ▌
-                                                                ▌                                                                      4 tests ran with this change, and all passed.
-                                                                ▌
-                                                                ▌
+                      SURVIVED                                      6     CODE                                                            line 23 · boundary · Discount.discount()
 
-↑↓ move   esc back   a audit   v verify   i ignore   space choose   tab next panel                                                                                                       ? help   q quit
+                    ▌   23  boundary    discount()                  1     16           private Clock $clock,
+                        24  arithmetic  discount()                  2     17           private Prices $prices,
+                        38  logic       isMember()                  3     18       ) {}
+                                                                          19
+                      NOT REACHED BY ANY TEST                       3     20       /** Lower price for older customers. */
+                                                                          21       public function discount(int $age, float $sum): float
+                        43  arithmetic  refund()                    2     22       {
+                        43  number      refund()                    1     23 -         if ($age > 65) {
+                                                                             +         if ($age >= 65) {
+                      IGNORED                                       1     24               return $sum * 0.9;
+                                                                          25           }
+                        33  number      steps()                     1     26
+                                                                          27           return $sum;
+                      GONE SINCE THE AUDIT                          1     28       }
+                                                                          29
+                        12  number      old()                       1     30       /** Steps of ten, for the price list. */
+                                                                          31       public function steps(): array
+                      NOTES                                         1     32       {
+                                                                          33           return range(0, 100, 10);
+                      The folder `var` is not copied, because git ig…     34       }
+                                                                          35
+                                                                          36       public function isMember(User $user): bool
+                                                                          37       {
+
+
+                                                                        ▌
+                                                                        ▌ WHAT THE TESTS MISS                                    CHANGES HERE                                    1
+                                                                        ▌
+                                                                        ▌ No test notices what happens exactly on this           #17  $age > 65  ->  $age >= 65
+                                                                        ▌ limit.
+                                                                        ▌
+                                                                        ▌ Add a test, then press v to verify.
+                                                                        ▌
+                                                                        ▌
+                                                                        ▌
+                                                                        ▌                                                        4 tests ran with this change, and all passed.
+                                                                        ▌
+                                                                        ▌
+
+
+                      v verify with a new test     a audit again   i ignore   esc back                                                                                    ? all keys
+

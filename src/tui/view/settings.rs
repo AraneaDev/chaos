@@ -1,13 +1,11 @@
 //! The settings: which file, its keys, and what will be written.
 
-use super::super::canvas::{
-    ACCENT, BOLD, Canvas, Ink, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet,
-};
+use super::super::canvas::{ACCENT, Canvas, Ink, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet};
 use super::super::look::{Ground, Role};
 use super::super::settings::SettingsView;
 use super::super::state::State;
 use super::super::text::{Shown, many, shown};
-use super::{Hint, scroll, top};
+use super::{Hints, scroll, top};
 use crate::config::edit::{Draft, Form, Key};
 use ratatui::layout::Rect;
 
@@ -17,9 +15,9 @@ const ABOUT: [&str; 2] = [
     "Yours are only for you, on this machine. They say which folders may run.",
 ];
 
-pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
+pub fn draw(state: &State, c: &mut Canvas) -> Hints {
     let Some(view) = &state.settings else {
-        return &[];
+        return Vec::new();
     };
     let area = c.area();
     let changed = view.draft().map_or(0, |draft| {
@@ -36,36 +34,50 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
             LOOK,
         ),
     };
-    top(c, &[("settings".into(), BOLD)], &[fact]);
+    top(state, c, &["settings".into()], &[fact]);
     let Some(files) = &view.files else {
-        c.put(2, 3, area.width, "Reading the settings.", QUIET);
-        return &[("esc", "back")];
+        c.put(3, 2, area.width, "Reading the settings.", QUIET);
+        return vec![("esc", "back")];
     };
-    let is_big = area.width >= 100 && area.height >= 30;
-    let x = if is_big { 29 } else { 0 };
-    let y = if is_big { 3 } else { 2 };
+    let is_big = area.width >= 94 && area.height >= 29;
+    let x = if is_big { 31 } else { 0 };
+    let y = if is_big { 5 } else { 3 };
     choice(view, c, is_big);
-    let bottom = area.height - 2;
+    let what = match &view.typing {
+        Some(_) => "Type the new value and press enter. Nothing is written yet.",
+        None if changed > 0 => "Press w to write what you changed, or z to undo it.",
+        None => {
+            "Choose a setting and press enter to change it. Nothing is written before you say so."
+        }
+    };
+    c.put(
+        x + 3,
+        if is_big { 3 } else { 2 },
+        area.width - 3,
+        what,
+        QUIET,
+    );
+    let bottom = c.bottom();
     let draft = match &files[view.file] {
         Ok(draft) => draft,
         Err(error) => {
             c.put(
-                x + 2,
+                x + 3,
                 y,
                 area.width,
                 "THIS FILE CANNOT BE CHANGED HERE",
                 TITLE,
             );
-            for (y, line) in (y + 2..bottom).zip(error.wrap(area.width - x - 4)) {
-                c.put(x + 2, y, area.width - 2, line, WRONG);
+            for (y, line) in (y + 2..bottom).zip(error.wrap(area.width - x - 6)) {
+                c.put(x + 3, y, area.width - 3, line, WRONG);
             }
-            return &[("tab", "other file"), ("esc", "back")];
+            return vec![("tab", "other file"), ("esc", "back")];
         }
     };
     let file = shown(draft.file.to_string_lossy());
     let rows = draft.keys().len() as u16;
     let below = if is_big {
-        bottom - y - 2 - rows - 1
+        (bottom - y).saturating_sub(2 + rows + 1).max(10)
     } else {
         (bottom - y).saturating_sub(rows + 2).max(5)
     };
@@ -86,12 +98,16 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
         about(view, key, c, at);
     }
     match &view.typing {
-        Some(_) => &[("enter", "set"), ("esc", "cancel")],
-        None => &[
-            ("enter", "change"),
-            ("d", "default"),
-            ("w", "write"),
+        Some(_) => vec![("enter", "use this value"), ("esc", "cancel")],
+        None if changed > 0 => vec![
+            ("w", "write the file"),
             ("z", "undo"),
+            ("enter", "change"),
+            ("esc", "back"),
+        ],
+        None => vec![
+            ("enter", "change this setting"),
+            ("d", "default"),
             ("tab", "other file"),
             ("esc", "back"),
         ],
@@ -101,31 +117,31 @@ pub fn draw(state: &State, c: &mut Canvas) -> &'static [Hint] {
 /// Which of the two files.
 fn choice(view: &SettingsView, c: &mut Canvas, is_big: bool) {
     if !is_big {
-        let mut x = 2;
+        let mut x = 3;
         for (at, name) in NAMES.into_iter().enumerate() {
             let ink = if at == view.file { ACCENT } else { QUIET };
             x = c.put(x, 1, c.area().width, name, Ink(ink.0, at == view.file)) + 3;
         }
         return;
     }
-    let bottom = c.area().height - 2;
-    c.panel(Rect::new(0, 2, 28, bottom - 2), Ground::Panel, None);
-    c.put(2, 3, 26, "WHOSE SETTINGS", TITLE);
+    let bottom = c.bottom();
+    c.panel(Rect::new(0, 2, 29, bottom - 2), Ground::Panel, None);
+    c.put(3, 3, 26, "WHOSE SETTINGS", TITLE);
     for (at, name) in NAMES.into_iter().enumerate() {
         let y = 5 + at as u16;
         let is_selected = at == view.file;
         if is_selected {
-            c.select(Rect::new(0, y, 28, 1), false);
+            c.select(Rect::new(0, y, 29, 1), false);
         }
-        c.put(2, y, 22, name, bold_if(is_selected));
+        c.put(3, y, 22, name, bold_if(is_selected));
         if let Some(Ok(draft)) = view.files.as_ref().map(|files| &files[at]) {
             c.number(y, 26, draft.keys().len(), quiet(is_selected));
         }
     }
     let mut y = 9;
     for about in ABOUT {
-        for line in shown(about).wrap(24) {
-            c.put(2, y, 26, line, QUIET);
+        for line in shown(about).wrap(23) {
+            c.put(3, y, 26, line, QUIET);
             y += 1;
         }
         y += 1;
@@ -133,8 +149,8 @@ fn choice(view: &SettingsView, c: &mut Canvas, is_big: bool) {
 }
 
 fn keys(view: &SettingsView, draft: &Draft, c: &mut Canvas, area: Rect, gap: u16) {
-    let end = area.right() - 2;
-    let (name, from) = (area.x + 2, end - 17);
+    let end = area.right() - 3;
+    let (name, from) = (area.x + 3, end - 17);
     let value = name + 24;
     c.put(name, area.y, value, "SETTING", TITLE);
     c.put(value, area.y, from, "VALUE", TITLE);
@@ -188,7 +204,7 @@ fn about(view: &SettingsView, key: &Key, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
     let pad = u16::from(area.height > 8);
     let area = Rect::new(area.x, area.y + pad, area.width, area.height - 2 * pad);
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     c.put(
         x,
         area.y,
@@ -222,7 +238,7 @@ fn about(view: &SettingsView, key: &Key, c: &mut Canvas, area: Rect) {
 
 /// The new text of the file, with what goes and what comes.
 fn new_text(draft: &Draft, file: &Shown, c: &mut Canvas, area: Rect) {
-    let (x, end) = (area.x + 2, area.right() - 2);
+    let (x, end) = (area.x + 3, area.right() - 3);
     let has_changes = draft.has_changes();
     c.panel(area, Ground::Panel, has_changes.then_some(LOOK));
     let title = if has_changes {
@@ -247,7 +263,7 @@ fn new_text(draft: &Draft, file: &Shown, c: &mut Canvas, area: Rect) {
             _ => (None, QUIET),
         };
         if let Some(ground) = ground {
-            c.fill(Rect::new(x - 1, y, end - x + 3, 1), ground);
+            c.fill(Rect::new(area.x + 1, y, area.width - 1, 1), ground);
         }
         c.put(x, y, end, shown(format!("{sign} {line}")), ink);
     }

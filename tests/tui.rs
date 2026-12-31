@@ -302,7 +302,7 @@ fn a_file_that_changes_during_its_audit_is_edited() {
     let mut app = App::start(&project, &[]);
     app.wait_for(0, "no audit yet");
     app.press("a");
-    app.wait_for(0, "TESTING CHANGES");
+    app.wait_for(0, "TRYING MISTAKES");
     let code = std::fs::read_to_string(project.repo.join("price.py")).unwrap();
     project.write("price.py", &format!("{code}\n# More.\n"));
     app.wait_for(0, "Audited: score");
@@ -336,9 +336,9 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     app.press("a");
     app.wait_for(0, "WHAT THE TESTS MISS");
     app.press("i");
-    app.wait_for(0, "IGNORE CHANGE");
+    app.wait_for(0, "IGNORE MISTAKE");
     app.press("Mine.\r");
-    app.wait_for(0, "Ignored 1 change");
+    app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let mine = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, "{\"version\": 1, \"ignored\": []}").unwrap();
@@ -401,9 +401,9 @@ fn a_change_is_ignored_and_comes_back() {
     // Its places are there once the run has been read.
     app.wait_for(0, "WHAT THE TESTS MISS");
     app.press("i");
-    app.wait_for(0, "IGNORE CHANGE");
+    app.wait_for(0, "IGNORE MISTAKE");
     app.press("Nobody orders for exactly 100.\r");
-    let seen = app.wait_for(0, "Ignored 1 change");
+    let seen = app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("Nobody orders for exactly 100."), "{text}");
@@ -414,7 +414,7 @@ fn a_change_is_ignored_and_comes_back() {
     app.press("u");
     app.wait_for(seen, "BRING BACK");
     app.press("y");
-    app.wait_for(seen, "Brought back 1 change");
+    app.wait_for(seen, "Brought back 1 mistake");
     let text = std::fs::read_to_string(&file).unwrap_or_default();
     assert!(!text.contains("Nobody orders"), "{text}");
     app.press("q");
@@ -425,7 +425,7 @@ fn a_change_is_ignored_and_comes_back() {
 #[test]
 fn the_app_ends_when_its_terminal_is_gone() {
     // The last one leaves it in the middle of a key.
-    for (keys, seen) in [("", ""), ("a", "TESTING CHANGES"), ("\x1b[", "")] {
+    for (keys, seen) in [("", ""), ("a", "TRYING MISTAKES"), ("\x1b[", "")] {
         let project = Project::priced();
         project.write("tests/test_price.py", SLOW);
         let mut app = App::start(&project, &[]);
@@ -493,7 +493,7 @@ fn leaving_during_an_audit_deletes_the_copy() {
         let mut app = App::start(&project, &[]);
         app.wait_for(0, "no audit yet");
         app.press("a");
-        app.wait_for(0, "TESTING CHANGES");
+        app.wait_for(0, "TRYING MISTAKES");
         assert_eq!(project.sandboxes(), 1);
         let seen = app.output().len();
         let pressed = Instant::now();

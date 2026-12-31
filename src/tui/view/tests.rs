@@ -217,6 +217,27 @@ fn states() -> Vec<State> {
     all
 }
 
+/// Three empty cells at the left and the right, a row above that has nothing when there is room for
+/// it, and then the name of the app.
+fn has_edges(rows: &[String], (width, height): (u16, u16)) {
+    for row in rows {
+        assert!(row.is_empty() || row.starts_with("   "), "{row:?}");
+        assert!(shown(row).width() <= width - 3, "{row:?}");
+    }
+    let above = usize::from(height >= 20);
+    assert!(rows[..above].iter().all(String::is_empty));
+    // A box can be over it.
+    let has_box = rows[above].contains('▌');
+    assert!(
+        has_box || rows[above].contains("乱 chaos  ›  "),
+        "{:?}",
+        rows[above]
+    );
+    if height >= 30 {
+        assert_eq!(rows.last().map(String::as_str), Some(""));
+    }
+}
+
 #[test]
 fn nothing_leaves_its_place_at_any_size() {
     let mut states = states();
@@ -238,10 +259,12 @@ fn nothing_leaves_its_place_at_any_size() {
                     for cell in &buffer.content {
                         assert!(!cell.symbol().chars().any(char::is_control));
                     }
-                    let last = &rows(&buffer)[usize::from(height) - 1];
-                    // A question has only its own keys.
+                    let rows = rows(&buffer);
+                    has_edges(&rows, (width, height));
+                    let last = &rows[usize::from(height) - 1 - usize::from(height >= 30)];
+                    // A question and a text field have only their own keys.
                     assert!(
-                        last.ends_with("? help   q quit") || state.dialog.is_some(),
+                        last.ends_with("? all keys") || state.dialog.is_some() || state.is_typing(),
                         "{width}x{height}: {last}"
                     );
                 }
@@ -283,7 +306,7 @@ fn few_colours_and_plain_characters_still_tell_everything() {
     let buffer = drawn(&state, SIZES[0]);
     let text = rows(&buffer);
     assert!(text.iter().all(|row| row.is_ascii()), "{text:#?}");
-    assert!(text[0].starts_with("chaos"), "{}", text[0]);
+    assert!(text[1].starts_with("   chaos  >  shop"), "{}", text[1]);
     let has = |sign: &str| text.iter().any(|row| row.contains(&format!("23 {sign} ")));
     assert!(has("-"), "{text:#?}");
     let colours = buffer.content.iter().flat_map(|cell| [cell.fg, cell.bg]);
@@ -296,7 +319,7 @@ fn few_colours_and_plain_characters_still_tell_everything() {
     state.look = LOOK;
     let dark = drawn(&state, SIZES[0]);
     state.look.mode = Mode::Light;
-    assert_ne!(dark.content[0].fg, drawn(&state, SIZES[0]).content[0].fg);
+    assert_ne!(dark[(3, 1)].fg, drawn(&state, SIZES[0])[(3, 1)].fg);
 }
 
 /// A job in each of its states.
@@ -345,7 +368,7 @@ fn a_job_shows_how_far_it_is_and_how_it_ended() {
     // The other screens go on, and show how far it is.
     press(&mut state, KeyCode::Esc);
     for size in SIZES {
-        assert!(rows(&drawn(&state, size))[0].contains("testing 29/48 (p)"));
+        assert!(rows(&drawn(&state, size))[1].contains("29 of 48 mistakes tried (p)"));
     }
 }
 

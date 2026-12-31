@@ -1,24 +1,24 @@
-乱 chaos   ▸ audit of src/Cart/Coupon.php                         running for 0s
 
-▌
-▌ STARTING
-▌
-▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-▌
-▌ Copies the project and runs the tests once without a change.
-▌
+   乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php          running for 0s
 
-
-  YOU CAN GO ON
-
-  Press esc to look at other files. The audit goes on, and the first row shows
-  how far it is.
-  Your own files are not touched: all of this happens in a copy.
+   ▌
+   ▌ STARTING
+   ▌
+   ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▌
+   ▌ Copies the project and runs the tests once without a mistake.
+   ▌
 
 
+     YOU CAN GO ON
 
+     Press esc to look at other files. The audit goes on, and the first row
+     shows how far it is.
+     Your own files are not touched: all of this happens in a copy.
 
 
 
 
-esc back, it goes on   x stop                                    ? help   q quit
+
+
+     esc look at other files, this goes on     x stop              ? all keys

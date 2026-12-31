@@ -1,24 +1,24 @@
-乱 chaos   ▸ / to search                                         shop · 15 files
-  77 score of all files   79 survived   27 not reached   3 without an audit
 
-  FILE                               SCORE      SURVIVED  NOT REACHED      AGE
-▌ src/Cart/Coupon.php           ✕   0 ━━━━━━━━         0           14       2h
-  src/Invoice/Round.php         ✕  44 ━━━━━━━━        17            4       2h
-  src/Cart/Discount.php         ▲  79 ━━━━━━━━         6            3       2h
-  src/S ▌                                                                   2h
-  web/t ▌  AUDIT 14 FILES?                                                  1d
-  src/I ▌                                                                dited
-  web/f ▌  They run one after another, those with the most changes          1d
-  src/T ▌  first. This can take a while, and an hour at most.               3d
-  src/C ▌                                                                   3d
-        ▌  y  yes     n  no
-  WORST ▌                                                                unt()
-  22       {
-  23 -         if ($age > 65) {
-     +         if ($age >= 65) {
-  24               return $sum * 0.9;
-  25           }
+   乱 chaos  ›  shop                             15 files · last audit 2h ago
+     77 score of all files   79 survived   27 not reached   3 without an aud…
 
-  No test notices what happens exactly on this limit.
+     FILE                         SCORE      SURVIVED  NOT REACHED      AGE
+   ▌ src/Cart/Coupon.php     ✕   0 ━━━━━━━━         0           14       2h
+     src/Invoice/Round.php   ✕  44 ━━━━━━━━        17            4       2h
+     src/Cart/Discount.php   ▲  79 ━━━━━━━━         6            3       2h
+     sr ▌                                                                2h
+     we ▌  AUDIT 14 FILES?                                               1d
+     sr ▌                                                                ed
+     we ▌  They run one after another, those with the most code to       1d
+     sr ▌  test first. This can take a while, and an hour at most.       3d
+        ▌
+     WO ▌  y  yes     n  no                                              ()
+     22 ▌
+     23 -         if ($age > 65) {
+        +         if ($age >= 65) {
+     24               return $sum * 0.9;
+     25           }
 
-y yes   n no
+     No test notices what happens exactly on this limit.
+
+     y yes, audit them     n no

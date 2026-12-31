@@ -344,7 +344,7 @@ fn what_cannot_be_tested_says_why() {
     assert!(said(&state).starts_with("This file has no audit yet"));
     let mut state = with_open("web/forms/check.ts");
     assert_eq!(press(&mut state, KeyCode::Char('v')), []);
-    assert!(said(&state).starts_with("Nothing was missed"));
+    assert!(said(&state).starts_with("Every mistake in this file is caught"));
 }
 
 fn asked(state: &State) -> Vec<u32> {
@@ -420,7 +420,7 @@ fn only_what_is_ignored_comes_back() {
         press(&mut state, KeyCode::Down);
     }
     press(&mut state, KeyCode::Char('i'));
-    assert!(state.dialog.is_none() && said(&state).starts_with("Only a change that"));
+    assert!(state.dialog.is_none() && said(&state).starts_with("Only a mistake that"));
     press(&mut state, KeyCode::Char('u'));
     assert_eq!(asked(&state), [25]);
     assert_eq!(press(&mut state, KeyCode::Enter), []);

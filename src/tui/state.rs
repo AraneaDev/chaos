@@ -300,6 +300,15 @@ impl State {
         self.job.as_ref().is_some_and(Job::is_busy)
     }
 
+    /// Whether letters are text now, and no keys.
+    pub fn is_typing(&self) -> bool {
+        let settings = self.settings.as_ref();
+        let connect = self.connect.as_ref();
+        settings.is_some_and(|settings| settings.typing.is_some())
+            || connect.is_some_and(ConnectView::is_typing)
+            || self.files.is_searching && self.shows_files()
+    }
+
     #[cfg(debug_assertions)]
     pub fn is_testing(&self) -> bool {
         let phase = self.job.as_ref().map(|job| &job.phase);
@@ -653,14 +662,14 @@ impl State {
         };
         let Some(known) = &row.known else {
             if row.is_bare {
-                self.say("There is nothing in this file to change.");
+                self.say("This file has no code to test.");
                 return Vec::new();
             }
-            self.say("This file has no audit yet, so there is nothing to verify. Press a.");
+            self.say("This file has no audit yet, so there is nothing to try again. Press a.");
             return Vec::new();
         };
         if known.count.missed() == 0 {
-            self.say("Nothing was missed in this file, so there is nothing to verify.");
+            self.say("Every mistake in this file is caught, so there is nothing to try again.");
             return Vec::new();
         }
         let run = known.run.clone();
@@ -775,12 +784,12 @@ impl State {
         };
         if let Some(still) = still {
             self.say_wrong(super::text::shown(format!(
-                "This file has a new run. {still} what the question names. Nothing else is chosen."
+                "This file has a new audit. {still} what the question names. Nothing else is chosen."
             )));
         } else if count > 0 {
-            let changes = super::text::many(count, "change");
+            let mistakes = super::text::many(count, "mistake");
             self.say_wrong(super::text::shown(format!(
-                "This file has a new run. The {changes} you chose are not chosen any more."
+                "This file has a new audit. The {mistakes} you chose are not chosen any more."
             )));
         }
     }
@@ -1218,7 +1227,7 @@ impl State {
                     changes.filter(|(at, _)| panel != FilePanel::Changes || *at == open.change);
                 here.map(|(_, change)| change.number).collect()
             }
-            _ => return self.say("This cannot be chosen: there is no change here."),
+            _ => return self.say("This cannot be chosen: there is no mistake here."),
         };
         let Some(open) = &mut self.open else {
             return;
@@ -1230,10 +1239,10 @@ impl State {
             open.picked.extend(numbers);
         }
         let text = match open.picked.len() {
-            0 => "No change is chosen.".to_string(),
+            0 => "No mistake is chosen.".to_string(),
             count => format!(
                 "{} chosen. i ignores them, u brings them back, esc chooses none.",
-                super::text::many(count, "change")
+                super::text::many(count, "mistake")
             ),
         };
         self.say(super::text::shown(text));
@@ -1418,13 +1427,13 @@ impl State {
         match key.code {
             KeyCode::Esc if !open.picked.is_empty() => {
                 open.picked.clear();
-                self.say("No change is chosen.");
+                self.say("No mistake is chosen.");
             }
             KeyCode::Esc => self.open = None,
             KeyCode::Char(' ') => self.pick(),
             KeyCode::Char('i') => match self.chosen(|kind| kind <= Kind::NotReached) {
                 Some(asking) => self.dialog = Some(Dialog::Ignore(asking)),
-                None => self.say("Only a change that survived or was not reached can be ignored."),
+                None => self.say("Only a mistake that was missed or not run can be ignored."),
             },
             KeyCode::Char('u') => match self.chosen(|kind| kind == Kind::Ignored) {
                 Some(asking) => self.dialog = Some(Dialog::BringBack(asking)),

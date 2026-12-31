@@ -1,11 +1,8 @@
-乱 chaos   ▸ connect                            nothing is done without your yes
+
+   乱 chaos  ›  shop  ›  connect             nothing is done without your yes
 
 
-  WHAT SETUP SAYS
-
-
-
-
+      WHAT SETUP SAYS
 
 
 
@@ -15,10 +12,13 @@
 
 
 
-▌
-▌ SETUP
-▌
-▌ the record cannot be written
-▌
 
-esc back   ↑↓ read back   enter start again                      ? help   q quit
+
+
+   ▌
+   ▌  SETUP
+   ▌
+   ▌  the record cannot be written
+   ▌
+
+     esc back     ↑↓ read back   enter start again                 ? all keys

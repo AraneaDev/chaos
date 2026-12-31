@@ -9,12 +9,12 @@ use super::super::settings::is_guarded;
 use super::super::state::{Asking, Dialog};
 use super::super::text::{Shown, many, shown};
 use super::file::change_text;
-use super::{Hint, dialog};
+use super::{Hints, dialog};
 use crate::config::edit::Draft;
 use ratatui::layout::Rect;
 
 /// Draws it and says which keys answer it.
-pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
+pub fn draw(asked: &Dialog, c: &mut Canvas) -> Hints {
     match asked {
         Dialog::StopAndQuit => question(
             c,
@@ -23,29 +23,31 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
                 shown("An audit is running. Nothing of it is saved when it stops now."),
                 shown("Files that were done before keep their result."),
             ],
+            "yes, stop and quit",
         ),
         Dialog::AuditAll(files, left_out) => {
             let mut lines = vec![shown(
-                "They run one after another, those with the most changes first. This can take a while, and an hour at most.",
+                "They run one after another, those with the most code to test first. This can take a while, and an hour at most.",
             )];
             if *left_out > 0 {
                 lines.push(shown(format!(
-                    "{} more in the list. Search, or choose a folder, to audit those.",
+                    "{} more in the list. Search, or choose a folder with tab, to audit those.",
                     many(*left_out, "file")
                 )));
             }
             let title = format!("AUDIT {}?", many(files.len(), "file").to_uppercase());
-            question(c, shown(title), &lines)
+            question(c, shown(title), &lines, "yes, audit them")
         }
         Dialog::Unwritten { .. } => question(
             c,
             "LEAVE WITHOUT WRITING?".into(),
             &["The changes you made to the settings are lost then. Press n, and then w to write them.".into()],
+            "yes, lose them",
         ),
         Dialog::Write(draft) => write_box(c, draft),
         Dialog::Options(name, options) => options_box(c, name, options),
         Dialog::Notes(title, lines, scrolled) => {
-            let width = 76.min(c.area().width - 4);
+            let width = 76.min(c.area().width);
             let lines = lines.iter().flat_map(|line| line.wrap(width - 6));
             let lines: Vec<Shown> = lines.collect();
             let room = usize::from(c.area().height.saturating_sub(8)).max(1);
@@ -55,7 +57,7 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
             for (y, line) in (at.y..).zip(lines.into_iter().skip(from).take(listed)) {
                 c.put(at.x, y, at.right(), line, TEXT);
             }
-            &[("↑↓", "move"), ("esc", "close")]
+            vec![("esc", "close"), ("↑↓", "move")]
         }
         Dialog::Ignore(asking) => {
             let at = changes(c, asking, "IGNORE", 3 + ANSWER);
@@ -77,8 +79,8 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
             let below: Shown = "This goes into .chaos/ignored.json of the project.".into();
             answer(c, asking, below, at.x, at.y + 3, at.right());
             match asking.is_sent {
-                true => &[],
-                false => &[("enter", "ignore"), ("esc", "cancel")],
+                true => Vec::new(),
+                false => vec![("enter", "ignore for this reason"), ("esc", "cancel")],
             }
         }
         Dialog::BringBack(asking) => {
@@ -87,8 +89,8 @@ pub fn draw(asked: &Dialog, c: &mut Canvas) -> &'static [Hint] {
                 "Bring it back? It counts again. Without a result in this run it waits for the next audit.   y  yes     n  no".into();
             answer(c, asking, below, at.x, at.y + 1, at.right());
             match asking.is_sent {
-                true => &[],
-                false => &[("y", "yes"), ("n", "no")],
+                true => Vec::new(),
+                false => vec![("y", "yes, bring it back"), ("n", "no")],
             }
         }
     }
@@ -102,7 +104,7 @@ const ANSWER: u16 = 3;
 /// A box with every change that this is about, and `rows` below them. They move when there are more
 /// than fit.
 fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
-    let width = 76.min(c.area().width - 4) - 6;
+    let width = 76.min(c.area().width) - 6;
     // The change, and below it the reason it has, or the one that something else has written.
     let mut lines: Vec<(Option<&ChangeRow>, Shown, Ink)> = Vec::new();
     for (at, change) in asking.changes.iter().enumerate() {
@@ -120,8 +122,8 @@ fn changes(c: &mut Canvas, asking: &Asking, what: &str, rows: u16) -> Rect {
     }
     let count = lines.len();
     let title = match asking.changes.first() {
-        Some(change) if asking.changes.len() == 1 => format!("{what} CHANGE #{}", change.number),
-        _ => format!("{what} {} CHANGES", asking.changes.len()),
+        Some(change) if asking.changes.len() == 1 => format!("{what} MISTAKE #{}", change.number),
+        _ => format!("{what} {} MISTAKES", asking.changes.len()),
     };
     let room = usize::from(c.area().height.saturating_sub(rows + 8)).clamp(1, MOST);
     let is_long = count > room;
@@ -165,9 +167,11 @@ fn answer(c: &mut Canvas, asking: &Asking, below: Shown, x: u16, y: u16, end: u1
 /// The parts of a value, and whether it is typed.
 type Value = (Vec<(Shown, Ink)>, bool);
 
-fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> &'static [Hint] {
-    let at = dialog(c, 76, ROWS as u16 + 8, "AUDIT WITH OPTIONS".into(), "");
+fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> Hints {
+    let at = dialog(c, 76, ROWS as u16 + 10, "AUDIT WITH OPTIONS".into(), "");
     c.put(at.x, at.y, at.right(), name.cut_path(at.width), BOLD);
+    let what = "Choose what this audit does otherwise than the settings say.";
+    c.put(at.x, at.y + 1, at.right(), what, QUIET);
     let choice = |text: &'static str| (vec![(Shown::from(text), TEXT)], false);
     let field = |field: &Field, at: usize, none: &'static str| {
         let is_here = options.row == at;
@@ -200,7 +204,7 @@ fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> &'static [Hin
         ),
     ];
     for (index, (what, (parts, is_field))) in rows.into_iter().enumerate() {
-        let y = at.y + 2 + index as u16;
+        let y = at.y + 3 + index as u16;
         let is_here = index == options.row;
         if is_here {
             c.select(Rect::new(at.x - 1, y, at.width + 2, 1), true);
@@ -219,14 +223,18 @@ fn options_box(c: &mut Canvas, name: &Shown, options: &Options) -> &'static [Hin
         Some(error) => (error.clone(), WRONG),
         None => (below, QUIET),
     };
-    for (y, line) in (at.y + 3 + ROWS as u16..at.bottom()).zip(text.wrap(at.width)) {
+    for (y, line) in (at.y + 4 + ROWS as u16..at.bottom()).zip(text.wrap(at.width)) {
         c.put(at.x, y, at.right(), line, ink);
     }
-    &[("enter", "start"), ("↑↓", "move"), ("esc", "cancel")]
+    vec![
+        ("enter", "start this audit"),
+        ("↑↓", "move"),
+        ("esc", "cancel"),
+    ]
 }
 
 /// The file and the lines that will change in it.
-fn write_box(c: &mut Canvas, draft: &Draft) -> &'static [Hint] {
+fn write_box(c: &mut Canvas, draft: &Draft) -> Hints {
     const MOST: usize = 6;
     let lines = draft.lines();
     let changed: Vec<_> = lines.iter().filter(|(sign, _)| *sign != ' ').collect();
@@ -264,7 +272,7 @@ fn write_box(c: &mut Canvas, draft: &Draft) -> &'static [Hint] {
         QUIET,
     );
     c.put(at.x, y + 2, at.right(), "y  yes     n  no", QUIET);
-    &[("y", "yes"), ("n", "no")]
+    vec![("y", "yes, write it"), ("n", "no")]
 }
 
 fn changed_line(sign: char) -> (Ground, Ink) {
@@ -274,7 +282,7 @@ fn changed_line(sign: char) -> (Ground, Ink) {
     }
 }
 
-fn question(c: &mut Canvas, title: Shown, lines: &[Shown]) -> &'static [Hint] {
+fn question(c: &mut Canvas, title: Shown, lines: &[Shown], yes: &'static str) -> Hints {
     let width = 64;
     let lines: Vec<Shown> = lines.iter().flat_map(|line| line.wrap(width - 6)).collect();
     let at = dialog(c, width, lines.len() as u16 + 6, title, "");
@@ -288,5 +296,5 @@ fn question(c: &mut Canvas, title: Shown, lines: &[Shown]) -> &'static [Hint] {
         "y  yes     n  no",
         QUIET,
     );
-    &[("y", "yes"), ("n", "no")]
+    vec![("y", yes), ("n", "no")]
 }
