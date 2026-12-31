@@ -143,6 +143,13 @@ pub struct JobEnd {
 }
 
 impl JobEnd {
+    /// The reason in `#[ignore = "..."]` of a test that was passed over. Empty when it has none.
+    pub fn why_ignored(&self, name: &str) -> &str {
+        let mut ignored = ignored_in(&self.output);
+        let found = ignored.find(|(ignored, _)| *ignored == name);
+        found.map_or("", |(_, why)| why)
+    }
+
     fn not_done(why: String) -> JobEnd {
         JobEnd {
             end: End::NotDone { why },
@@ -721,12 +728,18 @@ fn is_beginning(line: &&str) -> bool {
 
 /// Whether the harness has passed over a test, of those in `asked` when there are any.
 fn says_ignored(output: &str, asked: Option<&BTreeSet<&str>>) -> bool {
-    let mut ignored = output.lines().filter_map(|line| {
+    let mut ignored = ignored_in(output);
+    ignored.any(|(name, _)| asked.is_none_or(|asked| asked.contains(name)))
+}
+
+/// The tests that the harness says it has passed over, with the reason, which can be empty.
+fn ignored_in(output: &str) -> impl Iterator<Item = (&str, &str)> {
+    output.lines().filter_map(|line| {
         let (name, rest) = line.strip_prefix("test ")?.split_once(" ... ")?;
         let name = name.strip_suffix(" - should panic").unwrap_or(name);
-        rest.starts_with("ignored").then_some(name)
-    });
-    ignored.any(|name| asked.is_none_or(|asked| asked.contains(name)))
+        let why = rest.strip_prefix("ignored")?;
+        Some((name, why.trim_start_matches(',').trim()))
+    })
 }
 
 #[cfg(test)]

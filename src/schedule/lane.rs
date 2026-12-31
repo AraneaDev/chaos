@@ -13,6 +13,7 @@ use crate::python::session::{
     Job, JobEnd, LEFT_FILES, Pending, Session, SessionError, TestResult, Warm, WarmStart, unusable,
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
+use crate::skips::SkippedGroup;
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -136,6 +137,8 @@ pub struct Lane<'a> {
     files: Vec<PathBuf>,
     /// The tests pytest collected from `files`, in its order.
     tests: Vec<String>,
+    /// Those of `files` that skipped themselves, so that none of their tests is in `tests`.
+    skipped_files: Vec<SkippedGroup>,
     /// How long it took to load `files` with nothing active.
     start_time: Duration,
     /// For lists of tests that ran in this order with nothing active, how many passed
@@ -173,6 +176,7 @@ impl<'a> Lane<'a> {
             close_time: Duration::ZERO,
             files: Vec::new(),
             tests: Vec::new(),
+            skipped_files: Vec::new(),
             start_time: Duration::ZERO,
             orders: Vec::new(),
             under_load: UnderLoad::default(),
@@ -198,6 +202,10 @@ impl<'a> Lane<'a> {
 
     pub fn tests(&self) -> &[String] {
         &self.tests
+    }
+
+    pub fn skipped_files(&self) -> &[SkippedGroup] {
+        &self.skipped_files
     }
 
     pub fn start_time(&self) -> Duration {
@@ -358,6 +366,7 @@ impl<'a> Lane<'a> {
                 Start::Ready => {
                     if let Some(opened) = &self.session {
                         self.tests = opened.session.tests().to_vec();
+                        self.skipped_files = opened.session.skipped_files().to_vec();
                     }
                     // Starts of the same files differ, and the longest is the safest limit.
                     let same_files = self.files == kept;

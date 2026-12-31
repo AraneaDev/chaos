@@ -5,10 +5,11 @@ use super::Work;
 use super::known::{Tests, Usable};
 use super::lane::{Lane, Ran, Source};
 use crate::mutant::Outcome;
-use crate::php::session::{End, JobEnd};
+use crate::php::session::{End, JobEnd, TestResult};
 use crate::process::Signal;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, STOPPED_BY_SETTING, reason, stopped_note};
+use crate::skips::{Skip, Skips};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -49,6 +50,8 @@ pub struct Seen {
     files_stopped: Option<&'static str>,
     /// What to tell when PHPUnit stopped before the end by a setting of the project.
     pub stopped: BTreeSet<String>,
+    /// The tests of the rings, and those of other files that reach a mutant.
+    pub skips: Skips,
 }
 
 impl Seen {
@@ -92,7 +95,7 @@ impl Seen {
     /// What tests that can be used have reached.
     fn reached(&self) -> BTreeSet<u32> {
         let unusable = self.unusable();
-        let is_usable = |test: &&crate::php::session::TestResult| {
+        let is_usable = |test: &&TestResult| {
             let name = test.method.as_ref().unwrap_or(&test.id);
             test.passed && !unusable.contains(name)
         };
@@ -108,7 +111,7 @@ impl Seen {
     fn take(&mut self, work: &Work<'_>, files: &[PathBuf], end: JobEnd) -> Result<(), Failure> {
         self.note(work, &end)?;
         let unusable = self.unusable();
-        let is_usable = |test: &&crate::php::session::TestResult| {
+        let is_usable = |test: &&TestResult| {
             let name = test.method.as_ref().unwrap_or(&test.id);
             test.passed && !unusable.contains(name)
         };
@@ -135,6 +138,26 @@ impl Seen {
             self.unusably_reached.extend(end.reached());
         }
         Ok(())
+    }
+
+    /// Notes which of these tests were skipped. PHPUnit calls one incomplete that is not written
+    /// yet, so that one is the same everywhere.
+    fn note_skips<'a>(&mut self, tests: impl Iterator<Item = &'a TestResult>) {
+        for test in tests {
+            let skip = test.skipped.then(|| Skip {
+                why: test.why.clone(),
+                always: test.issues.iter().any(|issue| issue == "incomplete"),
+            });
+            self.skips.add(test.id.clone(), skip);
+        }
+    }
+
+    /// The same for a run of a ring, with the classes that skipped themselves.
+    fn note_skips_of_ring(&mut self, end: &JobEnd) {
+        self.note_skips(end.tests.iter());
+        for class in &end.skipped_classes {
+            self.skips.add_group(class.clone());
+        }
     }
 
     /// What a run says about the audited file and not about a test.
@@ -192,6 +215,7 @@ pub async fn first_run(
             let of_running = keep_finished(&mut run.end);
             seen.no_answer.extend(of_running);
             lane.know(&run.end);
+            seen.note_skips_of_ring(&run.end);
             seen.take(work, &files, run.end)?;
             return Ok(seen);
         }
@@ -201,6 +225,7 @@ pub async fn first_run(
         }
         has_test |= !end.tests.is_empty();
         lane.know(&end);
+        seen.note_skips_of_ring(&end);
         seen.take(work, &files, end)?;
         seen.files_used += ring.len();
         before.extend(ring.iter().cloned());
@@ -296,7 +321,7 @@ async fn run(
 fn failing(end: &JobEnd) -> Vec<(String, String)> {
     let failed = end.tests.iter().filter(|test| !test.passed);
     let (blocked, failed): (Vec<_>, Vec<_>) = failed.partition(|test| test.blocked);
-    let named = |tests: Vec<&crate::php::session::TestResult>| -> Vec<(String, String)> {
+    let named = |tests: Vec<&TestResult>| -> Vec<(String, String)> {
         let named = tests.iter();
         named
             .map(|test| (test.id.clone(), test.message.clone()))
@@ -394,7 +419,7 @@ async fn settle(
         let names = tests.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
         seen.unreliable.extend(names);
     }
-    let is_out = |test: &&crate::php::session::TestResult| {
+    let is_out = |test: &&TestResult| {
         let name = test.method.as_ref().unwrap_or(&test.id);
         seen.unreliable.contains(name)
     };
@@ -509,6 +534,9 @@ fn take_rest(
     seen.files_not_tried += bad.len();
     let names = not_used.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
     seen.failing.extend(names);
+    let reaching = end.tests.iter().filter(|test| !test.reached.is_empty());
+    let reaching: BTreeSet<&PathBuf> = reaching.map(|test| &test.file).collect();
+    seen.note_skips((end.tests.iter()).filter(|test| reaching.contains(&test.file)));
     seen.take(work, files, end)?;
     let reached = seen.reached();
     Ok(unreached.difference(&reached).copied().collect())

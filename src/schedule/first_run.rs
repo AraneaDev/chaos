@@ -9,6 +9,7 @@ use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::instrument::Instrumented;
 use crate::python::session::{Job, JobResult};
+use crate::skips::Skips;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -36,6 +37,9 @@ pub struct Seen {
     /// Only tests that can be used, in the order of the rings and then that of pytest.
     pub tests: Vec<Measured>,
     pub unreliable: Vec<String>,
+    /// Every test that ran alone. Those of a file that does not seem to load the audited file only
+    /// do so when that file reaches a mutant.
+    pub skips: Skips,
     /// Mutants that were reached while the file was loaded.
     pub loading: BTreeSet<u32>,
     /// Mutants that unreliable tests reached. Those tests cannot be used, but it would be
@@ -172,6 +176,9 @@ pub async fn run_alone(
     };
     seen.note(&result, env.ctx.token);
     let loading = result.loading;
+    if let Some(test) = result.tests.last() {
+        seen.skips.add(test.id.clone(), test.skip.clone());
+    }
     Ok(match result.tests.pop() {
         Some(test) if test.passed && test.id == id => Alone::Passed(Measured {
             test: KnownTest {
@@ -252,6 +259,9 @@ pub async fn first_run(
             }
         }
 
+        for file in lane.skipped_files() {
+            seen.skips.add_group(file.clone());
+        }
         let complete = run_ring(env, lane, &mut seen, number == 0, end).await?;
         if !complete {
             return Ok(seen);

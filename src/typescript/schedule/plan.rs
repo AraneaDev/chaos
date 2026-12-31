@@ -287,6 +287,7 @@ mod tests {
                 task: name.into(),
             },
             state: State::Passed,
+            skip: None,
             millis,
             message: String::new(),
             reached: reached.to_vec(),

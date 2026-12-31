@@ -20,6 +20,7 @@ use crate::php::runner::Runner;
 use crate::process::{Signal, Started, put_file};
 use crate::python::session;
 use crate::sandbox::{Runtime, Sandbox, SessionFolder};
+use crate::skips::SkippedGroup;
 use compiled::Compiled;
 use events::Events;
 use known::{Chosen, Known, class_of};
@@ -97,6 +98,8 @@ pub struct JobEnd {
     pub unfinished: Option<Unfinished>,
     /// Failures that are not of one test.
     pub problems: Vec<Problem>,
+    /// Classes that skipped themselves in `setUpBeforeClass`. Their tests are not in `tests`.
+    pub skipped_classes: Vec<SkippedGroup>,
     /// Deprecations and notices outside of a test that do not count, because the project always has
     /// them.
     pub accepted: Vec<String>,
@@ -172,6 +175,7 @@ impl JobEnd {
             tests: Vec::new(),
             unfinished: None,
             problems: Vec::new(),
+            skipped_classes: Vec::new(),
             accepted: Vec::new(),
             loading: Vec::new(),
             tokens: Vec::new(),
@@ -260,6 +264,10 @@ impl JobEnd {
             for test in &mut end.tests {
                 (test.millis, test.class_millis) = (0, 0);
                 test.message.clear();
+                test.why.clear();
+            }
+            for class in &mut end.skipped_classes {
+                class.why.clear();
             }
             JobEnd {
                 files: Vec::new(),
@@ -698,12 +706,18 @@ impl Session {
             }
             name_in(&mut test.id);
             name_in(&mut test.message);
+            name_in(&mut test.why);
             test.gives.iter_mut().for_each(name_in);
         }
         let mut problems = events.problems;
         for problem in &mut problems {
             name_in(&mut problem.place);
             name_in(&mut problem.message);
+        }
+        let mut skipped_classes = events.skipped_classes;
+        for class in &mut skipped_classes {
+            name_in(&mut class.name);
+            name_in(&mut class.why);
         }
         let mut unfinished = events.unfinished;
         if let Some(id) = unfinished.as_mut().and_then(|test| test.id.as_mut()) {
@@ -719,6 +733,7 @@ impl Session {
             tests,
             unfinished,
             problems,
+            skipped_classes,
             loading: events.loading.into_iter().collect(),
             tokens: events.tokens.into_iter().collect(),
             outside: events.outside,

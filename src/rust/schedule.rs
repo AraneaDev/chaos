@@ -454,6 +454,7 @@ async fn audit<'a, P: Fn(Progress)>(
     let results = Results {
         tests_used: seen.known.len() + doc_tests.used,
         unreliable_tests: unreliable,
+        skips: seen.skips.clone(),
         no_test_loads_file: seen.reached().is_empty()
             && !doc_tests.has_reached
             && seen.left_out.is_empty()

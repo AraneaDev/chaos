@@ -9,6 +9,7 @@ use crate::rust::session::{End, JobEnd, Tests, memory_for};
 use crate::schedule::bounds::Halt;
 use crate::schedule::queue::drain;
 use crate::schedule::{Failure, reason};
+use crate::skips::{Skip, Skips};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -65,6 +66,7 @@ pub struct Seen {
     pub is_unfinished: bool,
     /// Why there can be only one lane, when the tests are the reason.
     pub one_lane: Option<&'static str>,
+    pub skips: Skips,
 }
 
 impl Seen {
@@ -146,7 +148,8 @@ pub struct Pass {
     pub passed: BTreeMap<usize, JobEnd>,
     /// Those that did not, with the signal that stopped them when that is why.
     pub failed: BTreeMap<usize, (JobEnd, Option<Signal>)>,
-    pub ignored: BTreeSet<usize>,
+    /// With the reason that `#[ignore]` gives.
+    pub ignored: BTreeMap<usize, String>,
     pub not_run: BTreeSet<usize>,
     pub still_running: Option<usize>,
     /// They were stopped for the memory of the machine.
@@ -187,7 +190,16 @@ pub async fn first_run<'a>(
             total: tests.len(),
         });
     }
+    let mut skips = Skips::default();
+    for &test in pass.passed.keys().chain(pass.failed.keys()) {
+        skips.add(tests[test].shown.clone(), None);
+    }
+    for (test, why) in pass.ignored {
+        // The same on every machine, unless `cfg_attr` puts it there, which nothing here tells.
+        skips.add(tests[test].shown.clone(), Some(Skip { why, always: true }));
+    }
     let mut seen = Seen {
+        skips,
         known: known(work, pass.passed),
         not_run: pass.not_run,
         still_running: pass.still_running,
@@ -293,7 +305,8 @@ async fn run_into(
             pass.passed.insert(test, ran.end);
         }
         Said::Ignored => {
-            pass.ignored.insert(test);
+            let why = ran.end.why_ignored(&tests[test].name).to_string();
+            pass.ignored.insert(test, why);
         }
         Said::Hangs => {
             pass.not_run.insert(test);

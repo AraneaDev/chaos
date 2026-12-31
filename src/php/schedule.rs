@@ -312,6 +312,7 @@ async fn audit<'a, P: Fn(Progress)>(
         no_test_loads_file: !seen.loaded && seen.knows_all(),
         still_running: seen.still_running,
         unreliable_tests: seen.unreliable.into_iter().collect(),
+        skips: seen.skips,
         partial: !checked || cut_short || has_left,
         has_other_reason: checked && !cut_short && has_left,
         workers: 1,

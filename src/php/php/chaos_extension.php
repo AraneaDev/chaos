@@ -161,6 +161,9 @@ final class ChaosExtension implements Extension, Tracer
 
     private bool $skipped = false;
 
+    /** Why it was skipped, as PHPUnit or the test says it. */
+    private string $why = '';
+
     /** The test never runs, because one that it needs has not passed. */
     private bool $blocked = false;
 
@@ -299,6 +302,12 @@ final class ChaosExtension implements Extension, Tracer
     private function suiteSkipped(TestSuite\Skipped $event): void
     {
         $this->close();
+        ChaosRuntime::event([
+            'event' => 'class_skipped',
+            'name' => $event->testSuite()->name(),
+            'tests' => $event->testSuite()->count(),
+            'why' => substr($event->message(), 0, self::LONGEST),
+        ]);
         if ($this->failsOn['skipped']) {
             $this->problem($event->testSuite()->name(), 'skipped: ' . $event->message());
         }
@@ -437,6 +446,7 @@ final class ChaosExtension implements Extension, Tracer
         $this->failed = false;
         $this->gives = [];
         $this->skipped = false;
+        $this->why = '';
         $this->blocked = false;
         $this->issues = [];
         $this->message = '';
@@ -469,6 +479,7 @@ final class ChaosExtension implements Extension, Tracer
             'event' => 'test_end',
             'passed' => $this->passed,
             'skipped' => $this->skipped,
+            'why' => $this->why,
             'blocked' => $this->blocked,
             'issues' => array_keys($this->issues),
             'message' => $this->message,
@@ -484,6 +495,7 @@ final class ChaosExtension implements Extension, Tracer
     {
         $this->open($test);
         $this->skipped = true;
+        $this->why = substr($message, 0, self::LONGEST);
         $this->has($kind, $message);
     }
 

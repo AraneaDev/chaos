@@ -307,6 +307,7 @@ mod tests {
                 id: id.to_string(),
                 passed: *passed,
                 skipped: false,
+                skip: None,
                 message: String::new(),
                 millis: 900,
                 reached: reached.clone(),

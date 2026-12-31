@@ -225,3 +225,11 @@ fn a_list_is_whole_or_an_error() {
         assert!(names(output).is_err(), "{output}");
     }
 }
+
+#[test]
+fn the_reason_of_an_ignored_test_is_read() {
+    let output = "running 3 tests\ntest a::t ... ignored, needs a, b\ntest a::u - should panic ... \
+                  ignored\ntest a::v ... ok\n";
+    let ignored: Vec<_> = ignored_in(output).collect();
+    assert_eq!(ignored, [("a::t", "needs a, b"), ("a::u", "")]);
+}

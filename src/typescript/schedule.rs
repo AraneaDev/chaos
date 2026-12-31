@@ -26,6 +26,7 @@ use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::{
     Failure, Progress, Results, Tally, reason, stopped_later_note, why_one_worker,
 };
+use crate::skips::Skips;
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use crate::typescript::session::{FirstRun, JobEnd, Plan, State, TestId};
@@ -246,6 +247,7 @@ async fn audit<'a, P: Fn(Progress)>(
         tests_used: usable.count(),
         files_used: seen.first.files.len(),
         unreliable_tests: seen.unreliable.clone(),
+        skips: skips(&seen.first),
         no_test_loads_file: !seen.loaded && !seen.is_incomplete,
         partial: !checked,
         workers: 1,
@@ -253,6 +255,17 @@ async fn audit<'a, P: Fn(Progress)>(
         notes_of_file: Vec::from_iter(stopped_later_note(&work.stops.lock().unwrap())),
         ..Results::default()
     }))
+}
+
+/// The tests of the files that use the audited file.
+fn skips(first: &FirstRun) -> Skips {
+    let mut skips = Skips::default();
+    for test in &first.tests {
+        if test.state != State::Skipped || test.skip.is_some() {
+            skips.add(test.id.to_string(), test.skip.clone());
+        }
+    }
+    skips
 }
 
 /// Everything that came by, also in tests that cannot be used.

@@ -24,6 +24,7 @@ pub mod sandbox;
 pub mod schedule;
 pub mod select;
 pub mod setup;
+pub mod skips;
 pub mod stack;
 pub mod switches;
 pub mod triage;

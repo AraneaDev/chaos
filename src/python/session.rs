@@ -11,6 +11,7 @@ use crate::process::{Signal, end_with_parent, keep_end, private_folder, put_file
 use crate::project::{Project, SetupError};
 use crate::python::instrument::Instrumented;
 use crate::sandbox::{JobFolders, Sandbox};
+use crate::skips::{Skip, SkippedGroup};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -107,6 +108,9 @@ pub struct TestResult {
     pub passed: bool,
     /// It was skipped or failed as expected. With another mutant active it may do neither.
     pub skipped: bool,
+    /// Why, when it did not run. `None` for an expected failure, which did.
+    #[serde(default)]
+    pub skip: Option<Skip>,
     /// The end of pytest's description of the failure, empty when it passed.
     pub message: String,
     pub millis: u64,
@@ -198,6 +202,7 @@ pub fn signal_of(status: &str) -> Option<Signal> {
 
 pub struct Session {
     tests: Vec<String>,
+    skipped_files: Vec<SkippedGroup>,
     known: HashSet<String>,
     /// `<runtime>/s-<n>`.
     folders: JobFolders,
@@ -326,8 +331,14 @@ impl Session {
         };
         // The connection is closed here in every case but the first, which is what makes
         // pytest stop itself and what it started.
-        let (main, tests) = match answer {
-            Some(Ok((main, Ok(Some(MainMessage::Ready(tests)))))) => (main, tests),
+        let (main, tests, skipped_files) = match answer {
+            Some(Ok((
+                main,
+                Ok(Some(MainMessage::Ready {
+                    tests,
+                    skipped_files,
+                })),
+            ))) => (main, tests, skipped_files),
             Some(Ok((main, Ok(Some(MainMessage::CollectError { text, places }))))) => {
                 pytest.clean_up(&stop).await;
                 drop(main);
@@ -381,6 +392,7 @@ impl Session {
         Ok(Session {
             known: tests.iter().cloned().collect(),
             tests,
+            skipped_files,
             folders,
             waiting: waiting.unwrap_or_default(),
             jobs,
@@ -392,6 +404,11 @@ impl Session {
     /// The ids of the collected tests, in pytest's order.
     pub fn tests(&self) -> &[String] {
         &self.tests
+    }
+
+    /// The files that skipped themselves while pytest collected.
+    pub fn skipped_files(&self) -> &[SkippedGroup] {
+        &self.skipped_files
     }
 
     /// The id of the pytest process.

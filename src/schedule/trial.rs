@@ -390,6 +390,7 @@ mod tests {
             id: id.to_string(),
             passed,
             skipped: false,
+            skip: None,
             message: String::new(),
             millis: 1,
             reached: reached.to_vec(),

@@ -215,7 +215,9 @@ function record(result) {
     const message = one.status === "failed" ? short(one.failureMessages.join("\n")) : "";
     const state = states[one.status] ?? "skipped";
     const reached = [...known.reached];
-    return { ...idOf(known), state, millis: Math.round(one.duration ?? 0), message, reached };
+    // jest has no way to give a reason.
+    const skip = state === "skipped" && one.status !== "todo" ? { always: true } : null;
+    return { ...idOf(known), state, skip, millis: Math.round(one.duration ?? 0), message, reached };
   });
   const tokens = [...(helper?.tokens ?? [])];
   return {

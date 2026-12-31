@@ -2,6 +2,7 @@
 
 use super::{Job, JobEnd, JobResult, TestResult, Unfinished, signal_of};
 use crate::limits::Process;
+use crate::skips::SkippedGroup;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -16,7 +17,11 @@ use tokio::task::JoinSet;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MainMessage {
-    Ready(Vec<String>),
+    Ready {
+        tests: Vec<String>,
+        /// Test files that skip themselves while they load. Their tests are not in `tests`.
+        skipped_files: Vec<SkippedGroup>,
+    },
     CollectError {
         text: String,
         places: Vec<String>,

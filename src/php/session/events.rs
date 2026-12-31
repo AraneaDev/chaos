@@ -20,11 +20,13 @@
 //! - `process` when PHPUnit starts a process of its own. That one writes `process_outside` when it
 //!   ends, once or twice, as `outside`.
 //! - `class` and `class_end` around the tests of a class, with the `millis` that were not of a test.
+//! - `class_skipped` for a class that skips itself before its first test. Its tests are not told.
 //! - `test` and `test_end` around a test. When PHPUnit runs a test in a process of its own, `child`
 //!   comes first, then what that process reaches, and only then these two.
 //! - `problem` for a failure that is not of a test, such as in `setUpBeforeClass`.
 
 use super::known::Dependencies;
+use crate::skips::SkippedGroup;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -70,6 +72,7 @@ enum Event {
     ClassEnd {
         millis: u64,
     },
+    ClassSkipped(SkippedGroup),
     Child,
     Test {
         id: String,
@@ -81,6 +84,8 @@ enum Event {
     TestEnd {
         passed: bool,
         skipped: bool,
+        #[serde(default)]
+        why: String,
         blocked: bool,
         issues: Vec<String>,
         message: String,
@@ -116,6 +121,8 @@ pub struct TestResult {
     /// It was skipped or marked as incomplete. That is a pass too, unless the settings say
     /// something else.
     pub skipped: bool,
+    /// Why, when it was.
+    pub why: String,
     /// It never ran, because a test that it needs has not passed or did not run. Then `skipped` is
     /// true as well, and `passed` says nothing about the test itself.
     pub blocked: bool,
@@ -181,6 +188,7 @@ pub(super) struct Events {
     pub tests: Vec<TestResult>,
     pub unfinished: Option<Unfinished>,
     pub problems: Vec<Problem>,
+    pub skipped_classes: Vec<SkippedGroup>,
     pub loading: BTreeSet<u32>,
     pub tokens: BTreeSet<String>,
     /// `None` as long as a process did not tell.
@@ -332,6 +340,7 @@ impl Reader {
                 });
             }
             Event::ClassEnd { millis } => self.end_class(millis),
+            Event::ClassSkipped(class) => events.skipped_classes.push(class),
             Event::Child => self.child = Some(Reach::default()),
             Event::Test {
                 id,
@@ -342,6 +351,7 @@ impl Reader {
             Event::TestEnd {
                 passed,
                 skipped,
+                why,
                 blocked,
                 issues,
                 message,
@@ -359,6 +369,7 @@ impl Reader {
                 test.only_gives &= !test.passed;
                 test.gives.extend(gives);
                 test.skipped = skipped;
+                test.why = why;
                 test.blocked = blocked;
                 test.issues = issues;
                 if test.message.is_empty() {
@@ -409,6 +420,7 @@ impl Reader {
                 file,
                 passed: true,
                 skipped: false,
+                why: String::new(),
                 blocked: false,
                 issues: Vec::new(),
                 message: String::new(),

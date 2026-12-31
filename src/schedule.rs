@@ -21,6 +21,7 @@ use crate::python::instrument::Instrumented;
 use crate::python::session::still_running;
 use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
+use crate::skips::Skips;
 use crate::switches::LeftOut;
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
@@ -80,6 +81,8 @@ pub struct Results {
     pub other_files_not_tried: usize,
     /// Tests that fail alone and pass together with the others, so they depend on those.
     pub unreliable_tests: Vec<String>,
+    /// The tests of the run without a change, with those that were skipped in it.
+    pub skips: Skips,
     pub no_test_loads_file: bool,
     /// The test that was running when there was no more time for the other test files.
     pub still_running: Option<String>,
@@ -353,6 +356,7 @@ async fn audit<P: Fn(Progress)>(
             files_left_out: env.ctx.selection.total(),
             other_files_not_tried: env.ctx.selection.rest.len(),
             unreliable_tests: Vec::new(),
+            skips: Skips::default(),
             no_test_loads_file: false,
             still_running: None,
             partial: !written.is_empty(),
@@ -437,6 +441,7 @@ async fn audit<P: Fn(Progress)>(
             .saturating_sub(seen.files_used + seen.files_skipped),
         other_files_not_tried: seen.files_skipped + rest.files_not_tried,
         unreliable_tests: seen.unreliable,
+        skips: seen.skips,
         no_test_loads_file,
         still_running: seen.still_running,
         partial,

@@ -11,6 +11,7 @@ fn test(project: &str, file: &str, name: &str, state: State, reached: &[u32]) ->
             task: "1_0".into(),
         },
         state,
+        skip: None,
         millis: 1,
         message: String::new(),
         reached: reached.to_vec(),

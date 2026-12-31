@@ -271,6 +271,7 @@ mod tests {
             file: PathBuf::from(format!("/t/{}.php", class_of(method))),
             passed: true,
             skipped: false,
+            why: String::new(),
             blocked: false,
             issues: Vec::new(),
             message: String::new(),

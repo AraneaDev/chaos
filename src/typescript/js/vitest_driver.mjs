@@ -242,9 +242,13 @@ function resultOf(module, project, { task, names, nth }) {
   const result = task.result;
   const states = { pass: "passed", fail: "failed", skip: "skipped", todo: "skipped" };
   const left = task.mode === "skip" || task.mode === "todo" ? "skipped" : "unfinished";
+  // One that skips itself is `pending` and can say why. vitest does not tell `skipIf` from `skip`.
+  const skip = { why: String(result?.note ?? ""), always: !result?.pending };
+  const isSkipped = (states[result?.state] ?? left) === "skipped" && task.mode !== "todo";
   return {
     id: { project: project.name, file: module.moduleId, names, nth, task: task.id },
     state: states[result?.state] ?? left,
+    skip: isSkipped ? skip : null,
     millis: Math.round(result?.duration ?? 0),
     message: result?.state === "fail" ? short(result.errors?.map((e) => e.message).join("\n")) : "",
   };

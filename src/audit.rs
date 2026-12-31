@@ -1036,6 +1036,9 @@ impl Job<'_> {
                 left_out.retain(|l| ids.contains(&l.id));
                 left_out.extend(carried.left_out);
                 let mut notes_of_file = std::mem::take(&mut results.notes_of_file);
+                // A check of a run gives no score.
+                let is_scored = reuse != Reuse::Never;
+                notes_of_file.extend(results.skips.note(&results.outcomes, is_scored));
                 notes.extend(notes_of_file.iter().cloned());
                 results.outcomes.extend(carried.outcomes);
                 let before = notes.len();

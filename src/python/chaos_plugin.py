@@ -37,6 +37,8 @@ _MESSAGE_LIMIT = 4000
 _COLLECT_ERROR_LIMIT = 64 * 1024
 
 _collect_errors = []
+# Test files that skip themselves while they load, so that pytest never sees their tests.
+_skipped_files = []
 
 
 class _Connection:
@@ -415,6 +417,15 @@ def pytest_cmdline_main(config):
 def pytest_collectreport(report):
     if report.failed:
         _collect_errors.append((_clean(report.nodeid), report.longreprtext))
+    elif report.skipped and report.nodeid:
+        _skipped_files.append({"name": _clean(report.nodeid), "why": _why_skipped(report)})
+
+
+def _why_skipped(report):
+    """The reason, without the word that pytest puts before it."""
+    place = report.longrepr
+    text = place[2] if isinstance(place, tuple) and len(place) == 3 else report.longreprtext
+    return _clean(str(text).removeprefix("Skipped: "))[:_MESSAGE_LIMIT]
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -473,7 +484,7 @@ def _serve(session):
         with contextlib.suppress(Exception):
             path = os.path.join(_SESSION, "modules.json")
             chaos_warm.save(path, chaos_imports.in_project)
-    _connection.send({"ready": list(items)})
+    _connection.send({"ready": {"tests": list(items), "skipped_files": _skipped_files}})
     while True:
         ready = {file for file, _ in poll.poll()}
         if woken in ready:
@@ -728,6 +739,8 @@ class _Run:
     asked_by_fixture = {}
     failed = False
     skipped = False
+    # Why, when the test did not run. An expected failure is no such test.
+    skip = None
     message = ""
     reached = set()
 
@@ -782,6 +795,7 @@ def _run_job(session, items, job, report, chaos):
 
 def _run_test(session, item, following):
     _Run.failed = _Run.skipped = False
+    _Run.skip = None
     _Run.message = ""
     _Run.reached = chaos_runtime.start_test()
     began = time.perf_counter()
@@ -798,10 +812,21 @@ def _run_test(session, item, following):
         "id": _clean(item.nodeid),
         "passed": not _Run.failed,
         "skipped": _Run.skipped and not _Run.failed,
+        "skip": _skip_of(item) if not _Run.failed else None,
         "message": _Run.message[-_MESSAGE_LIMIT:],
         "millis": millis,
         "reached": sorted(reached),
     }
+
+
+def _skip_of(item):
+    if _Run.skip is None:
+        return None
+    why, is_expected = _Run.skip
+    # `skipif` looks at the machine, and so does a test that skips itself. `skip` does not, and
+    # neither does `xfail(run=False)`.
+    always = is_expected or item.get_closest_marker("skip") is not None
+    return {"why": why, "always": always}
 
 
 def _tear_down_all(session):
@@ -820,6 +845,12 @@ def pytest_runtest_logreport(report):
     elif report.skipped:
         # Expected failures are reported as skipped too.
         _Run.skipped = True
+        expected = getattr(report, "wasxfail", None)
+        if expected is None:
+            _Run.skip = _why_skipped(report), False
+        elif "[NOTRUN]" in expected:
+            why = expected.partition("[NOTRUN]")[2].strip()
+            _Run.skip = _clean(why)[:_MESSAGE_LIMIT], True
 
 
 @pytest.hookimpl(wrapper=True)

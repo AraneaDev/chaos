@@ -1,5 +1,6 @@
 //! What a run of tests gives, and which tests decide about a mutant.
 
+use crate::skips::Skip;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -67,6 +68,9 @@ pub enum State {
 pub struct TestResult {
     pub id: TestId,
     pub state: State,
+    /// Why, when it was skipped. `None` for one that is only marked as todo: there is no test yet.
+    #[serde(default)]
+    pub skip: Option<Skip>,
     pub millis: u64,
     /// What vitest says about the failure, else empty.
     pub message: String,
@@ -486,6 +490,7 @@ mod tests {
                 task: name.into(),
             },
             state,
+            skip: None,
             millis: 1,
             message: String::new(),
             reached: reached.to_vec(),
