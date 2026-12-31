@@ -1,7 +1,7 @@
 use super::super::connect::Setup;
 use super::super::data::{Detail, Listing};
 use super::super::job::{Ended, News, Worst};
-use super::super::look::{Depth, Mode};
+use super::super::look::{Depth, Look, Mode};
 use super::super::samples::{
     LOOK, detail, listing, press, state, with_files, with_open, with_settings,
 };
@@ -573,6 +573,97 @@ fn setup_is_on_the_screen() {
         same_as_saved(&format!("connect-{name}"), &state, SIZES[1]);
     }
     same_as_saved("connect-asks", &connecting()[1], SIZES[0]);
+}
+
+/// How far two colours are apart, as WCAG counts it: 1 is the same, 21 is black on white.
+fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let light = |(r, g, b): (u8, u8, u8)| {
+        let part = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            match value <= 0.03928 {
+                true => value / 12.92,
+                false => ((value + 0.055) / 1.055).powf(2.4),
+            }
+        };
+        0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+    };
+    let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+    a.max(b) / a.min(b)
+}
+
+/// Each screen says the same in every look. What differs is only how it is said.
+#[test]
+fn every_screen_can_be_read_in_every_look() {
+    let words = |buffer: &Buffer| {
+        let rows = rows(buffer).join(" ");
+        let words = rows.split(|c: char| !c.is_alphanumeric());
+        words
+            .filter(|word| !word.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    for mut state in states() {
+        let is_open = state.open.is_some();
+        for size in SIZES {
+            state.look = LOOK;
+            let as_usual = words(&drawn(&state, size));
+            for mode in [Mode::Dark, Mode::Light] {
+                for depth in [Depth::Full, Depth::Indexed, Depth::Basic, Depth::None] {
+                    for ascii in [false, true] {
+                        state.look = Look { mode, depth, ascii };
+                        let buffer = drawn(&state, size);
+                        let what = format!("{:?} {size:?} open: {is_open}", state.look);
+                        if ascii {
+                            let all = rows(&buffer).join("\n");
+                            assert!(all.is_ascii(), "{what}:\n{all}");
+                        } else {
+                            assert_eq!(words(&buffer), as_usual, "{what}");
+                        }
+                        for cell in &buffer.content {
+                            is_fit(cell, state.look, &what);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_fit(cell: &ratatui::buffer::Cell, look: Look, what: &str) {
+    use ratatui::style::Color;
+    for colour in [cell.fg, cell.bg] {
+        // The kit has no light set of 256 colours, so those terminals get the 16.
+        let depth = match (look.depth, look.mode) {
+            (Depth::Indexed, Mode::Light) => Depth::Basic,
+            (depth, _) => depth,
+        };
+        let is_right = match (depth, colour) {
+            (_, Color::Reset) => true,
+            (Depth::Full, Color::Rgb(..)) => true,
+            (Depth::Indexed, Color::Indexed(_)) => true,
+            (Depth::Basic, Color::Indexed(at)) => at < 16,
+            (Depth::Basic, Color::Rgb(..)) => false,
+            (Depth::Basic, _) => true,
+            _ => false,
+        };
+        assert!(is_right, "{colour:?} in {what}");
+    }
+    let is_word = cell.symbol().chars().all(char::is_alphanumeric);
+    if let (Depth::Full, true, Color::Rgb(r, g, b)) = (look.depth, is_word, cell.fg) {
+        let ground = match (cell.bg, look.mode) {
+            (Color::Rgb(r, g, b), _) => (r, g, b),
+            // The ground of the terminal itself.
+            (_, Mode::Dark) => (20, 20, 20),
+            (_, Mode::Light) => (250, 250, 250),
+        };
+        let apart = contrast((r, g, b), ground);
+        assert!(
+            apart >= 3.0,
+            "{:?} on {ground:?} is {apart:.1}, {} in {what}",
+            cell.fg,
+            cell.symbol()
+        );
+    }
 }
 
 #[test]

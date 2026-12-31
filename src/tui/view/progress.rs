@@ -136,15 +136,26 @@ fn below(state: &State, job: &Job, c: &mut Canvas) {
         title,
         &lines,
         job.row,
+        false,
     );
 }
 
-/// A panel with a title and lines, at most as high as `area`.
-fn text(c: &mut Canvas, area: Rect, title: &'static str, lines: &[Shown], moved: usize) {
+/// A panel with a title and lines, as high as `area` or only as high as it needs.
+fn text(
+    c: &mut Canvas,
+    area: Rect,
+    title: &'static str,
+    lines: &[Shown],
+    moved: usize,
+    is_full: bool,
+) {
     let (x, end) = (area.x + 2, area.right() - 2);
     let lines = lines.iter().flat_map(|line| line.wrap((end - x).min(100)));
     let lines: Vec<Shown> = lines.collect();
-    let height = area.height.min(lines.len() as u16 + 4);
+    let height = match is_full {
+        true => area.height,
+        false => area.height.min(lines.len() as u16 + 4),
+    };
     let area = Rect::new(area.x, area.y, area.width, height);
     c.panel(area, Ground::Panel, None);
     c.put(x, area.y + 1, end, title, TITLE);
@@ -237,9 +248,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
         let left = width * 5 / 8;
         worst(job, c, Rect::new(0, below.y, left - 1, height));
         let right = Rect::new(left, below.y, width - left, height);
-        // As high as the one beside it.
-        c.panel(right, Ground::Panel, None);
-        text(c, right, title, &about, 0);
+        text(c, right, title, &about, 0, true);
         below.y - 1
     } else {
         let has_news = !matches!(title, "YOU CAN GO ON" | "GO ON");
