@@ -92,6 +92,10 @@ const RAISES_HINT: &str =
 fn typescript_hint(mutant: &Mutant) -> Option<&'static str> {
     let (original, replacement) = (mutant.original.as_str(), mutant.replacement.as_str());
     Some(match mutant.mutator {
+        // In a `switch` inside a loop this only leaves the `switch`, and the change does not tell.
+        Mutator::Branch if original == "continue" => {
+            "No test notices when this `continue` is a `break`."
+        }
         Mutator::Condition if replacement == "true" => {
             "No test notices when this condition is always true."
         }
@@ -2441,7 +2445,7 @@ Survived, worst first (10 of 10 places):
 
     #[test]
     fn hints_for_typescript_speak_its_language() {
-        let source = "const f = (a: boolean, b: string[]) => {\n  if (!a && b.some((x) => x)) g();\n  return a ? [] : true;\n};\n";
+        let source = "const f = (a: boolean, b: string[]) => {\n  if (!a && b.some((x) => x)) g();\n  out: for (const c of b) {\n    switch (c) { case g(): continue; case c: continue out; }\n    break out;\n  }\n  return a ? [] : true;\n};\n";
         let file = Path::new("x.ts");
         let found =
             crate::typescript::find::find_mutants(source, file, &FindOptions::default()).unwrap();
@@ -2461,6 +2465,10 @@ Survived, worst first (10 of 10 places):
         assert!(hint("!a", "a").contains("`!` is left out"));
         assert!(hint("true", "false").contains("true or false"));
         assert!(hint("[]", "[\"Changed the item\"]").contains("something is in"));
+        // This `break` leaves the `switch`, and not the loop.
+        assert!(hint("continue", "break").contains("this `continue` is a `break`"));
+        assert!(hint("continue out", "break out").contains("this loop stops"));
+        assert!(hint("break out", "continue out").contains("this loop goes on"));
         for mutant in &found.mutants {
             let hint = hint_in(mutant, Language::TypeScript);
             for word in ["True", "False", "`not`", "dict", "and, or"] {
