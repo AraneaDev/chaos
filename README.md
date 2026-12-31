@@ -536,6 +536,8 @@ How the tests for a file are found: the first run takes the test files whose imp
 
 Changes are tested one at a time, whatever `workers` says. A change is caught as soon as one test fails. It survives only when every test passes of each file that has reached it.
 
+With vitest and Node 22.10 or later, Chaos keeps what Node compiles of vitest and of your packages in its own temporary folder until the audit is over. You set nothing for this. When you have set such a folder yourself, or turned it off, Chaos leaves that alone. It also does not do this when a source file of the project has the text `CompileCache` or `COMPILE_CACHE`, because that code would find the cache on already. The same goes when a folder of the project other than `node_modules` has a link to a folder outside the project, or when there are too many files to look through quickly. Packages from elsewhere in `node_modules` are not looked at. A test of one that uses `module.getCompileCacheDir()` or `module.enableCompileCache()` in the process of the tests can see the folder of Chaos.
+
 A test can start a program or a worker thread that loads the changed file itself. It learns from the environment which change is switched on. In these cases Chaos does not notice what happens there, so a change can look as if no test notices or reaches it:
 
 - The test gives the program an environment of its own without `CHAOS_MUTANT` (so `env: {}`, and not `{ ...process.env, .. }`). It then runs the original code.
@@ -771,6 +773,8 @@ This is about Stryker 10.2 with its default settings, as its code and the descri
 | Time for one change | 3 times the usual time and 2 seconds, or 1.5 times and 5 seconds when that is longer | 1.5 times the usual time and 5 seconds, and what Stryker itself needs on top |
 | Types | Not checked | Checked when you add a checker plugin |
 | Switching changes off | By kind, with `mutations_off` | Also by line, with a `// Stryker disable` comment |
+
+I ran both tools on five files of two projects of mine that use vitest, each file with its own test file, and both tools with one worker. Chaos tested 915 changes in 453 seconds and Stryker 542 in 176, with the first run counted in. That is about 0.5 seconds for each change with Chaos and 0.32 with Stryker. The machine did other work too, and more of it while Chaos ran, so the real difference is probably smaller. Stryker can also use more workers, and Chaos always tests one change at a time.
 
 ### The interpreter
 
