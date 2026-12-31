@@ -1,9 +1,11 @@
 //! Draws the state. The same state and size always give the same cells.
 
 mod code;
+mod dialogs;
 mod file;
 mod files;
 mod help;
+mod progress;
 
 use super::canvas::{ACCENT, BOLD, Canvas, Ink, KEY, QUIET, TEXT, TITLE, WRONG};
 use super::kit::colours::marks;
@@ -30,11 +32,14 @@ fn screen(state: &State, c: &mut Canvas) {
         return too_small(c);
     }
     let hints: &[Hint] = match &state.open {
+        _ if state.shows_job => progress::draw(state, c),
         Some(view) => {
             file::draw(state, view, c);
             &[
                 ("↑↓", "move"),
                 ("esc", "back"),
+                ("a", "audit"),
+                ("v", "verify"),
                 ("tab", "next panel"),
                 ("r", "read again"),
             ]
@@ -46,6 +51,8 @@ fn screen(state: &State, c: &mut Canvas) {
                 false => &[
                     ("↑↓", "move"),
                     ("enter", "open"),
+                    ("a", "audit"),
+                    ("v", "verify"),
                     ("/", "search"),
                     ("tab", "folders"),
                 ],
@@ -63,6 +70,10 @@ fn screen(state: &State, c: &mut Canvas) {
             wrong_if(said.is_wrong),
         );
     }
+    if let Some(dialog) = &state.dialog {
+        let hints = dialogs::draw(dialog, c);
+        keys(c, &[], hints);
+    }
     if let Some(scrolled) = state.help {
         help::draw(c, scrolled);
         keys(c, &[], &[("↑↓", "move"), ("esc", "close")]);
@@ -78,6 +89,17 @@ fn too_small(c: &mut Canvas) {
     for (y, line) in text.wrap(area.width).into_iter().enumerate() {
         c.put(0, y as u16, area.width, line, TEXT);
     }
+}
+
+/// What runs, for the first row of the other screens.
+fn job_fact(state: &State) -> Option<(Shown, Ink)> {
+    let job = state.job.as_ref().filter(|job| job.is_busy())?;
+    let text = match &job.phase {
+        super::job::Phase::Stopping => "stopping".to_string(),
+        _ if job.total == 0 => "audit starts".to_string(),
+        _ => format!("testing {}/{}", job.done, job.total),
+    };
+    Some((super::text::shown(format!("{text} (p)")), ACCENT))
 }
 
 /// The first row: the name of the app and where you are, and at the right what is true for all.

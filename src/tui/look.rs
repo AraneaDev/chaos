@@ -40,6 +40,7 @@ pub enum Ground {
     Panel,
     Selected,
     Raised,
+    #[allow(dead_code)]
     Sunken,
     Stripe,
     Added,

@@ -21,16 +21,16 @@
   web/table        1     src/Stock/Level.php                  ●  90 ━━━━━━━━━━         3            0      33       3d
   web/table/ve…/on 1
 
-                         WORST PLACE        line 23 · boundary · Discount.discount()    THIS FILE           run 4f2a02
+                         WORST PLACE       line 23 · boundary · Discount.discount()     THIS FILE           run 4f2a02
 
-                         21       public function discount(int $age, float $sum): f…    caught                      34
+                         21       public function discount(int $age, float $sum): …     caught                      34
                          22       {                                                     survived                     6
                          23 -         if ($age > 65) {                                  not reached by any test      3
                             +         if ($age >= 65) {                                 ignored                      1
                          24               return $sum * 0.9;
                          25           }                                                 Add a test, then press v to
-                         26                                                             verify only what was missed.
-
+                                                                                        verify only what was missed.
                          No test notices what happens exactly on this limit.
 
-↑↓ move   enter open   / search   tab folders                                                            ? help   q quit
+
+↑↓ move   enter open   a audit   v verify   / search   tab folders                                       ? help   q quit

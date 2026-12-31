@@ -5,6 +5,7 @@
 mod canvas;
 mod data;
 mod input;
+mod job;
 mod kit;
 mod look;
 #[cfg(test)]
@@ -57,21 +58,26 @@ pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
     let look = Look::of(asked, |name| std::env::var(name).ok());
     let mut state = State::new(look, shown(name.to_string_lossy()), now());
     let (send, events) = mpsc::channel();
-    let mut guard = match Guard::new() {
-        Ok(guard) => guard,
-        Err(error) => return fail(&format!("cannot use this terminal: {error}")),
-    };
     let work = match Work::start(folder, user, send) {
         Ok(work) => work,
+        Err(error) => return fail(&error),
+    };
+    let mut guard = match Guard::new() {
+        Ok(guard) => guard,
         Err(error) => {
-            drop(guard);
-            return fail(&error);
+            work.finish();
+            return fail(&format!("cannot use this terminal: {error}"));
         }
     };
     let code = turn(&mut guard, &mut state, &work, &events);
-    // The copies of the project are gone when this returns.
-    work.finish();
-    drop(guard);
+    if code.is_err() {
+        // Nobody can see the screen any more, and what runs has to end.
+        drop(guard);
+        work.finish();
+    } else {
+        work.finish();
+        drop(guard);
+    }
     match code {
         Ok(code) => ExitCode::from(code),
         Err(error) => fail(&format!("cannot use this terminal any more: {error}")),

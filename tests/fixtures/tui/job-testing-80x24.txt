@@ -1,0 +1,24 @@
+乱 chaos   ▸ audit of src/Cart/Coupon.php                      running for 1m 0s
+
+▌
+▌ TESTING CHANGES                                                     29 of 48
+▌
+▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+▌
+▌ Each change is put in the copy, and the tests that reach it…  about 39s left
+▌
+
+
+  YOU CAN GO ON
+
+  Press esc to look at other files. The audit goes on, and the first row shows
+  how far it is.
+  Your own files are not touched: all of this happens in a copy.
+
+
+
+
+
+
+
+esc back, it goes on   x stop                                    ? help   q quit

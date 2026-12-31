@@ -86,6 +86,20 @@ impl<'a> Canvas<'a> {
         self.put(end.saturating_sub(text.width()), y, end, text, ink);
     }
 
+    /// The name of a file, with its folder less bright.
+    pub fn path(&mut self, x: u16, y: u16, end: u16, path: &Shown, is_selected: bool) {
+        let path = path.cut_path(end.saturating_sub(x));
+        let (folder, name) = match path.as_str().rfind('/') {
+            Some(at) => path.as_str().split_at(at + 1),
+            None => ("", path.as_str()),
+        };
+        let parts = [
+            (shown(folder), quiet(is_selected)),
+            (shown(name), bold_if(is_selected)),
+        ];
+        self.parts(x, y, end, &parts);
+    }
+
     pub fn number(&mut self, y: u16, end: u16, number: usize, ink: Ink) {
         self.right(0, y, end, shown(number.to_string()), ink);
     }
@@ -114,6 +128,8 @@ impl<'a> Canvas<'a> {
 
     /// Where the cursor of a list is: a ground and a mark at the edge.
     pub fn select(&mut self, area: Rect, has_focus: bool) {
+        // It can lie on the edge of a panel.
+        self.clear(Rect::new(area.x, area.y, 1, 1));
         self.fill(area, Ground::Selected);
         let ink = if has_focus { ACCENT } else { QUIET };
         self.put(area.x, area.y, area.right(), "▌", ink);

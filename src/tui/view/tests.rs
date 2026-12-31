@@ -1,4 +1,5 @@
 use super::super::data::{Detail, Kind, Listing};
+use super::super::job::Ended;
 use super::super::look::{Depth, Mode};
 use super::super::samples::{LOOK, detail, listing, press, state, with_files, with_open};
 use super::super::state::Event;
@@ -57,7 +58,7 @@ fn the_help_shows_every_key() {
     state.help = Some(usize::MAX);
     let last = rows(&drawn(&state, (60, 16)));
     assert!(
-        last.iter().any(|row| row.contains("undo what is not")),
+        last.iter().any(|row| row.contains("stop what runs")),
         "{last:#?}"
     );
 }
@@ -148,6 +149,7 @@ fn states() -> Vec<State> {
     for name in ["src/index.php", "src/Mail/Send.php"] {
         all.push(with_open(name));
     }
+    all.extend(jobs());
     // Names and code that are long, wide, empty or dangerous.
     let mut odd = with_files();
     let mut other = listing();
@@ -201,8 +203,9 @@ fn nothing_leaves_its_place_at_any_size() {
                         assert!(!cell.symbol().chars().any(char::is_control));
                     }
                     let last = &rows(&buffer)[usize::from(height) - 1];
+                    // A question has only its own keys.
                     assert!(
-                        last.ends_with("? help   q quit"),
+                        last.ends_with("? help   q quit") || state.dialog.is_some(),
                         "{width}x{height}: {last}"
                     );
                 }
@@ -259,4 +262,54 @@ fn few_colours_and_plain_characters_still_tell_everything() {
     state.look.mode = Mode::Light;
     assert_ne!(dark.content[0].fg, drawn(&state, SIZES[0]).content[0].fg);
     let _ = Kind::Note;
+}
+
+/// A job in each of its states.
+fn jobs() -> Vec<State> {
+    let start = || {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char('a'));
+        state
+    };
+    let mut testing = start();
+    testing.update(Event::Progress { done: 1, total: 48 });
+    testing.tick(testing.now + 60);
+    testing.update(Event::Progress {
+        done: 29,
+        total: 48,
+    });
+    let mut asking = start();
+    press(&mut asking, KeyCode::Char('q'));
+    let mut leaving = start();
+    leaving.update(Event::Progress {
+        done: 29,
+        total: 48,
+    });
+    leaving.update(Event::Leave);
+    let mut stopped = start();
+    stopped.update(Event::Ended(Ended::Stopped));
+    let mut failed = start();
+    let why = "These tests fail without any change to the code: tests/CartTest.php::testTotal";
+    failed.update(Event::Ended(Ended::Failed(vec![
+        why.into(),
+        "Fix them first.".into(),
+    ])));
+    vec![start(), testing, asking, leaving, stopped, failed]
+}
+
+#[test]
+fn a_job_shows_how_far_it_is_and_how_it_ended() {
+    let names = [
+        "starting", "testing", "quit", "leaving", "stopped", "failed",
+    ];
+    for (name, state) in names.into_iter().zip(jobs()) {
+        same_as_saved(&format!("job-{name}"), &state, SIZES[1]);
+    }
+    let mut state = jobs().remove(1);
+    same_as_saved("job-testing", &state, SIZES[0]);
+    // The other screens go on, and show how far it is.
+    press(&mut state, KeyCode::Esc);
+    for size in SIZES {
+        assert!(rows(&drawn(&state, size))[0].contains("testing 29/48 (p)"));
+    }
 }

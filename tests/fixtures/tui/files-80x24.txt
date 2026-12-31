@@ -21,4 +21,4 @@
 
   No test notices what happens exactly on this limit.
 
-↑↓ move   enter open   / search   tab folders                    ? help   q quit
+↑↓ move   enter open   a audit   v verify   / search             ? help   q quit

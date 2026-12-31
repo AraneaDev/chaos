@@ -157,6 +157,7 @@ pub fn row(name: &str, known: Option<Known>) -> Row {
         known,
         is_older: false,
         off: None,
+        is_bare: false,
     }
 }
 

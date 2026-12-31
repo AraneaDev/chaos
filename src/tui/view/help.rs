@@ -12,7 +12,7 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("pgup pgdn", "one page"),
             ("home end", "first and last"),
             ("tab", "next part of the screen"),
-            ("enter", "open, or change"),
+            ("enter", "open"),
             ("esc", "back, or close"),
             ("/", "search"),
         ],
@@ -20,8 +20,6 @@ const LEFT: &[(&str, &[Hint])] = &[
     (
         "APP",
         &[
-            ("s", "settings"),
-            ("m", "connect to Claude and others"),
             ("p", "progress of the audit"),
             ("r", "read the results again"),
             ("t", "dark or light"),
@@ -33,34 +31,14 @@ const LEFT: &[(&str, &[Hint])] = &[
     ),
 ];
 
-const RIGHT: &[(&str, &[Hint])] = &[
-    (
-        "TEST",
-        &[
-            ("a", "audit this file"),
-            ("A", "audit all files in the list"),
-            ("o", "audit with options"),
-            ("v", "verify what was missed"),
-            ("x", "stop what runs"),
-        ],
-    ),
-    (
-        "IGNORE",
-        &[
-            ("i", "ignore this change, with a reason"),
-            ("u", "bring it back"),
-            ("space", "choose more than one"),
-        ],
-    ),
-    (
-        "SETTINGS",
-        &[
-            ("d", "back to the default"),
-            ("w", "write the file"),
-            ("z", "undo what is not written"),
-        ],
-    ),
-];
+const RIGHT: &[(&str, &[Hint])] = &[(
+    "TEST",
+    &[
+        ("a", "audit this file"),
+        ("v", "verify what was missed"),
+        ("x", "stop what runs"),
+    ],
+)];
 
 const LAST: &str = "With an audit running, q asks first. ctrl+c stops it, cleans up and quits.";
 

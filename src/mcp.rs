@@ -478,7 +478,7 @@ fn run_owning_turn<T: Send + 'static>(
     })
 }
 
-fn panic_message(error: tokio::task::JoinError) -> String {
+pub(crate) fn panic_message(error: tokio::task::JoinError) -> String {
     if !error.is_panic() {
         return error.to_string();
     }

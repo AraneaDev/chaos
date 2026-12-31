@@ -1,0 +1,24 @@
+乱 chaos   ▸ audit of src/Cart/Coupon.php                         running for 0s
+
+▌
+▌ STARTING
+▌
+▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+▌
+▌ Copie ▌
+▌       ▌  STOP THE AUDIT AND QUIT?
+        ▌
+        ▌  An audit is running. Nothing of it is saved when it stops
+  YOU C ▌  now.
+        ▌  Files that were done before keep their result.
+  Press ▌                                                                shows
+  how f ▌  y  yes     n  no
+  Your  ▌
+
+
+
+
+
+
+
+y yes   n no

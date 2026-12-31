@@ -9,25 +9,24 @@
 
 
 
+
                                                       ▌
                                                       ▌  KEYS                                                          the same on every screen
                                                       ▌
                                                       ▌  MOVE                                       TEST
                                                       ▌  ↑ ↓  j k   one row                         a          audit this file
-                                                      ▌  pgup pgdn  one page                        A          audit all files in the list
-                                                      ▌  home end   first and last                  o          audit with options
-                                                      ▌  tab        next part of the screen         v          verify what was missed
-                                                      ▌  enter      open, or change                 x          stop what runs
+                                                      ▌  pgup pgdn  one page                        v          verify what was missed
+                                                      ▌  home end   first and last                  x          stop what runs
+                                                      ▌  tab        next part of the screen
+                                                      ▌  enter      open
                                                       ▌  esc        back, or close
-                                                      ▌  /          search                          IGNORE
-                                                      ▌                                             i          ignore this change, with a rea…
-                                                      ▌  APP                                        u          bring it back
-                                                      ▌  s          settings                        space      choose more than one
-                                                      ▌  m          connect to Claude and others
-                                                      ▌  p          progress of the audit           SETTINGS
-                                                      ▌  r          read the results again          d          back to the default
-                                                      ▌  t          dark or light                   w          write the file
-                                                      ▌  ?          this help                       z          undo what is not written
+                                                      ▌  /          search
+                                                      ▌
+                                                      ▌  APP
+                                                      ▌  p          progress of the audit
+                                                      ▌  r          read the results again
+                                                      ▌  t          dark or light
+                                                      ▌  ?          this help
                                                       ▌  q          quit
                                                       ▌  ctrl+c     quit at once
                                                       ▌  ctrl+z     back to the shell for now
@@ -35,6 +34,7 @@
                                                       ▌  With an audit running, q asks first. ctrl+c stops it, cleans up and quits.
                                                       ▌
                                                       ▌
+
 
 
 

@@ -2,9 +2,16 @@
 //! on Linux the tests end with the thread that started them.
 
 use super::data::{Listing, read_detail, read_listing};
+use super::job::{Ended, Wishes};
 use super::state::Event;
+use super::text::{Shown, shown};
+use crate::audit::{AuditError, AuditRequest, audit};
 use crate::config::UserSettings;
+use crate::mcp::panic_message;
+use crate::report::Report;
 use crate::runs::{self, RunId};
+use crate::schedule::{Failure, Progress};
+use crate::verify::verify;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -20,6 +27,10 @@ pub enum Order {
     /// The files of the folder with their newest runs.
     Read,
     Open(RunId),
+    Audit(PathBuf, Wishes),
+    Verify(RunId),
+    /// The job, which cleans up before it says that it has ended.
+    Stop,
 }
 
 pub struct Work {
@@ -39,6 +50,49 @@ struct Shop {
     end: CancellationToken,
 }
 
+type OnProgress = Box<dyn Fn(Progress) + Send + Sync>;
+
+/// The job of this moment, or the last one.
+struct Running {
+    stop: CancellationToken,
+    end: tokio::task::JoinHandle<()>,
+}
+
+/// An error that says no more than that it was stopped, as was asked.
+fn is_only_stopped(error: &AuditError) -> bool {
+    match error {
+        AuditError::Failed(Failure::Cancelled) => true,
+        AuditError::Noted { error, .. } => is_only_stopped(error),
+        _ => false,
+    }
+}
+
+fn lines(text: &str) -> Vec<Shown> {
+    text.lines().map(shown).collect()
+}
+
+fn audited(report: &Report) -> Ended {
+    let mut says = match report.score {
+        _ if report.mutants == 0 => "There is nothing in this file to change.".to_string(),
+        None => "Audited, but nothing has a result. The notes say why.".to_string(),
+        Some(score) => format!(
+            "Audited: score {score}, {} survived, {} not reached by any test.",
+            report.survived, report.not_reached
+        ),
+    };
+    if report.stopped_at_time_limit {
+        says += " The time was up before all were tested.";
+    }
+    if let Some(folder) = &report.sandbox_left_behind {
+        says =
+            format!("The copy could not be deleted and is still at {folder}. Delete it by hand.");
+    }
+    Ended::Audited {
+        run: report.run.as_ref().and_then(|run| run.parse().ok()),
+        says: shown(says),
+    }
+}
+
 impl Work {
     pub fn start(
         folder: PathBuf,
@@ -56,14 +110,17 @@ impl Work {
             events,
             end: CancellationToken::new(),
         };
+        let (ready, is_ready) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("work".into())
             .spawn(move || {
-                runtime.block_on(shop.run(inbox));
+                runtime.block_on(shop.run(inbox, ready));
                 // Reading that still goes on must not hold up the end.
                 runtime.shutdown_background();
             })
             .map_err(|error| format!("cannot start the work: {error}"))?;
+        // From here on a signal ends the app in order, so only now it can take the terminal.
+        let _ = is_ready.recv();
         Ok(Work { orders, thread })
     }
 
@@ -81,8 +138,10 @@ impl Work {
 
 impl Shop {
     /// Until the screen drops its end.
-    async fn run(self, mut inbox: UnboundedReceiver<Order>) {
+    async fn run(self, mut inbox: UnboundedReceiver<Order>, ready: Sender<()>) {
         self.listen();
+        drop(ready);
+        let mut job: Option<Running> = None;
         let mut look = tokio::time::interval(LOOK_EVERY);
         let mut seen = runs::changed_at();
         loop {
@@ -98,6 +157,34 @@ impl Shop {
             };
             match order {
                 None => break,
+                Some(Order::Stop) => {
+                    if let Some(job) = &job {
+                        job.stop.cancel();
+                    }
+                }
+                Some(Order::Audit(file, wishes)) => {
+                    let request = AuditRequest {
+                        file,
+                        lines: None,
+                        diff_base: wishes.diff_base,
+                        strings: wishes.strings,
+                        // The list of the app has them all.
+                        max_survivors: None,
+                        time_limit: wishes.time_limit.map(Duration::from_secs),
+                        fresh: wishes.fresh,
+                    };
+                    self.work(&mut job, |user, stop, progress| async move {
+                        audit(request, &user, stop, progress)
+                            .await
+                            .map(|report| audited(&report))
+                    });
+                }
+                Some(Order::Verify(run)) => {
+                    self.work(&mut job, |user, stop, progress| async move {
+                        let report = verify(&run, None, &user, stop, progress).await?;
+                        Ok(Ended::Verified(Box::new(report)))
+                    })
+                }
                 Some(Order::Read) => {
                     let (folder, end) = (self.folder.clone(), self.end.clone());
                     let lost = Listing {
@@ -118,6 +205,48 @@ impl Shop {
             }
         }
         self.end.cancel();
+        // The tests stop and the copy goes before the app does.
+        if let Some(job) = job {
+            job.stop.cancel();
+            let _ = job.end.await;
+        }
+    }
+
+    /// Starts a job. It runs in a task of its own, so a panic ends the job and not the app. There
+    /// is one at a time: the screen does not ask for a second one, and here it would wait.
+    fn work<F>(
+        &self,
+        job: &mut Option<Running>,
+        start: impl FnOnce(Arc<UserSettings>, CancellationToken, OnProgress) -> F,
+    ) where
+        F: Future<Output = Result<Ended, AuditError>> + Send + 'static,
+    {
+        let stop = CancellationToken::new();
+        let events = self.events.clone();
+        let progress: OnProgress = Box::new(move |Progress { done, total }| {
+            let _ = events.send(Event::Progress { done, total });
+        });
+        let task = start(Arc::clone(&self.user), stop.clone(), progress);
+        let before = job.take().map(|job| job.end);
+        let (events, stopped) = (self.events.clone(), stop.clone());
+        let end = tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let ended = match tokio::spawn(task).await {
+                Ok(Ok(ended)) => ended,
+                Ok(Err(error)) if stopped.is_cancelled() && is_only_stopped(&error) => {
+                    Ended::Stopped
+                }
+                Ok(Err(error)) => Ended::Failed(lines(&error.to_string())),
+                Err(error) => {
+                    let error = panic_message(error);
+                    Ended::Failed(lines(&format!("The audit stopped unexpectedly: {error}")))
+                }
+            };
+            let _ = events.send(Event::Ended(ended));
+        });
+        *job = Some(Running { stop, end });
     }
 
     /// Reads beside everything else, and always gives an answer: `lost` after a panic.

@@ -202,6 +202,56 @@ fn the_shell_has_the_terminal_while_the_app_sleeps() {
     assert_eq!(app.end().0.code(), Some(0));
 }
 
+/// The round of a day: audit, look at a place, quit.
+#[test]
+fn an_audit_runs_and_its_places_open() {
+    let project = Project::priced();
+    let mut app = App::start(&project, &[]);
+    app.wait_for(0, "no audit yet");
+    let before = project.fingerprint();
+    app.press("a");
+    app.wait_for(0, "STARTING");
+    app.wait_for(0, "SURVIVED");
+    let seen = app.wait_for(0, "boundary");
+    app.press("\x1b");
+    app.wait_for(seen, "SCORE OF ALL FILES");
+    app.press("q");
+    assert_eq!(app.end().0.code(), Some(0));
+    assert_eq!(project.fingerprint(), before);
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn leaving_during_an_audit_deletes_the_copy() {
+    // Each run of the tests takes a while, so the audit is still busy.
+    let slow = "import time\nfrom price import discount\n\n\ndef test_slow():\n    time.sleep(0.7)\n    assert discount(200) == 190\n";
+    for by_key in [true, false] {
+        let project = Project::priced();
+        project.write("tests/test_price.py", slow);
+        let mut app = App::start(&project, &[]);
+        app.wait_for(0, "no audit yet");
+        app.press("a");
+        app.wait_for(0, "TESTING CHANGES");
+        assert_eq!(project.sandboxes(), 1);
+        let seen = app.output().len();
+        let pressed = Instant::now();
+        if by_key {
+            app.press("\x03");
+        } else {
+            app.signal(libc::SIGTERM);
+        }
+        app.wait_for(seen, "STOPPING");
+        assert!(
+            pressed.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            pressed.elapsed()
+        );
+        let (status, _) = app.end();
+        assert_eq!(status.code(), Some(if by_key { 0 } else { 1 }));
+        assert_eq!(project.sandboxes(), 0);
+    }
+}
+
 /// Only a debug build has a way to make it panic.
 #[cfg(debug_assertions)]
 #[test]

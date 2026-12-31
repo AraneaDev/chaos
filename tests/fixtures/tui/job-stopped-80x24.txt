@@ -1,0 +1,24 @@
+乱 chaos   ▸ audit of src/Cart/Coupon.php                                took 0s
+
+▌
+▌ STOPPED
+▌
+▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+▌
+▌ Stopped.
+▌
+
+
+  WHAT IS LEFT OF IT
+
+  Nothing of this audit was saved, and its copy of the project is gone.
+  Results of earlier audits are as they were.
+
+
+
+
+
+
+
+
+esc back   a audit again                                         ? help   q quit

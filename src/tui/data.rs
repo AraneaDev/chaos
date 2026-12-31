@@ -2,6 +2,7 @@
 //! and everything that comes from outside becomes `Shown` here.
 
 use super::text::{Shown, many, shown};
+use crate::audit::{AuditRequest, list};
 use crate::config::UserSettings;
 use crate::ignored::{Ignored, load_ignored};
 use crate::mutant::Mutant;
@@ -36,6 +37,8 @@ pub struct Row {
     pub is_older: bool,
     /// Why it cannot be audited.
     pub off: Option<Shown>,
+    /// There is nothing in it to change, so it needs no audit.
+    pub is_bare: bool,
 }
 
 /// The run that the row is about.
@@ -73,7 +76,33 @@ pub fn read_listing(folder: &Path, user: &UserSettings, stop: &CancellationToken
             };
         }
     };
-    listing_of(folder, below, runs::below(folder), |id| runs::load(id).ok())
+    let is_bare = |file: &Path| !stop.is_cancelled() && is_bare(file, user);
+    listing_of(
+        folder,
+        below,
+        runs::below(folder),
+        |id| runs::load(id).ok(),
+        is_bare,
+    )
+}
+
+/// Whether an audit would find nothing to change, which takes no tests to know. Only small files
+/// are read for it: a list has to come quickly, and larger ones always have something.
+fn is_bare(file: &Path, user: &UserSettings) -> bool {
+    const SMALL: u64 = 4096;
+    if !file.metadata().is_ok_and(|about| about.len() <= SMALL) {
+        return false;
+    }
+    let request = AuditRequest {
+        file: file.to_path_buf(),
+        lines: None,
+        diff_base: None,
+        strings: None,
+        max_survivors: None,
+        time_limit: None,
+        fresh: false,
+    };
+    list(&request, user).is_ok_and(|l| l.mutants.is_empty() && l.ignored.is_empty())
 }
 
 fn listing_of(
@@ -81,6 +110,7 @@ fn listing_of(
     below: FilesBelow,
     heads: Vec<Head>,
     load: impl Fn(&RunId) -> Option<SavedRun>,
+    is_bare: impl Fn(&Path) -> bool,
 ) -> Listing {
     let mut by_file: HashMap<&Path, Vec<&Head>> = HashMap::new();
     for head in &heads {
@@ -124,6 +154,7 @@ fn listing_of(
             Row {
                 name: shown(below.to_string_lossy()),
                 folder: shown(parent.to_string_lossy()),
+                is_bare: known.is_none() && off.is_none() && is_bare(&file),
                 known,
                 is_older,
                 off,
@@ -144,6 +175,7 @@ fn weakest_first(rows: &mut [Row]) {
     rows.sort_by_cached_key(|row| {
         let missed = row.whole().map_or(0, |known| known.count.missed());
         (
+            row.is_bare,
             row.score().is_none(),
             row.score(),
             std::cmp::Reverse(missed),
@@ -398,7 +430,8 @@ mod tests {
             failed: vec![(folder.join("off.php"), "PHP is off".into())],
             notes: vec!["A note.".into()],
         };
-        let listing = listing_of(&folder, below, heads, load);
+        let bare = |file: &Path| file.ends_with("never.py") || file.ends_with("whole.py");
+        let listing = listing_of(&folder, below, heads, load, bare);
         let row = |name: &str| {
             let mut rows = listing.rows.iter();
             rows.find(|row| row.name.as_str() == name).unwrap()
@@ -412,10 +445,40 @@ mod tests {
         assert_eq!(known("lib/new.py"), Some(("aaaaa6".into(), false, true)));
         assert_eq!((known("older.py"), row("older.py").is_older), (None, true));
         assert_eq!((known("never.py"), row("never.py").is_older), (None, false));
+        // One with a run has something, whatever the file has now.
+        assert!(row("never.py").is_bare && !row("whole.py").is_bare);
+        assert_eq!(listing.rows.last().unwrap().name.as_str(), "never.py");
         assert_eq!(row("lib/new.py").folder.as_str(), "lib");
         assert_eq!(row("off.php").off, Some("PHP is off".into()));
         assert!(row("part.py").score().is_none() && row("whole.py").score().is_some());
         assert_eq!(listing.notes, ["A note.".into()]);
+    }
+
+    #[test]
+    fn a_file_without_a_change_is_bare() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().canonicalize().unwrap();
+        let is_bare = |text: &str| {
+            let file = folder.join("a.py");
+            std::fs::write(&file, text).unwrap();
+            let user = UserSettings {
+                allowed_folders: vec![folder.clone()],
+                allow_project_commands: false,
+                languages_off: Vec::new(),
+                host: crate::host::HostCheck::default(),
+            };
+            super::is_bare(&file, &user)
+        };
+        assert!(is_bare("") && is_bare("import os\n"));
+        assert!(!is_bare("a = 1 + b\n"));
+        assert!(
+            !is_bare("def f(:\n"),
+            "an audit tells what is wrong with it"
+        );
+        assert!(
+            !is_bare(&"# long\n".repeat(700)),
+            "only small files are read"
+        );
     }
 
     #[test]

@@ -1,0 +1,24 @@
+乱 chaos   ▸ audit of src/Cart/Coupon.php                         running for 0s
+
+▌
+▌ STOPPING, CLEANING UP                                               29 of 48
+▌
+▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+▌
+▌ The tests stop, and the copy of the project is deleted.
+▌
+
+
+  LEAVING
+
+  The app closes as soon as this is done.
+
+
+
+
+
+
+
+
+
+                                                                 ? help   q quit

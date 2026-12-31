@@ -13,6 +13,7 @@ pub struct Field {
 }
 
 impl Field {
+    #[allow(dead_code)]
     pub fn of(text: &str) -> Field {
         Field {
             text: text.to_string(),
@@ -97,6 +98,7 @@ impl Field {
     }
 
     /// The same for a box of this many cells: the part with the cursor.
+    #[allow(dead_code)]
     pub fn parts_in(&self, room: u16) -> Vec<(Shown, Ink)> {
         let before = &self.text[..self.byte(self.at)];
         let mut left = usize::from(room.saturating_sub(2));

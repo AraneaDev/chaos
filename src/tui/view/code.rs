@@ -1,6 +1,6 @@
 //! The code of a file with one change in it.
 
-use super::super::canvas::{Canvas, Ink, QUIET, TEXT};
+use super::super::canvas::{Canvas, GOOD, Ink, QUIET, WRONG};
 use super::super::data::{Detail, Kind, Place};
 use super::super::look::{Ground, Role};
 use super::super::text::{Shown, shown};
@@ -36,7 +36,8 @@ pub fn words(place: &Place, change: usize) -> Vec<Shown> {
     }
 }
 
-/// The lines around the place, with the change in it. `moved` is how far the reader has scrolled.
+/// The lines around the place, with the change in it. The ground of a changed line is two cells
+/// wider at both sides, as wide as the panel. `moved` is how far the reader has scrolled.
 pub fn draw(
     c: &mut Canvas,
     detail: &Detail,
@@ -73,21 +74,16 @@ pub fn draw(
     let from = from.saturating_add_signed(moved).min(last);
     let digits = detail.code.len().max(1).ilog10() as u16 + 1;
     for (y, (number, sign, text)) in (area.top()..area.bottom()).zip(lines.into_iter().skip(from)) {
-        let (ground, ink) = match sign {
-            '-' => (Some(Ground::Removed), Ink(Role::RemovedText, false)),
-            '+' => (Some(Ground::Added), Ink(Role::AddedText, false)),
-            _ => (None, TEXT),
+        let (ground, ink, of_sign) = match sign {
+            '-' => (Some(Ground::Removed), Ink(Role::RemovedText, false), WRONG),
+            '+' => (Some(Ground::Added), Ink(Role::AddedText, false), GOOD),
+            _ => (None, QUIET, QUIET),
         };
         if let Some(ground) = ground {
-            c.fill(Rect::new(area.x, y, area.width, 1), ground);
+            c.fill(Rect::new(area.x - 2, y, area.width + 4, 1), ground);
         }
         if number > 0 {
-            c.number(
-                y,
-                area.x + digits,
-                number,
-                if sign == ' ' { QUIET } else { ink },
-            );
+            c.number(y, area.x + digits, number, QUIET);
         }
         if sign != ' ' {
             c.put(
@@ -95,7 +91,7 @@ pub fn draw(
                 y,
                 area.right(),
                 shown(sign.to_string()),
-                ink,
+                of_sign,
             );
         }
         c.put(area.x + digits + 3, y, area.right(), text.clone(), ink);

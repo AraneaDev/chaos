@@ -3,34 +3,34 @@
 ▲ score 79  ━━━━━━━━━━━━━━━━━━━━   43 scored   34 caught   6 survived   3 not reached   1 ignored
 
 
-  SURVIVED                          6     CODE                                   line 38 · logic · Discount.isMember()
+  SURVIVED                         6     CODE                                    line 38 · logic · Discount.isMember()
 
-    23  boundary    discount()      1     31       public function steps(): array
-    24  arithmetic  discount()      2     32       {
-▌   38  logic       isMember()      3     33           return range(0, 100, 10);
-                                          34       }
-  NOT REACHED BY ANY TEST           3     35
-    43  arithmetic  refund()        2     36       public function isMember(User $user): bool
-    43  number      refund()        1     37       {
-                                          38 -         return $user->since() && $user->active();
-  IGNORED                           1        +         return $user->since();
-    33  number      steps()         1     39       }
-                                          40
-  GONE SINCE THE AUDIT              1     41       public function refund(float $sum): float
-    12  number      old()           1     42       {
-                                          43           return $sum - 5;
-  NOTES                             1     44       }
-  The folder `var` is not copied, be…     45   }
+    23  boundary    discount()     1     32       {
+    24  arithmetic  discount()     2     33           return range(0, 100, 10);
+▌   38  logic       isMember()     3     34       }
+                                         35
+  NOT REACHED BY ANY TEST          3     36       public function isMember(User $user): bool
+                                         37       {
+    43  arithmetic  refund()       2     38 -         return $user->since() && $user->active();
+    43  number      refund()       1        +         return $user->since();
+                                         39       }
+  IGNORED                          1     40
+                                         41       public function refund(float $sum): float
+    33  number      steps()        1     42       {
+                                         43           return $sum - 5;
+  GONE SINCE THE AUDIT             1     44       }
+                                         45   }
+    12  number      old()          1
 
+  NOTES                            1   ▌                                        ▌
+                                       ▌ WHAT THE TESTS MISS                    ▌ CHANGES HERE                       3
+  The folder `var` is not copied, b…   ▌                                        ▌
+                                       ▌ The first side.                        ▌ #30  $user->sinc…  ->  $user->since…
+                                       ▌                                        ▌ #31  $user->sinc…  ->  $user->since…
+                                       ▌ Add a test, then press v to verify.    ▌ #32  $user->sinc…  ->  $user->activ…
+                                       ▌                                        ▌
+                                       ▌                                        ▌ 4 tests ran with this change, and
+                                       ▌                                        ▌ all passed.
+                                       ▌                                        ▌
 
-                                        ▌
-                                        ▌ WHAT THE TESTS MISS                  CHANGES HERE                          3
-                                        ▌
-                                        ▌ The first side.                      #30  $user->since(…  ->  $user->since(…
-                                        ▌                                    ▌ #31  $user->since(…  ->  $user->since()
-                                        ▌ Add a test, then press v to
-                                        ▌ verify.                              4 tests ran with this change, and all
-                                        ▌                                      passed.
-                                        ▌
-
-↑↓ move   esc back   tab next panel   r read again                                                       ? help   q quit
+↑↓ move   esc back   a audit   v verify   tab next panel   r read again                                  ? help   q quit

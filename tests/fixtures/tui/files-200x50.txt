@@ -26,7 +26,7 @@
                                    tools/label.py                                                                                                                    off                             -
 
 
-                                   WORST PLACE                                                                              line 23 · boundary · Discount.discount()    THIS FILE           run 4f2a02
+                                   WORST PLACE                                                                             line 23 · boundary · Discount.discount()     THIS FILE           run 4f2a02
 
                                    18       ) {}                                                                                                                        caught                      34
                                    19                                                                                                                                   survived                     6
@@ -43,8 +43,8 @@
                                    29
                                    30       /** Steps of ten, for the price list. */
                                    31       public function steps(): array
-                                   32       {
 
                                    No test notices what happens exactly on this limit.
 
-↑↓ move   enter open   / search   tab folders                                                                                                                                            ? help   q quit
+
+↑↓ move   enter open   a audit   v verify   / search   tab folders                                                                                                                       ? help   q quit

@@ -166,3 +166,181 @@ fn a_key_without_a_use_says_so() {
     press(&mut state, KeyCode::Down);
     assert_eq!(state.said, None);
 }
+
+fn run_of(at: usize) -> RunId {
+    listing().rows[at].known.clone().unwrap().run
+}
+
+fn file(name: &str) -> PathBuf {
+    std::path::Path::new("/shop").join(name)
+}
+
+/// With an audit of the first file under way.
+fn auditing() -> State {
+    let mut state = with_files();
+    let actions = press(&mut state, KeyCode::Char('a'));
+    let order = Order::Audit(file("src/Cart/Coupon.php"), Wishes::default());
+    assert_eq!(actions, [Action::Order(order)]);
+    assert!(state.shows_job && state.is_busy());
+    state
+}
+
+fn done() -> Event {
+    Event::Ended(Ended::Audited {
+        run: Some("abcdef".parse().unwrap()),
+        says: "Audited: score 90.".into(),
+    })
+}
+
+fn said(state: &State) -> &str {
+    state.said.as_ref().map_or("", |said| said.text.as_str())
+}
+
+#[test]
+fn an_audit_shows_its_result_when_it_is_done() {
+    let mut state = auditing();
+    state.update(Event::Progress { done: 3, total: 9 });
+    let job = state.job.as_ref().unwrap();
+    assert_eq!((job.done, job.total), (3, 9));
+    // The files are read again, because the run is new.
+    assert_eq!(state.update(done()), [Action::Order(Order::Read)]);
+    assert!(!state.shows_job && !state.is_busy());
+    assert_eq!(
+        state.open.as_ref().unwrap().file,
+        file("src/Cart/Coupon.php")
+    );
+    assert_eq!(said(&state), "Audited: score 90.");
+}
+
+#[test]
+fn a_reader_who_went_on_is_not_moved() {
+    let mut state = auditing();
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::Down);
+    assert!(!state.shows_job && state.is_busy());
+    state.update(done());
+    assert!(state.open.is_none());
+    assert_eq!(selected(&state), "src/Invoice/Round.php");
+    assert_eq!(said(&state), "Audited: score 90.");
+
+    let mut state = auditing();
+    press(&mut state, KeyCode::Char('p'));
+    state.update(Event::Ended(Ended::Failed(vec!["No test.".into()])));
+    assert!(said(&state).contains("Press p to see why"));
+    press(&mut state, KeyCode::Char('p'));
+    assert!(state.shows_job);
+}
+
+#[test]
+fn there_is_one_job_at_a_time() {
+    let mut state = auditing();
+    for key in ['a', 'v'] {
+        assert_eq!(press(&mut state, KeyCode::Char(key)), []);
+        assert!(said(&state).contains("runs already"), "{key}");
+    }
+    assert_eq!(control(&mut state, 'z'), []);
+    assert!(said(&state).starts_with("Not while an audit runs"));
+    assert_eq!(
+        press(&mut state, KeyCode::Char('x')),
+        [Action::Order(Order::Stop)]
+    );
+    assert!(state.is_busy(), "it cleans up first");
+    state.update(Event::Ended(Ended::Stopped));
+    assert!(
+        !state.is_busy() && state.shows_job,
+        "what is left of it stays on the screen"
+    );
+    press(&mut state, KeyCode::Char('x'));
+    assert_eq!(said(&state), "Nothing runs now.");
+    assert_eq!(press(&mut state, KeyCode::Char('q')), [Action::Leave(0)]);
+}
+
+#[test]
+fn quitting_with_a_job_asks_and_then_cleans_up() {
+    let mut state = auditing();
+    assert_eq!(press(&mut state, KeyCode::Char('q')), []);
+    assert_eq!(press(&mut state, KeyCode::Enter), [], "only y is a yes");
+    press(&mut state, KeyCode::Char('n'));
+    assert!(state.dialog.is_none() && state.is_busy());
+    press(&mut state, KeyCode::Char('q'));
+    assert_eq!(
+        press(&mut state, KeyCode::Char('y')),
+        [Action::Order(Order::Stop)]
+    );
+    assert!(state.leaving.is_some() && state.shows_job);
+    assert_eq!(press(&mut state, KeyCode::Char('a')), []);
+    assert_eq!(
+        state.update(Event::Ended(Ended::Stopped)),
+        [Action::Leave(0)]
+    );
+}
+
+#[test]
+fn ctrl_c_and_a_signal_clean_up_first() {
+    let mut state = auditing();
+    press(&mut state, KeyCode::Char('?'));
+    assert_eq!(control(&mut state, 'c'), [Action::Order(Order::Stop)]);
+    assert!(state.help.is_none() && state.shows_job);
+    assert_eq!(state.job.as_ref().unwrap().phase, Phase::Stopping);
+    // The first one decides how it ends.
+    state.update(Event::Leave);
+    // It was done just before it could be stopped.
+    assert_eq!(state.update(done()), [Action::Leave(0)]);
+    assert_eq!(
+        auditing().update(Event::Leave),
+        [Action::Order(Order::Stop)]
+    );
+}
+
+#[test]
+fn verify_marks_what_it_has_said() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = run_of(2);
+    let order = Action::Order(Order::Verify(run.clone()));
+    assert_eq!(press(&mut state, KeyCode::Char('v')), [order]);
+    let change = |number| crate::verify::Change {
+        number,
+        line: 1,
+        function: "f".into(),
+        mutator: crate::mutant::Mutator::Number,
+        original: "1".into(),
+        replacement: "2".into(),
+        hint: None,
+    };
+    let report = crate::verify::VerifyReport {
+        file: "src/Cart/Discount.php".into(),
+        run: run.to_string(),
+        seconds: 1,
+        now_caught: vec![change(17)],
+        still_missed: vec![change(21)],
+        gone: vec![change(22)],
+        unknown: vec![],
+        ignored: 0,
+        not_checked: 0,
+        partial: false,
+        notes: vec![],
+    };
+    state.update(Event::Ended(Ended::Verified(Box::new(report))));
+    assert_eq!(
+        said(&state),
+        "Verified: 1 now caught, 1 still missed, 1 gone."
+    );
+    assert_eq!(state.checked(&run, 17), Some(&Checked::Caught));
+    assert_eq!(state.checked(&run, 21), Some(&Checked::Missed));
+    assert_eq!(state.checked(&run, 30), None);
+    assert!(state.open.is_some() && !state.shows_job);
+}
+
+#[test]
+fn what_cannot_be_tested_says_why() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::End);
+    assert_eq!(press(&mut state, KeyCode::Char('a')), []);
+    assert!(said(&state).starts_with("Python cannot be tested here"));
+    let mut state = with_open("src/index.php");
+    assert_eq!(press(&mut state, KeyCode::Char('v')), []);
+    assert!(said(&state).starts_with("This file has no audit yet"));
+    let mut state = with_open("web/forms/check.ts");
+    assert_eq!(press(&mut state, KeyCode::Char('v')), []);
+    assert!(said(&state).starts_with("Nothing was missed"));
+}

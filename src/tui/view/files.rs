@@ -45,7 +45,12 @@ pub fn draw(state: &State, c: &mut Canvas) {
     };
     search(state, c, &[(files, QUIET), (last, QUIET)]);
     if let Some(error) = &listing.error {
-        return text(c, 3, "This folder cannot be read", &[error.clone()]);
+        return text(
+            c,
+            3,
+            "This folder cannot be read",
+            std::slice::from_ref(error),
+        );
     }
     if listing.rows.is_empty() {
         let mut lines = vec![shown(
@@ -62,10 +67,18 @@ pub fn draw(state: &State, c: &mut Canvas) {
         line(state, c);
         3
     };
+    // Panels have an empty row above and below their text when there is room.
+    let pad = u16::from(has_tiles);
     let has_folders = area.width >= 110;
     let x = if has_folders {
         let width = (area.width / 6).clamp(23, 40);
-        folders(state, c, Rect::new(0, y, width, area.height - 2 - y));
+        let top = y - pad;
+        folders(
+            state,
+            c,
+            Rect::new(0, top, width - 1, area.height - 2 - top),
+            pad,
+        );
         width
     } else {
         0
@@ -77,15 +90,15 @@ pub fn draw(state: &State, c: &mut Canvas) {
     let least = match area.height {
         ..20 => 0,
         20..32 => 8,
-        _ => 11,
+        _ => 12,
     };
     let needed = u16::try_from(rows.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(gap + 2);
+        .saturating_add(gap + 1);
     let below = (end - y)
         .saturating_sub(needed)
         .clamp(least, (area.height / 2).max(least));
-    let table_end = if below == 0 { end } else { end - below - gap };
+    let table_end = if below == 0 { end } else { end - below - 1 };
     table(
         state,
         c,
@@ -96,7 +109,7 @@ pub fn draw(state: &State, c: &mut Canvas) {
     if below > 0 {
         let area = Rect::new(x, end - below, area.width - x, below);
         if let Some(row) = state.row() {
-            selected(state, c, row, area);
+            selected(state, c, row, area, pad);
         }
     }
 }
@@ -131,12 +144,19 @@ fn search(state: &State, c: &mut Canvas, facts: &[(Shown, Ink)]) {
         left.push((shown(format!("  in {name}")), BOLD));
     }
     let mut right = vec![(state.place.clone(), BOLD), (" · ".into(), QUIET)];
+    if let Some(fact) = super::job_fact(state) {
+        right.splice(..0, [fact, (" · ".into(), QUIET)]);
+    }
     match facts.is_empty() {
         true => _ = right.pop(),
         false => right.extend(facts.iter().cloned()),
     }
     if c.area().width < 100 {
-        right.truncate(3);
+        right.truncate(if state.is_busy() { 4 } else { 3 });
+        if state.is_busy() {
+            // What runs, without how old the last audit is.
+            right.truncate(3);
+        }
     }
     top(c, &left, &right);
 }
@@ -157,6 +177,7 @@ fn sum(state: &State) -> Sum {
                 count.add(&known.count);
                 with += 1;
             }
+            None if row.is_bare => {}
             None => without += 1,
         }
     }
@@ -183,67 +204,65 @@ fn tiles(state: &State, c: &mut Canvas) {
             number.to_string()
         }
     };
-    let ink = score.map_or(BOLD, |score| Ink(sign(score).1.0, true));
-    let tiles: [(&str, String, Ink, String); 4] = [
+    let ignored = (
+        "IGNORED",
+        dash(count.ignored),
+        "changes, each with a reason".into(),
+    );
+    let fourth = match state.job.as_ref().filter(|job| job.is_busy()) {
+        None => ignored,
+        Some(job) if job.total == 0 => ("RUNNING", "starting".into(), job.name.clone()),
+        Some(job) => (
+            "RUNNING",
+            format!("{} of {}", job.done, job.total),
+            job.name.clone(),
+        ),
+    };
+    let (title, number, below) = fourth;
+    let tiles: [(&str, String, Ink, Shown); 4] = [
         (
             "SCORE OF ALL FILES",
             score.map_or("-".into(), |score| score.to_string()),
-            ink,
+            GOOD,
             match none {
                 true => "comes with the first audit".into(),
-                false => format!(
+                false => shown(format!(
                     "{} in {}",
                     many(count.scored(), "change"),
                     many(with, "file")
-                ),
+                )),
             },
         ),
         (
             "SURVIVED",
             dash(count.survived),
-            BOLD,
+            WRONG,
             match none {
                 true => "nothing is known yet".into(),
-                false => format!("and {} not reached", count.not_reached),
+                false => shown(format!("and {} not reached", count.not_reached)),
             },
         ),
         (
             "WITHOUT AN AUDIT",
             without.to_string(),
-            BOLD,
+            LOOK,
             match without {
-                0 => "every file has one".into(),
+                0 => "none is left to audit".into(),
                 _ => "press a to audit a file".into(),
             },
         ),
-        (
-            "IGNORED",
-            dash(count.ignored),
-            BOLD,
-            "changes, each with a reason".into(),
-        ),
+        (title, number, Ink(super::Role::Second, false), below),
     ];
-    for (at, (title, number, ink, below)) in tiles.into_iter().enumerate() {
+    for (at, (title, number, edge, below)) in tiles.into_iter().enumerate() {
         let left = |at: usize| (usize::from(width + 1) * at / 4) as u16;
         let (x, end) = (left(at), left(at + 1) - 1);
-        c.panel(
-            Rect::new(x, 2, end - x, 5),
-            Ground::Panel,
-            Some(Ink(super::Role::Line, false)),
-        );
-        c.put(x + 2, 3, end - 1, shown(title), TITLE);
-        let after = c.put(x + 2, 4, end - 1, shown(number), ink) + 2;
+        c.panel(Rect::new(x, 2, end - x, 5), Ground::Panel, Some(edge));
+        c.put(x + 2, 3, end - 1, shown(title), QUIET);
+        let after = c.put(x + 2, 4, end - 1, shown(number), BOLD) + 2;
         if let (0, Some(score)) = (at, score) {
-            c.bar(
-                after,
-                4,
-                end - 2 - after,
-                score.into(),
-                100,
-                Ink(ink.0, false),
-            );
+            c.bar(after, 4, end - 2 - after, score.into(), 100, sign(score).1);
         }
-        c.put(x + 2, 5, end - 1, shown(below), QUIET);
+        c.put(x + 2, 5, end - 1, below.cut_path(end - 1 - x - 2), QUIET);
     }
 }
 
@@ -255,39 +274,42 @@ fn line(state: &State, c: &mut Canvas) {
         without,
     } = sum(state);
     let mut parts = Vec::new();
-    let mut add = |number: String, what: &'static str| {
-        parts.extend([(shown(number), BOLD), (shown(format!(" {what}   ")), QUIET)]);
+    let mut add = |number: String, ink: Ink, what: &'static str| {
+        parts.extend([(shown(number), ink), (shown(format!(" {what}   ")), QUIET)]);
     };
     if with > 0 {
         add(
             count.score().map_or("-".into(), |s| s.to_string()),
+            count.score().map_or(BOLD, |score| sign(score).1),
             "score of all files",
         );
-        add(count.survived.to_string(), "survived");
-        add(count.not_reached.to_string(), "not reached");
+        add(count.survived.to_string(), WRONG, "survived");
+        add(count.not_reached.to_string(), LOOK, "not reached");
     }
     if without > 0 {
-        add(without.to_string(), "without an audit");
+        add(without.to_string(), LOOK, "without an audit");
     }
     c.parts(2, 1, c.area().width, &parts);
 }
 
-fn folders(state: &State, c: &mut Canvas, area: Rect) {
-    let end = area.right() - 3;
-    c.put(area.x + 2, area.y, end, "FOLDERS", TITLE);
+fn folders(state: &State, c: &mut Canvas, area: Rect, pad: u16) {
+    let end = area.right() - 2;
+    c.panel(area, Ground::Panel, None);
+    c.put(area.x + 2, area.y + pad, end, "FOLDERS", TITLE);
     let folders = state.folders();
     let selected = folders
         .iter()
         .position(|(folder, _)| *folder == state.files.folder);
     let selected = selected.unwrap_or(0);
-    let room = usize::from(area.height - 2);
+    let first = area.y + pad + 2;
+    let room = usize::from((area.bottom() - pad).saturating_sub(first));
     let from = scroll(selected, folders.len(), room);
     for (at, (folder, count)) in folders.iter().enumerate().skip(from).take(room) {
-        let y = area.y + 2 + (at - from) as u16;
+        let y = first + (at - from) as u16;
         let is_selected = at == selected;
         if is_selected {
             let has_focus = state.files.focus == FilesPanel::Folders;
-            c.select(Rect::new(area.x, y, area.width - 1, 1), has_focus);
+            c.select(Rect::new(area.x, y, area.width, 1), has_focus);
         }
         let name = match folder {
             None => "all".into(),
@@ -384,18 +406,15 @@ fn table(state: &State, c: &mut Canvas, rows: &[&Row], area: Rect, gap: u16) {
         if is_selected {
             let has_focus = state.files.focus == FilesPanel::Table;
             c.select(Rect::new(area.x, y, area.width, 1), has_focus);
+        } else if (index - from) % 2 == 1 {
+            c.fill(Rect::new(area.x, y, area.width, 1), Ground::Stripe);
         }
-        c.put(
-            x,
-            y,
-            at.name,
-            row.name.cut_path(at.name - x),
-            bold_if(is_selected),
-        );
+        c.path(x, y, at.name, &row.name, is_selected);
         c.right(x, y, at.age, age_of(state, row), age_ink(row, is_selected));
         let Some(known) = row.whole() else {
             let what = match row {
                 Row { off: Some(_), .. } => "off",
+                Row { is_bare: true, .. } => "nothing to test",
                 Row { known: Some(_), .. } => "only a part",
                 Row { is_older: true, .. } => "older run",
                 _ => "no audit yet",
@@ -451,12 +470,30 @@ fn age_ink(row: &Row, is_selected: bool) -> Ink {
 }
 
 /// The worst place of the selected file, and what its run counted.
-fn selected(state: &State, c: &mut Canvas, row: &Row, area: Rect) {
+fn selected(state: &State, c: &mut Canvas, row: &Row, all: Rect, pad: u16) {
+    let is_wide = all.width >= 90 && row.known.is_some();
+    let facts = Rect::new(all.right() - 34, all.y, 34, all.height);
+    let first = Rect::new(
+        all.x,
+        all.y,
+        all.width - if is_wide { 35 } else { 0 },
+        all.height,
+    );
+    c.panel(first, Ground::Panel, None);
+    if is_wide {
+        c.panel(facts, Ground::Panel, None);
+    }
+    // Without the empty rows.
+    let area = Rect::new(first.x, first.y + pad, first.width, first.height - 2 * pad);
     let (x, end) = (area.x + 2, area.right() - 2);
-    let gap = if area.height >= 11 { 2 } else { 1 };
+    let gap = pad + 1;
     let Some(known) = &row.known else {
         let (title, lines): (&'static str, Vec<Shown>) = match &row.off {
             Some(reason) => ("CANNOT BE AUDITED", vec![reason.clone()]),
+            None if row.is_bare => (
+                "NOTHING TO TEST",
+                vec!["There is nothing in this file to change, so it needs no audit.".into()],
+            ),
             None if row.is_older => (
                 "NO AUDIT YET",
                 vec![
@@ -479,26 +516,19 @@ fn selected(state: &State, c: &mut Canvas, row: &Row, area: Rect) {
         }
         return;
     };
-    let is_wide = area.width >= 90;
-    let code_end = if is_wide { end - 34 } else { end };
     match state.detail(&known.run) {
         None => _ = c.put(x, area.y, end, "Reading the run.", QUIET),
         Some(Err(error)) => {
-            c.put(x, area.y, code_end, "THIS RUN CANNOT BE SHOWN", TITLE);
-            let lines = error.wrap(code_end - x);
+            c.put(x, area.y, end, "THIS RUN CANNOT BE SHOWN", TITLE);
+            let lines = error.wrap(end - x);
             for (y, line) in (area.y + gap..area.bottom()).zip(lines) {
-                c.put(x, y, code_end, line, TEXT);
+                c.put(x, y, end, line, TEXT);
             }
         }
-        Some(Ok(detail)) => worst(
-            c,
-            detail,
-            Rect::new(x, area.y, code_end - x, area.height),
-            gap,
-        ),
+        Some(Ok(detail)) => worst(c, detail, Rect::new(x, area.y, end - x, area.height), gap),
     }
     if is_wide {
-        let x = end - 30;
+        let (x, end) = (facts.x + 2, facts.right() - 2);
         c.put(x, area.y, end, "THIS FILE", TITLE);
         c.right(
             x + 10,
@@ -509,20 +539,20 @@ fn selected(state: &State, c: &mut Canvas, row: &Row, area: Rect) {
         );
         let count = &known.count;
         let lines = [
-            ("caught", count.caught),
-            ("timed out", count.timed_out),
-            ("survived", count.survived),
-            ("not reached by any test", count.not_reached),
-            ("ignored", count.ignored),
-            ("without a result", count.no_result),
+            ("caught", count.caught, GOOD),
+            ("timed out", count.timed_out, GOOD),
+            ("survived", count.survived, WRONG),
+            ("not reached by any test", count.not_reached, LOOK),
+            ("ignored", count.ignored, QUIET),
+            ("without a result", count.no_result, QUIET),
         ];
         // The first four are what the score is made of.
         let lines = lines.into_iter().enumerate();
-        let lines = lines.filter(|(at, (_, count))| *at < 4 && *at != 1 || *count > 0);
+        let lines = lines.filter(|(at, (_, count, _))| *at < 4 && *at != 1 || *count > 0);
         let mut y = area.y + gap;
-        for (_, (what, count)) in lines {
+        for (_, (what, count, ink)) in lines {
             c.put(x, y, end, what, QUIET);
-            c.number(y, end, count, TEXT);
+            c.number(y, end, count, if count == 0 { QUIET } else { ink });
             y += 1;
         }
         let next: Shown = match count.missed() {

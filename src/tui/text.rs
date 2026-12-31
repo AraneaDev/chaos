@@ -68,17 +68,6 @@ impl Shown {
         u16::try_from(cells).unwrap_or(u16::MAX)
     }
 
-    /// Without the first `from` cells.
-    pub fn after(&self, from: u16) -> Shown {
-        let mut gone = 0;
-        let kept = self.0.chars().skip_while(|c| {
-            let is_gone = gone < usize::from(from);
-            gone += cells(*c);
-            is_gone
-        });
-        Shown(kept.collect())
-    }
-
     /// The first part when it does not fit, with a sign that there is more.
     pub fn cut(&self, room: u16) -> Shown {
         if self.width() <= room {

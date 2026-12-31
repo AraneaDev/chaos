@@ -3,6 +3,7 @@
 
 use super::data::{Detail, Listing, Place, Row};
 use super::input::Field;
+use super::job::{Checked, Ended, Job, Phase, Task, Wishes, checked, verified};
 use super::look::Look;
 use super::text::Shown;
 use super::work::Order;
@@ -27,6 +28,12 @@ pub enum Event {
     Opened(RunId, Result<Detail, Shown>),
     /// Something has saved a run since the last look.
     NewRuns,
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    /// The job has ended, and its copy of the project is gone.
+    Ended(Ended),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,6 +88,24 @@ pub struct FileView {
     pub scrolled: isize,
 }
 
+impl FileView {
+    fn new(file: PathBuf) -> FileView {
+        FileView {
+            file,
+            place: 0,
+            change: 0,
+            panel: FilePanel::Places,
+            scrolled: 0,
+        }
+    }
+}
+
+/// What waits for an answer, on top of everything else.
+#[derive(Debug)]
+pub enum Dialog {
+    StopAndQuit,
+}
+
 #[derive(Debug)]
 pub struct State {
     pub look: Look,
@@ -95,6 +120,15 @@ pub struct State {
     pub listing: Option<Listing>,
     pub files: FilesView,
     pub open: Option<FileView>,
+    /// The one that runs, or the last one.
+    pub job: Option<Job>,
+    /// Whether the job has the screen.
+    pub shows_job: bool,
+    pub dialog: Option<Dialog>,
+    /// The app ends with this code as soon as the job has cleaned up.
+    pub leaving: Option<u8>,
+    /// What the checks of this session said, by run and number.
+    checked: BTreeMap<String, BTreeMap<u32, Checked>>,
     /// The runs that have been read, by id.
     details: BTreeMap<String, Result<Detail, Shown>>,
     /// The run that is being read. One at a time, so that moving fast skips the ones between.
@@ -120,10 +154,24 @@ impl State {
                 is_searching: false,
             },
             open: None,
+            job: None,
+            shows_job: false,
+            dialog: None,
+            leaving: None,
+            checked: BTreeMap::new(),
             details: BTreeMap::new(),
             asked: None,
             is_reading: false,
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.job.as_ref().is_some_and(Job::is_busy)
+    }
+
+    /// What the last check said about a change of a run.
+    pub fn checked(&self, run: &RunId, number: u32) -> Option<&Checked> {
+        self.checked.get(&run.to_string())?.get(&number)
     }
 
     /// The files that show: those of the chosen folder with the searched text in their name.
@@ -209,7 +257,7 @@ impl State {
 
     /// Whether the time changes something that is on the screen.
     pub fn tick(&mut self, now: u64) -> bool {
-        let is_new = self.now / 60 != now / 60;
+        let is_new = self.now / 60 != now / 60 || self.is_busy() && self.now != now;
         self.now = now;
         is_new
     }
@@ -227,7 +275,8 @@ impl State {
                 self.key(key)
             }
             Event::Paste(text) => {
-                if self.files.is_searching && self.open.is_none() && self.help.is_none() {
+                let is_open = self.open.is_some() || self.shows_job || self.help.is_some();
+                if self.files.is_searching && !is_open && self.dialog.is_none() {
                     self.files.search.insert(&text);
                     self.files.row = 0;
                 }
@@ -244,9 +293,149 @@ impl State {
                 self.details.insert(run.to_string(), detail);
                 Vec::new()
             }
-            Event::Leave => vec![Action::Leave(1)],
-            Event::Sleep => vec![Action::Sleep],
+            Event::Leave => self.leave(1),
+            Event::Sleep => self.sleep(),
+            Event::Progress { done, total } => {
+                let now = self.now;
+                if let Some(job) = &mut self.job {
+                    job.progress(done, total, now);
+                }
+                Vec::new()
+            }
+            Event::Ended(ended) => self.ended(ended),
         }
+    }
+
+    /// Now, or as soon as the job has cleaned up. Asking again changes nothing.
+    fn leave(&mut self, code: u8) -> Vec<Action> {
+        if !self.is_busy() {
+            return vec![Action::Leave(code)];
+        }
+        self.leaving.get_or_insert(code);
+        self.help = None;
+        self.dialog = None;
+        self.shows_job = true;
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Vec<Action> {
+        match &mut self.job {
+            Some(job) if job.is_busy() => {
+                job.phase = Phase::Stopping;
+                vec![Action::Order(Order::Stop)]
+            }
+            _ => {
+                self.say("Nothing runs now.");
+                Vec::new()
+            }
+        }
+    }
+
+    fn sleep(&mut self) -> Vec<Action> {
+        if self.is_busy() {
+            self.say(
+                "Not while an audit runs: its tests would count as timed out. Press x to stop it.",
+            );
+            return Vec::new();
+        }
+        vec![Action::Sleep]
+    }
+
+    /// The file that the screen is about, when a job can start on it.
+    fn target(&mut self) -> Option<Row> {
+        if self.is_busy() {
+            self.say("An audit runs already. Press p to see it, or x to stop it.");
+            return None;
+        }
+        let row = match (&self.job, self.shows_job, &self.open) {
+            (Some(job), true, _) => self.row_of(&job.file),
+            (_, _, Some(open)) => self.row_of(&open.file),
+            _ => self.row(),
+        };
+        let row = row.cloned();
+        if let Some(reason) = row.as_ref().and_then(|row| row.off.clone()) {
+            self.say_wrong(reason);
+            return None;
+        }
+        row
+    }
+
+    fn audit(&mut self, wishes: Wishes) -> Vec<Action> {
+        let Some(row) = self.target() else {
+            return Vec::new();
+        };
+        if row.is_bare {
+            self.say("There is nothing in this file to change.");
+            return Vec::new();
+        }
+        self.job = Some(Job::new(Task::Audit, row.file.clone(), row.name, self.now));
+        self.shows_job = true;
+        vec![Action::Order(Order::Audit(row.file, wishes))]
+    }
+
+    fn verify(&mut self) -> Vec<Action> {
+        let Some(row) = self.target() else {
+            return Vec::new();
+        };
+        let Some(known) = &row.known else {
+            if row.is_bare {
+                self.say("There is nothing in this file to change.");
+                return Vec::new();
+            }
+            self.say("This file has no audit yet, so there is nothing to verify. Press a.");
+            return Vec::new();
+        };
+        if known.count.missed() == 0 {
+            self.say("Nothing was missed in this file, so there is nothing to verify.");
+            return Vec::new();
+        }
+        let run = known.run.clone();
+        self.job = Some(Job::new(Task::Verify, row.file, row.name, self.now));
+        self.shows_job = true;
+        vec![Action::Order(Order::Verify(run))]
+    }
+
+    fn ended(&mut self, ended: Ended) -> Vec<Action> {
+        let now = self.now;
+        let Some(job) = &mut self.job else {
+            return Vec::new();
+        };
+        let file = job.file.clone();
+        let mut opens = false;
+        match ended {
+            Ended::Stopped => job.end(Phase::Stopped, now),
+            Ended::Failed(lines) => job.end(Phase::Failed(lines), now),
+            Ended::Audited { run, says } => {
+                opens = run.is_some();
+                job.end(Phase::Done(says), now);
+            }
+            Ended::Verified(report) => {
+                opens = true;
+                job.end(Phase::Done(verified(&report)), now);
+                self.checked.insert(report.run.clone(), checked(&report));
+            }
+        }
+        if let Some(code) = self.leaving {
+            return vec![Action::Leave(code)];
+        }
+        if self.shows_job && opens {
+            // The result is worth more than a full bar.
+            self.shows_job = false;
+            let is_open = self.open.as_ref().is_some_and(|open| open.file == file);
+            if !is_open {
+                self.open = Some(FileView::new(file));
+            }
+        }
+        let said = match self.job.as_ref().map(|job| (&job.phase, job.name.as_str())) {
+            Some((Phase::Done(says), _)) => Some((says.clone(), false)),
+            Some((Phase::Failed(_), name)) if !self.shows_job => {
+                let text = format!("The audit of {name} failed. Press p to see why.");
+                Some((super::text::shown(text), true))
+            }
+            _ => None,
+        };
+        self.said = said.map(|(text, is_wrong)| Said { text, is_wrong });
+        self.read_again()
     }
 
     /// The same file stays selected when it is still there.
@@ -273,8 +462,21 @@ impl State {
     fn key(&mut self, key: KeyEvent) -> Vec<Action> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
-                KeyCode::Char('c') => vec![Action::Leave(0)],
-                KeyCode::Char('z') => vec![Action::Sleep],
+                KeyCode::Char('c') => self.leave(0),
+                KeyCode::Char('z') => self.sleep(),
+                _ => Vec::new(),
+            };
+        }
+        if self.leaving.is_some() {
+            return Vec::new();
+        }
+        if let Some(dialog) = &self.dialog {
+            return match (dialog, key.code) {
+                (Dialog::StopAndQuit, KeyCode::Char('y')) => self.leave(0),
+                (Dialog::StopAndQuit, KeyCode::Char('n' | 'q') | KeyCode::Esc) => {
+                    self.dialog = None;
+                    Vec::new()
+                }
                 _ => Vec::new(),
             };
         }
@@ -285,18 +487,26 @@ impl State {
             }
             return Vec::new();
         }
-        if self.open.is_none() && self.files.is_searching {
+        if self.open.is_none() && !self.shows_job && self.files.is_searching {
             self.search_key(key);
             return Vec::new();
         }
         match key.code {
+            KeyCode::Char('q') if self.is_busy() => self.dialog = Some(Dialog::StopAndQuit),
             KeyCode::Char('q') => return vec![Action::Leave(0)],
+            KeyCode::Char('a') => return self.audit(Wishes::default()),
+            KeyCode::Char('v') => return self.verify(),
+            KeyCode::Char('x') => return self.stop(),
+            KeyCode::Char('p') if self.job.is_some() => self.shows_job = !self.shows_job,
+            KeyCode::Char('p') => self.say("Nothing has run yet. Press a to audit a file."),
             KeyCode::Char('?') => self.help = Some(0),
             KeyCode::Char('t') => self.look = self.look.other_mode(),
             KeyCode::Char('r') => {
                 self.say("Reading the files and their runs again.");
                 return self.read_again();
             }
+            KeyCode::Esc | KeyCode::Enter if self.shows_job => self.shows_job = false,
+            _ if self.shows_job => self.say_nothing_here(key),
             _ if self.open.is_some() => self.file_key(key),
             _ => self.files_key(key),
         }
@@ -362,13 +572,7 @@ impl State {
                 self.files.focus = FilesPanel::Table;
             }
             KeyCode::Enter => {
-                self.open = self.row().map(|row| FileView {
-                    file: row.file.clone(),
-                    place: 0,
-                    change: 0,
-                    panel: FilePanel::Places,
-                    scrolled: 0,
-                });
+                self.open = self.row().map(|row| FileView::new(row.file.clone()));
             }
             _ => self.say_nothing_here(key),
         }
@@ -428,6 +632,15 @@ impl State {
         self.said = Some(Said {
             text: text.into(),
             is_wrong: false,
+        });
+    }
+}
+
+impl State {
+    fn say_wrong(&mut self, text: Shown) {
+        self.said = Some(Said {
+            text,
+            is_wrong: true,
         });
     }
 }
