@@ -27,6 +27,7 @@ pub mod setup;
 pub mod stack;
 pub mod switches;
 pub mod triage;
+pub mod tui;
 pub mod typescript;
 pub mod update;
 pub mod verify;

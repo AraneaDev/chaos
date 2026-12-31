@@ -1,0 +1,124 @@
+//! `chaos tui`: the terminal app. The screen has the main thread and only draws and reads keys.
+//! `state` decides what a key or a message does, without a terminal or a file. The work has a
+//! thread of its own.
+
+mod canvas;
+mod kit;
+mod look;
+mod state;
+mod term;
+mod text;
+mod view;
+mod work;
+
+pub use look::Asked;
+
+use crate::cli::{fail, user_with_host};
+use crossterm::event::{Event as Input, KeyEventKind, poll, read};
+use look::Look;
+use state::{Action, Event, State};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use term::Guard;
+use text::shown;
+use work::Work;
+
+/// How long the screen waits for a key before it looks at what the work has to say.
+const WAIT: Duration = Duration::from_millis(50);
+
+/// `folder` is where the app works, as if it was started there.
+pub fn run(folder: Option<&Path>, asked: Asked) -> ExitCode {
+    if !term::is_there() {
+        return fail("chaos tui needs a terminal. For a script, use `chaos triage --json`.");
+    }
+    if let Some(folder) = folder
+        && let Err(error) = std::env::set_current_dir(folder)
+    {
+        return fail(&format!(
+            "cannot open the folder {}: {error}",
+            folder.display()
+        ));
+    }
+    let user = match user_with_host() {
+        Ok(user) => user,
+        Err(error) => return fail(&error),
+    };
+    let folder = match std::env::current_dir().and_then(|folder| folder.canonicalize()) {
+        Ok(folder) => folder,
+        Err(error) => return fail(&format!("cannot find the current folder: {error}")),
+    };
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let look = Look::of(asked, |name| std::env::var(name).ok());
+    let mut state = State::new(look, shown(name.to_string_lossy()), now());
+    let (send, events) = mpsc::channel();
+    let mut guard = match Guard::new() {
+        Ok(guard) => guard,
+        Err(error) => return fail(&format!("cannot use this terminal: {error}")),
+    };
+    let work = match Work::start(folder, user, send) {
+        Ok(work) => work,
+        Err(error) => {
+            drop(guard);
+            return fail(&error);
+        }
+    };
+    let code = turn(&mut guard, &mut state, &work, &events);
+    // The copies of the project are gone when this returns.
+    work.finish();
+    drop(guard);
+    match code {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => fail(&format!("cannot use this terminal any more: {error}")),
+    }
+}
+
+/// Draws and waits, until something asks to leave.
+fn turn(
+    guard: &mut Guard,
+    state: &mut State,
+    work: &Work,
+    events: &mpsc::Receiver<Event>,
+) -> std::io::Result<u8> {
+    let mut actions = state.start();
+    let mut is_old = true;
+    loop {
+        for action in std::mem::take(&mut actions) {
+            match action {
+                Action::Leave(code) => return Ok(code),
+                Action::Sleep => guard.sleep()?,
+                Action::Order(order) => work.send(order),
+            }
+            is_old = true;
+        }
+        if is_old {
+            guard.screen.draw(|frame| view::draw(state, frame))?;
+            is_old = false;
+        }
+        if poll(WAIT)? {
+            let event = match read()? {
+                Input::Key(key) if key.kind != KeyEventKind::Release => Event::Key(key),
+                Input::Paste(text) => Event::Paste(text),
+                Input::Resize(..) => Event::Redraw,
+                _ => continue,
+            };
+            actions.extend(state.update(event));
+            is_old = true;
+        }
+        while let Ok(event) = events.try_recv() {
+            actions.extend(state.update(event));
+            is_old = true;
+        }
+        is_old |= state.tick(now());
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CHAOS_TEST_TUI_PANIC").is_some() {
+            panic!("a panic on purpose");
+        }
+    }
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
+}

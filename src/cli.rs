@@ -11,6 +11,7 @@ use crate::runs::RunId;
 use crate::schedule::Progress;
 use crate::setup::{Answers, Context as SetupContext, SetupOptions, Terminal, setup, uninstall};
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
+use crate::tui::Asked;
 use crate::update::{DEFAULT_RELEASE_URL, Outcome, Request as UpdateRequest, self_update};
 use crate::verify::verify;
 use clap::{Parser, Subcommand};
@@ -44,6 +45,8 @@ enum Command {
     Ignore(IgnoreArgs),
     /// Audit several files one after another, and show the weakest first
     Triage(TriageArgs),
+    /// Do all of it in the terminal: see the weakest files, open one, audit and verify
+    Tui(TuiArgs),
     /// Serve the same as MCP tools over stdin and stdout
     Mcp,
     /// Show which languages this machine can run, and with a folder what an audit there uses
@@ -64,6 +67,18 @@ struct SetupArgs {
     /// The folder that holds your code, for `allowed_folders` in your settings
     #[arg(long, value_name = "DIR")]
     code_folder: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct TuiArgs {
+    /// The folder with the code. Without it, the one you are in
+    folder: Option<PathBuf>,
+    /// Colours for a light terminal
+    #[arg(long)]
+    light: bool,
+    /// Without the kanji, and with bars and signs of plain characters
+    #[arg(long)]
+    ascii: bool,
 }
 
 #[derive(clap::Args)]
@@ -220,6 +235,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(u8::from(error.use_stderr()));
         }
     };
+    // The screen has a thread of its own next to the runtime, so it does not start inside one.
+    if let Command::Tui(args) = &cli.command {
+        let asked = Asked {
+            light: args.light,
+            ascii: args.ascii,
+        };
+        return crate::tui::run(args.folder.as_deref(), asked);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
@@ -245,9 +268,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     Command::Triage(args) => run_triage(args, &user).await,
                     Command::Mcp => run_mcp(user).await,
                     Command::Check(args) => run_check(&args, &user),
-                    Command::Setup(_) | Command::Uninstall(_) | Command::SelfUpdate(_) => {
-                        ExitCode::SUCCESS
-                    }
+                    Command::Setup(_)
+                    | Command::Uninstall(_)
+                    | Command::SelfUpdate(_)
+                    | Command::Tui(_) => ExitCode::SUCCESS,
                 }
             });
             // A blocked read of stdin must not hold the process up once it is done.
@@ -258,7 +282,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn fail(message: &str) -> ExitCode {
+pub(crate) fn fail(message: &str) -> ExitCode {
     eprintln!("chaos: {message}");
     ExitCode::from(1)
 }
