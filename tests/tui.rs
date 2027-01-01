@@ -34,17 +34,19 @@ struct App {
     keys: Option<File>,
     reader: Option<JoinHandle<()>>,
     is_lost: Arc<AtomicBool>,
-    /// Kept open, so that the mode can still be asked for when the app is gone.
-    terminal: OwnedFd,
+    /// The side of the app. Kept open, so that on Linux what it wrote last stays there to read.
+    terminal: Option<OwnedFd>,
     before: libc::termios,
     seen: Arc<Mutex<Vec<u8>>>,
 }
 
-fn mode(terminal: &OwnedFd) -> libc::termios {
+/// Asked through our side, which both share the mode with. When the app ends, macOS takes its side
+/// away from everybody who has it open, since the app leads the session.
+fn mode(ours: &File) -> libc::termios {
     let mut mode = MaybeUninit::uninit();
     // SAFETY: tcgetattr fills the struct when it returns 0, which is checked.
     unsafe {
-        assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()), 0);
+        assert_eq!(libc::tcgetattr(ours.as_raw_fd(), mode.as_mut_ptr()), 0);
         mode.assume_init()
     }
 }
@@ -79,11 +81,13 @@ impl App {
             }
             (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
         };
-        let before = mode(&terminal);
+        let before = mode(&ours);
         let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
         if let Some(script) = script {
             command = Command::new("sh");
-            command.args(["-m", "-c", script, env!("CARGO_BIN_EXE_chaos")]);
+            // As an option of the shell itself, bash 3.2 forgets it, which is `sh` on macOS.
+            let script = format!("set -m; {script}");
+            command.args(["-c", &script, env!("CARGO_BIN_EXE_chaos")]);
         } else {
             command.arg("tui");
         }
@@ -133,7 +137,7 @@ impl App {
             keys: Some(ours),
             reader: Some(reader),
             is_lost,
-            terminal,
+            terminal: Some(terminal),
             before,
             seen,
         }
@@ -196,12 +200,21 @@ impl App {
         let status = self.wait();
         let status = status.expect("the app did not end by itself");
         self.is_given_back();
+        // With nobody left on that side the reader gets to the end of what was written.
+        self.terminal = None;
+        let reader = self.reader.take().unwrap();
+        let until = Instant::now() + PATIENCE;
+        while !reader.is_finished() {
+            assert!(Instant::now() < until, "something still has the terminal");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reader.join().unwrap();
         (status, self.output())
     }
 
     #[track_caller]
     fn is_given_back(&self) {
-        let now = mode(&self.terminal);
+        let now = mode(self.keys.as_ref().unwrap());
         let flags = |m: &libc::termios| (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc);
         assert_eq!(flags(&now), flags(&self.before));
         self.wait_for(0, LEAVES);
@@ -241,7 +254,7 @@ fn the_app_opens_and_gives_the_terminal_back() {
     let mut app = App::start(&project, &[]);
     let seen = app.wait_for(0, "quit");
     assert_ne!(
-        mode(&app.terminal).c_lflag,
+        mode(app.keys.as_ref().unwrap()).c_lflag,
         app.before.c_lflag,
         "no raw mode"
     );
