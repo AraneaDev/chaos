@@ -154,11 +154,16 @@ fn untouched(binary: &Path) {
     );
 }
 
-/// Starts `program` (a copy of `sleep`), retrying while another test's fork still holds the
-/// file open for writing.
+/// Starts `program`, a copy of Chaos that waits for its client, retrying while another test's fork
+/// still holds the file open for writing. A copy of `sleep` stops on a system where all such tools
+/// are one program that goes by its name.
 fn spawn_retrying(program: &Path) -> Child {
     for _ in 0..50 {
-        match Command::new(program).arg("30").stdin(Stdio::null()).spawn() {
+        match Command::new(program)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
             Ok(child) => return child,
             Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => {
                 thread::sleep(Duration::from_millis(20));
@@ -174,7 +179,7 @@ fn a_newer_release_replaces_the_binary_and_the_running_one_keeps_running() {
     let server = Server::release(&[]);
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("chaos");
-    fs::copy("/bin/sleep", &binary).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_chaos"), &binary).unwrap();
     let mut running = spawn_retrying(&binary);
 
     let outcome = update(&server.base(), &binary, "1.9.9", false).unwrap();
@@ -309,7 +314,11 @@ fn a_binary_a_package_manager_owns_is_refused_naming_it() {
     // `/usr/bin`.
     let dir = tempfile::tempdir().unwrap();
     let link = dir.path().join("chaos");
-    std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
+    let real = (fs::read_dir("/usr/bin").unwrap())
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_type().unwrap().is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
     let err = update(&server.base(), &link, "1.9.9", true).unwrap_err();
     assert!(err.to_string().contains("system package manager"), "{err}");
     assert!(server.hits().is_empty(), "{:?}", server.hits());

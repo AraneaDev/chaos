@@ -148,6 +148,8 @@ class Comparing(unittest.TestCase):
             ("if TYPE_CHECKING:\n    x = 1\n", "1", "2", "a type"),
             ("def f(a, *, b): pass\n", "*", "/", "the signature of a function"),
         ]:
+            if "[T: " in source and sys.version_info < (3, 12):
+                continue
             found, counts = gaps.compare(source, listing(), [changed(source, "Any", old, new)])
             self.assertEqual((found, dict(counts)), ([], {f"exception: {reason}": 1}))
 

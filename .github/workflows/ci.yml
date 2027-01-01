@@ -46,6 +46,8 @@ jobs:
             pytest==${{ matrix.pytest }} pytest-asyncio==1.5.0 pytest-cov==7.1.0 \
             pytest-randomly==5.1.0 pytest-xdist==3.9.0
           echo "CHAOS_TEST_PYTHON=$RUNNER_TEMP/chaos-py/bin/python" >> "$GITHUB_ENV"
+          # Some tests let Chaos find an interpreter by itself, which then needs pytest as well.
+          echo "$RUNNER_TEMP/chaos-py/bin" >> "$GITHUB_PATH"
 
       # The tests for PHP run the real PHPUnit, which Composer installs. The job `php` runs them
       # with the other versions.
