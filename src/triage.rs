@@ -10,7 +10,10 @@ use crate::limits::Machine;
 use crate::listen::{Begun, Listen};
 use crate::mutant::Outcome;
 use crate::project::{Language, Locator, SetupError, allowed_folder, git, language_off};
-use crate::report::{ProgressText, Report, Shown, Survivor, copy_is_left, name};
+use crate::report::{
+    PossibleWeakSpot, ProgressText, Report, Shown, Survivor, copy_is_left, failing, name,
+    next_step, score_text,
+};
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
 use crate::sandbox::Rules;
@@ -49,8 +52,8 @@ pub struct TriageRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TriageReport {
-    /// One for each file that was audited, weakest first: lowest score, then most missed. Those
-    /// without a score come last.
+    /// One for each file that was audited, weakest first: lowest score, then most missed, then most
+    /// possible weak spots. Those without a score come last, unless they have such spots.
     pub files: Vec<TriageRow>,
     /// The files that could not be audited, each reason once with its files.
     pub failed: Vec<FailedFile>,
@@ -177,13 +180,15 @@ impl TriageReport {
             out.push_str(&after);
         }
         let first = (self.files.iter())
-            .find(|row| row.survived + row.not_reached > 0)
+            .find(|row| row.survived + row.not_reached + row.possible.unwrap_or(0) > 0)
             .and_then(|row| row.run.as_ref().map(|run| (row, run)));
         if let Some((row, run)) = first {
             let _ = writeln!(
                 out,
-                "\nEverything about {}: chaos audit {}. After adding tests: verify {run}",
-                row.file, row.file
+                "\nEverything about {}: chaos audit {}. After {}: verify {run}",
+                row.file,
+                row.file,
+                next_step(row.possible.unwrap_or(0))
             );
         }
         out
@@ -194,10 +199,7 @@ impl TriageReport {
             return;
         }
         let scores: Vec<String> = (self.files.iter())
-            .map(|row| {
-                row.score
-                    .map_or_else(|| "no score".to_string(), |s| format!("score {s}"))
-            })
+            .map(|row| score_text(row.score, row.possible.unwrap_or(0)))
             .collect();
         let width = |f: &dyn Fn(&TriageRow) -> usize| self.files.iter().map(f).max().unwrap_or(0);
         let w_file = width(&|row| row.file.chars().count());
@@ -244,6 +246,20 @@ impl TriageReport {
                     let _ = writeln!(out, "{:w_file$}          {unused}", "");
                 }
             }
+            if let Some(worst) = &row.worst_possible {
+                let _ = writeln!(
+                    out,
+                    "{:w_file$}   worst possible: line {}  {}   {}   {}  ->  {}\n{:w_file$}          {}",
+                    "",
+                    worst.line,
+                    worst.function,
+                    name(worst.mutator),
+                    worst.original,
+                    worst.replacement,
+                    "",
+                    worst.why
+                );
+            }
         }
     }
 }
@@ -267,6 +283,17 @@ pub struct TriageRow {
     pub run: Option<String>,
     /// Absent when nothing could be scored.
     pub score: Option<u8>,
+    /// Only there with possible weak spots: the score says nothing about those, so the work on this
+    /// file is not finished, whatever the score is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_note: Option<String>,
+    /// Possible weak spots: changes that no test that works notices, while a test that was left out
+    /// could. They do not count in the score. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub possible: Option<usize>,
+    /// The worst of them, with the tests to repair. An audit of the file gives them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_possible: Option<PossibleWeakSpot>,
     pub mutants: usize,
     pub survived: usize,
     pub not_reached: usize,
@@ -631,6 +658,9 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         file: name.to_string(),
         run: report.run.clone(),
         score: report.score,
+        score_note: report.score_note.clone(),
+        possible: (report.possible > 0).then_some(report.possible),
+        worst_possible: report.possible_weak_spots.first().cloned(),
         mutants: report.mutants,
         survived: report.survived,
         not_reached: report.not_reached,
@@ -667,6 +697,9 @@ fn take_notes(notes: &mut Vec<String>, repeated: &mut Repeated, report: &Report,
             true => format!("{name}: {note}"),
             false => note.clone(),
         });
+    }
+    if !report.failing_tests.is_empty() {
+        add(failing(&report.failing_tests));
     }
     // No row shows it, and it is the same for every file but those of Rust.
     if report.fewer_workers_reason.as_deref() == Some(ONE_AT_A_TIME) {
@@ -1303,9 +1336,10 @@ fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) 
 fn weakest_first(rows: &mut [TriageRow]) {
     rows.sort_by_key(|row| {
         (
-            row.score.is_none(),
+            row.score.is_none() && row.possible.is_none(),
             row.score,
             Reverse(row.survived + row.not_reached),
+            Reverse(row.possible),
             row.file.clone(),
         )
     });

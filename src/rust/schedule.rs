@@ -406,6 +406,7 @@ async fn audit<'a, P: Listen>(
     // Only the tests of one program run side by side, so more lanes than that have nothing to do.
     lanes.truncate(seen.most_in_a_program().max(1));
     let mut one_lane = seen.one_lane;
+    tally.lock().unwrap().leave_out(&seen.left_out_tests());
     let reached = seen.reached();
     for &id in open.difference(&reached) {
         set(
@@ -424,6 +425,8 @@ async fn audit<'a, P: Listen>(
         one_lane = Some(why);
         fitting = 1;
     }
+    let later = round.unreliable_tests();
+    tally.lock().unwrap().leave_out(&later);
     say_less(work, &seen, &round);
     let doc_tests = try_doc_tests(work, &built.instrumented, tally, fitting, there).await?;
     tally.lock().unwrap().settle_all();
@@ -448,13 +451,16 @@ async fn audit<'a, P: Listen>(
     let mut unreliable: BTreeSet<usize> = round.unreliable.lock().unwrap().clone();
     let left_out = seen.left_out.iter();
     // The others have a note of their own.
-    let of_first = left_out.filter(|(_, (why, _))| *why != LeftOut::SeesSwitches);
+    let has_own = |why: &LeftOut| matches!(why, LeftOut::SeesSwitches | LeftOut::Fails);
+    let of_first = left_out.clone().filter(|(_, (why, _))| !has_own(why));
     unreliable.extend(of_first.map(|(&test, _)| test));
     let mut unreliable = seen.names(unreliable.into_iter());
+    let failing = left_out.filter(|(_, (why, _))| *why == LeftOut::Fails);
     unreliable.extend(doc_tests.unreliable);
     let results = Results {
         tests_used: seen.known.len() + doc_tests.used,
         unreliable_tests: unreliable,
+        failing_tests: seen.names(failing.map(|(&test, _)| test)),
         skips: seen.skips.clone(),
         no_test_loads_file: seen.reached().is_empty()
             && !doc_tests.has_reached

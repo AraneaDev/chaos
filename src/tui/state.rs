@@ -682,7 +682,7 @@ impl State {
             self.say("This file has no audit yet, so there is nothing to try again. Press a.");
             return Vec::new();
         };
-        if known.count.missed() == 0 {
+        if known.count.open() == 0 {
             self.say("Every mistake in this file is caught, so there is nothing to try again.");
             return Vec::new();
         }

@@ -334,14 +334,20 @@ fn title(
 }
 
 fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selected: bool) {
-    let fact: Shown = match &row.known {
-        Some(known) if known.is_part => "only a part".into(),
-        Some(known) if known.is_edited => "edited".into(),
-        _ => Shown::default(),
+    let fact = match &row.known {
+        Some(known) if known.is_part => "only a part",
+        Some(known) if known.is_edited => "edited",
+        _ => "",
+    };
+    let possible = row.known.as_ref().map_or(0, |known| known.count.possible);
+    let fact: Shown = match (possible, fact) {
+        (0, fact) => fact.into(),
+        (_, "") => shown(format!("{possible} possible")),
+        (_, fact) => shown(format!("{possible} possible, {fact}")),
     };
     let room = match fact.width() {
         0 => at.name,
-        wide => at.name - wide - 2,
+        wide => at.name.saturating_sub(wide + 2),
     };
     let x = c.path_with(3, y, room, &row.name, (quiet(is_selected), BOLD));
     c.put(x + 2, y, at.name, fact, LOOK);
@@ -364,7 +370,7 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
     };
     match known.count.score() {
         Some(score) => {
-            let (sign, ink) = sign(score);
+            let (sign, ink) = sign(score, possible);
             c.put(at.sign, y, at.score, sign, ink);
             c.number(y, at.score, score.into(), BOLD);
             if let Some((x, width)) = at.bar {

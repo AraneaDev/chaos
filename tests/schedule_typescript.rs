@@ -200,6 +200,7 @@ fn letter(outcome: &Outcome) -> char {
         Outcome::Survived { .. } => 'S',
         Outcome::NotReached => 'N',
         Outcome::NotMeasured { .. } => '?',
+        Outcome::Possible { .. } => 'P',
         Outcome::NotRun { .. } => '-',
     }
 }

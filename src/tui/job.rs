@@ -37,7 +37,9 @@ pub enum Part {
     },
     Done {
         score: Option<u8>,
+        /// With the possible weak spots.
         missed: usize,
+        possible: usize,
         seconds: u64,
         worst: Option<Worst>,
     },
@@ -68,7 +70,9 @@ pub enum News {
     Audited {
         name: Shown,
         score: Option<u8>,
+        /// With the possible weak spots.
         missed: usize,
+        possible: usize,
         /// Its line and its change, with the new code.
         worst: Option<(u32, Mutator, String)>,
     },
@@ -188,6 +192,7 @@ impl Job {
                 name,
                 score,
                 missed,
+                possible,
                 worst,
             } => {
                 let since = self.parts.iter().find(|p| p.name == name).map(|p| &p.part);
@@ -209,6 +214,7 @@ impl Job {
                     Part::Done {
                         score,
                         missed,
+                        possible,
                         seconds,
                         worst,
                     },
@@ -301,6 +307,8 @@ pub enum Ended {
 pub enum Checked {
     Caught,
     Missed,
+    /// Still a possible weak spot.
+    Possible,
     Gone,
     Unknown(Shown),
 }
@@ -314,10 +322,13 @@ pub fn checked(report: &VerifyReport) -> BTreeMap<u32, Checked> {
         .still_missed
         .iter()
         .map(|c| (c.number, Checked::Missed));
+    let possible = report.still_possible.iter();
+    let possible = possible.map(|c| (c.number, Checked::Possible));
     let gone = report.gone.iter().map(|c| (c.number, Checked::Gone));
     let unknown = report.unknown.iter();
     let unknown = unknown.map(|c| (c.change.number, Checked::Unknown(shown(&c.reason))));
-    caught.chain(missed).chain(gone).chain(unknown).collect()
+    let open = missed.chain(possible);
+    caught.chain(open).chain(gone).chain(unknown).collect()
 }
 
 /// `3 now caught, 2 still missed`, with the words of the command.
@@ -325,6 +336,7 @@ pub fn verified(report: &VerifyReport) -> Shown {
     let parts = [
         (report.now_caught.len(), "now caught"),
         (report.still_missed.len(), "still missed"),
+        (report.still_possible.len(), "still possible weak spots"),
         (report.gone.len(), "gone"),
         (report.unknown.len(), "unknown"),
         (report.not_checked, "not checked"),

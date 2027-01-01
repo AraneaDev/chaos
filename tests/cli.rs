@@ -50,7 +50,7 @@ fn failing_tests_exit_1_and_name_them() {
     let project = Project::priced();
     project.write(
         "tests/test_price.py",
-        &format!("{PRICE_TESTS}\n\ndef test_broken():\n    assert total(1, 1) == 3\n"),
+        "from price import total\n\n\ndef test_broken():\n    assert total(1, 1) == 3\n",
     );
     let (code, out, err) = run(&project, &["audit", "price.py"]);
     assert_eq!(code, 1, "{out}");
@@ -1058,7 +1058,7 @@ fn a_memory_limit_that_does_nothing_is_told_once() {
 fn copy_notes_are_printed_when_the_audit_fails() {
     let project = Project::priced();
     project.write(
-        "tests/test_broken.py",
+        "tests/test_price.py",
         "from price import total\n\n\ndef test_broken():\n    assert total(1, 1) == -1\n",
     );
     common::git(&project.repo, &["init", "-q"]);
@@ -1126,6 +1126,9 @@ fn verified(project: &Project, report: &serde_json::Value, args: &[&str]) -> ser
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["run"], id);
     let mut numbers: Vec<u64> = LISTS.iter().flat_map(|l| numbers_in(&json, l)).collect();
+    if json.get("still_possible").is_some() {
+        numbers.extend(numbers_in(&json, "still_possible"));
+    }
     numbers.sort_unstable();
     assert_eq!(numbers, missed_in(&before), "{json}");
     assert_eq!(saved_run(project, id), before);
@@ -1141,11 +1144,14 @@ fn numbers_in(json: &serde_json::Value, list: &str) -> Vec<u64> {
     list.iter().map(|m| m["number"].as_u64().unwrap()).collect()
 }
 
-/// The numbers of what survived or was not reached in a saved run.
+/// The numbers of what survived, was not reached or is a possible weak spot in a saved run.
 fn missed_in(saved: &serde_json::Value) -> Vec<u64> {
     let mutants = saved["mutants"].as_array().unwrap().iter();
     mutants
-        .filter(|m| m["result"] == "not_reached" || m["result"].get("survived").is_some())
+        .filter(|m| {
+            let is = |kind| m["result"].get(kind).is_some();
+            m["result"] == "not_reached" || is("survived") || is("possible")
+        })
         .map(|m| m["number"].as_u64().unwrap())
         .collect()
 }
@@ -1299,7 +1305,7 @@ fn a_failing_test_suite_is_an_error_and_not_all_caught() {
     let id = report["run"].as_str().unwrap();
     project.write(
         "tests/test_price.py",
-        &format!("{PRICE_TESTS}\n\ndef test_broken():\n    assert total(1, 1) == 3\n"),
+        "from price import total\n\n\ndef test_broken():\n    assert total(1, 1) == 3\n",
     );
     let (code, out, err) = run(&project, &["verify", id]);
     assert_eq!(code, 1, "{out}");
@@ -1307,6 +1313,48 @@ fn a_failing_test_suite_is_an_error_and_not_all_caught() {
     let (_, _, of_audit) = run(&project, &["audit", "price.py"]);
     assert_eq!(err, of_audit, "the same as for an audit");
     assert!(err.contains("fail without any change"), "{err}");
+    assert_eq!(project.sandboxes(), 0);
+}
+
+#[test]
+fn a_failing_test_beside_good_ones_leaves_possible_weak_spots_until_it_is_repaired() {
+    let project = Project::priced();
+    let broken = |expected: u32| {
+        let test = format!("\n\ndef test_broken():\n    assert total(1, 1) == {expected}\n");
+        project.write("tests/test_price.py", &format!("{PRICE_TESTS}{test}"));
+    };
+    broken(3);
+    let report = audited(&project, &["price.py"]);
+    let failing = serde_json::json!(["tests/test_price.py::test_broken"]);
+    assert_eq!(report["failing_tests"], failing, "{report}");
+    let possible = report["possible"].as_u64().unwrap();
+    assert!(possible > 0, "{report}");
+    let note = report["score_note"].as_str().unwrap();
+    assert!(note.starts_with("Not finished: "), "{note}");
+    let spots = report["possible_weak_spots"].as_array().unwrap();
+    assert_eq!(spots.len() as u64, possible);
+    assert!(spots.iter().any(|spot| spot["left_out_tests"] == failing));
+
+    // The results of the run are used again, and it says all of this again.
+    let again = audited(&project, &["price.py"]);
+    for key in ["failing_tests", "possible", "score_note"] {
+        assert_eq!(again[key], report[key], "{key}");
+    }
+    let number = spots[0]["number"].to_string();
+    let id = report["run"].as_str().unwrap();
+    let (code, _, err) = run(&project, &["ignore", id, &number, "--reason", "it is fine"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("possible weak spot"), "{err}");
+
+    let json = verified(&project, &report, &[]);
+    assert_eq!(
+        json["still_possible"].as_array().unwrap().len() as u64,
+        possible
+    );
+    broken(2);
+    let json = verified(&project, &report, &[]);
+    assert!(json.get("still_possible").is_none(), "{json}");
+    assert!(json.get("failing_tests").is_none(), "{json}");
     assert_eq!(project.sandboxes(), 0);
 }
 

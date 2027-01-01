@@ -234,6 +234,10 @@ fn audited(report: &Report) -> Ended {
             report.survived, report.not_reached
         ),
     };
+    if report.possible > 0 {
+        let spots = many(report.possible, "possible weak spot");
+        says += &format!(" Not finished: {spots}, with tests to repair first.");
+    }
     if report.stopped_at_time_limit {
         says += " The time was up before all mistakes were tried.";
     }
@@ -273,7 +277,8 @@ fn tell_of_several(teller: &Teller, event: &TriageEvent<'_>) {
         TriageEvent::Audited(row) => News::Audited {
             name: shown(&row.file),
             score: row.score,
-            missed: row.survived + row.not_reached,
+            missed: row.survived + row.not_reached + row.possible.unwrap_or(0),
+            possible: row.possible.unwrap_or(0),
             worst: row.worst.as_ref().map(|worst| {
                 let to = worst.replacements.first().cloned();
                 (worst.line, worst.mutator, to.unwrap_or_default())

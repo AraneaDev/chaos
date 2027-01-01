@@ -161,6 +161,14 @@ pub enum IgnoredError {
         "change #{number} of run {run} has no result in that run, and only a change that survived or was not reached can be ignored. Nothing is written."
     )]
     NoResult { run: RunId, number: u32 },
+    #[error(
+        "change #{number} of run {run} is a possible weak spot: whether the tests notice it is only known once these tests work: {tests}. Repair them and check the run again, and ignore it then if no test should notice it. Nothing is written."
+    )]
+    OnlyPossible {
+        run: RunId,
+        number: u32,
+        tests: String,
+    },
     #[error("change #{number} of run {run} is not ignored, so nothing is written")]
     NotIgnored { run: RunId, number: u32 },
     #[error(
@@ -618,6 +626,14 @@ fn apply(
                     SavedResult::Killed { .. } | SavedResult::TimedOut => {
                         let run = run_id();
                         return Err(IgnoredError::Caught { run, number }.into());
+                    }
+                    SavedResult::Possible { tests, .. } => {
+                        return Err(IgnoredError::OnlyPossible {
+                            run: run_id(),
+                            number,
+                            tests: tests.shown(),
+                        }
+                        .into());
                     }
                     SavedResult::NotMeasured { .. }
                     | SavedResult::NotRun { .. }

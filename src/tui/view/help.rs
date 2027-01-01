@@ -43,6 +43,7 @@ const RIGHT: &[(&str, &[Hint])] = &[
             ("caught", "a test failed because of it"),
             ("missed", "tests ran it and still passed"),
             ("not run", "no test gets to that code"),
+            ("possible", "a broken test may see it"),
         ],
     ),
     (

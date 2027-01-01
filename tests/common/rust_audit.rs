@@ -3,6 +3,7 @@
 use crate::common::told::Told;
 use crate::rust::{Opened, Repo};
 use chaos::config::Settings;
+use chaos::left_out::Reach;
 use chaos::limits::Machine;
 use chaos::mutant::Outcome;
 use chaos::rust::schedule::{Context, test_mutants};
@@ -164,6 +165,20 @@ impl Audited {
         assert!(matches!(outcome, Outcome::Survived { .. }), "{outcome:?}");
     }
 
+    /// A possible weak spot, with these tests to repair first.
+    #[track_caller]
+    pub fn is_possible(&self, change: (&str, &str), reach: Reach, tests: &[&str]) {
+        match self.of(change) {
+            Outcome::Possible {
+                reach: by,
+                tests: of,
+            } => {
+                assert_eq!((*by, &*of.names), (reach, &*strings(tests)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[track_caller]
     pub fn is_not_measured(&self, change: (&str, &str), why: &str) {
         match self.of(change) {
@@ -171,6 +186,10 @@ impl Audited {
             other => panic!("{other:?}"),
         }
     }
+}
+
+fn strings(all: &[&str]) -> Vec<String> {
+    all.iter().map(|one| one.to_string()).collect()
 }
 
 /// All files and links below a folder, each with when it changed.

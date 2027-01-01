@@ -4,6 +4,7 @@
 use super::Work;
 use super::known::{Tests, Usable};
 use super::lane::{Lane, Ran, Source};
+use crate::left_out::LeftOutTests;
 use crate::mutant::Outcome;
 use crate::php::session::{End, JobEnd, TestResult};
 use crate::process::Signal;
@@ -29,6 +30,12 @@ pub struct Seen {
     pub unreliable: BTreeSet<String>,
     /// Tests of `Selection::rest` that fail.
     failing: BTreeSet<String>,
+    /// Tests that fail on the original file too.
+    pub broken: BTreeSet<String>,
+    /// All of these, with what they reach.
+    pub left_out: LeftOutTests,
+    /// What to say of the first in `broken` when there is no test that can be used.
+    pub failure: Option<Failure>,
     /// What only tests that cannot be used have reached.
     unusably_reached: BTreeSet<u32>,
     /// What such tests have reached, also when others did too. These cannot survive, since a test
@@ -57,7 +64,8 @@ pub struct Seen {
 impl Seen {
     /// The names of tests that decide nothing.
     pub fn unusable(&self) -> BTreeSet<String> {
-        self.unreliable.union(&self.failing).cloned().collect()
+        let all = self.unreliable.iter().chain(&self.failing);
+        all.chain(&self.broken).cloned().collect()
     }
 
     /// Whether a mutant that no test has reached is really not reached.
@@ -95,10 +103,7 @@ impl Seen {
     /// What tests that can be used have reached.
     fn reached(&self) -> BTreeSet<u32> {
         let unusable = self.unusable();
-        let is_usable = |test: &&TestResult| {
-            let name = test.method.as_ref().unwrap_or(&test.id);
-            test.passed && !unusable.contains(name)
-        };
+        let is_usable = |test: &&TestResult| test.passed && !unusable.contains(name_of(test));
         let ends = self.runs.iter().map(|run| &run.end);
         let reached = ends.flat_map(|end| {
             let tests = end.tests.iter().filter(is_usable);
@@ -111,27 +116,41 @@ impl Seen {
     fn take(&mut self, work: &Work<'_>, files: &[PathBuf], end: JobEnd) -> Result<(), Failure> {
         self.note(work, &end)?;
         let unusable = self.unusable();
-        let is_usable = |test: &&TestResult| {
-            let name = test.method.as_ref().unwrap_or(&test.id);
-            test.passed && !unusable.contains(name)
-        };
+        let is_usable = |test: &&TestResult| test.passed && !unusable.contains(name_of(test));
         let (usable, not) = (end.tests.iter()).partition::<Vec<_>, _>(is_usable);
         let not: Vec<_> = not.into_iter().filter(|test| !test.blocked).collect();
         let reached = not.iter().flat_map(|test| &test.reached);
         self.unusably_reached.extend(reached.clone());
         self.no_answer.extend(reached);
+        for test in &not {
+            let reached = test.reached.iter().chain(&end.loading).copied();
+            // One of a file that does not load the audited file may never get to it.
+            let is_near = reached.clone().next().is_some() || self.broken.contains(name_of(test));
+            let is_unfinished = !test.passed && is_near;
+            self.left_out.add(name_of(test), reached, is_unfinished);
+        }
         if !not.is_empty() {
             // Any test can notice these.
             self.no_answer.extend(&end.loading);
         }
         let usable = !usable.is_empty();
         if usable {
+            let is_whole = end.end == (End::Finished { code: 0 })
+                && !end.has_failed()
+                && !end.stopped_early
+                && end.tests.iter().all(|test| is_usable(&test));
+            let always_fails = |test: &&TestResult| {
+                !test.passed && (test.blocked || self.broken.contains(name_of(test)))
+            };
+            let is_same_again = |test: &TestResult| is_usable(&test) || always_fails(&test);
             self.runs.push(Usable {
                 files: files.to_vec(),
-                is_whole: end.end == (End::Finished { code: 0 })
-                    && !end.has_failed()
-                    && !end.stopped_early
-                    && end.tests.iter().all(|test| is_usable(&test)),
+                is_whole,
+                is_repeatable: is_whole
+                    || !self.broken.is_empty()
+                        && matches!(end.end, End::Finished { .. })
+                        && !end.stopped_early
+                        && end.tests.iter().all(is_same_again),
                 end,
             });
         } else {
@@ -208,6 +227,10 @@ pub async fn first_run(
             let running = run.end.unfinished.as_ref();
             seen.still_running = running.and_then(|test| test.id.clone());
             let of_running = keep_finished(&mut run.end);
+            if let Some(running) = &seen.still_running {
+                let reached = of_running.iter().copied();
+                seen.left_out.add(running, reached, false);
+            }
             seen.no_answer.extend(of_running);
             lane.know(&run.end);
             seen.note_skips_of_ring(&run.end);
@@ -350,9 +373,9 @@ fn described(failing: &[(String, String)]) -> Vec<String> {
     all
 }
 
-/// Something does not pass. When it does not on the file of the project either, that is the error,
-/// and when it still does not on the changed file, Chaos is at fault. Else those tests cannot be
-/// used, and this gives the last run.
+/// Something does not pass. When tests do not on the file of the project either, they are left out.
+/// That is the error when PHPUnit cannot run the tests there. When others still do not pass on the
+/// changed file, Chaos is at fault. Else those cannot be used either, and this gives the last run.
 async fn settle(
     lane: &mut Lane<'_>,
     seen: &mut Seen,
@@ -368,6 +391,7 @@ async fn settle(
         return Err(too_slow);
     }
     let own = failing(&original.end);
+    let is_own = |name: &String| own.iter().any(|(own, _)| own == name);
     if !own.is_empty() {
         if original.end.tests.is_empty() {
             let mut text = format!("{RUNNER} cannot run the tests:");
@@ -381,10 +405,16 @@ async fn settle(
         }
         let said = own.iter().map(|(_, message)| message.as_str());
         let said: Vec<&str> = said.chain([original.end.output.as_str()]).collect();
-        return Err(Failure::TestsFail {
+        let failure = Failure::TestsFail {
             names: described(&own),
             output: said.join("\n"),
-        });
+        };
+        // Without its end nobody knows what the other tests do.
+        let has_ended = matches!(original.end.end, End::Finished { .. });
+        if !has_ended || !suspects.iter().all(|(name, _)| is_own(name)) {
+            return Err(failure);
+        }
+        seen.failure.get_or_insert(failure);
     }
     let again = run(lane, files, Source::Changed(None), until, notes).await?;
     if again.end.end == End::TimedOut {
@@ -392,7 +422,8 @@ async fn settle(
     }
     let still = failing(&again.end);
     let is_suspect = |(name, _): &&(String, String)| suspects.iter().any(|(s, _)| s == name);
-    let broken: Vec<_> = still.iter().filter(is_suspect).cloned().collect();
+    let broken = still.iter().filter(is_suspect);
+    let broken: Vec<_> = broken.filter(|(name, _)| !is_own(name)).cloned().collect();
     if !broken.is_empty() || !matches!(again.end.end, End::Finished { .. }) {
         return Err(match again.stopped_by {
             Some(signal) => Failure::Stopped {
@@ -405,20 +436,39 @@ async fn settle(
         });
     }
     // A class or a data provider that failed takes all its tests along.
-    for (name, _) in suspects.iter().chain(&still) {
+    for (name, _) in suspects.iter().chain(&still).chain(&own) {
         let tests = again.end.tests.iter().filter(|test| {
-            let method = test.method.as_ref().unwrap_or(&test.id);
+            let method = name_of(test);
             let class = method.rsplit_once("::").map(|(class, _)| class);
             test.id == *name || method == name || class == Some(name)
         });
-        let names = tests.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
-        seen.unreliable.extend(names);
+        let mut names: BTreeSet<String> = tests.map(|test| name_of(test).clone()).collect();
+        if !is_own(name) || !suspects.iter().any(|(suspect, _)| suspect == name) {
+            seen.unreliable.extend(names);
+            continue;
+        }
+        if names.is_empty() {
+            names.insert(name.clone());
+        }
+        for name in &names {
+            seen.left_out.add(name, [], true);
+        }
+        seen.broken.extend(names);
     }
+    seen.unreliable.retain(|name| !seen.broken.contains(name));
     let is_out = |test: &&TestResult| {
-        let name = test.method.as_ref().unwrap_or(&test.id);
-        seen.unreliable.contains(name)
+        let name = name_of(test);
+        seen.unreliable.contains(name) || seen.broken.contains(name)
     };
     let not_used = first.end.tests.iter().filter(is_out);
+    for test in not_used.clone() {
+        let reached = test.reached.iter().copied();
+        seen.left_out.add(name_of(test), reached, false);
+    }
+    if let Some((test, id)) = (first.end.unfinished.iter()).find_map(|t| Some((t, t.id.as_ref()?)))
+    {
+        seen.left_out.add(id, test.reached.iter().copied(), false);
+    }
     let running = first.end.unfinished.iter().flat_map(|test| &test.reached);
     let by_them: BTreeSet<u32> = (not_used.flat_map(|test| &test.reached))
         .chain(running)
@@ -484,6 +534,11 @@ pub async fn try_rest(
             continue;
         }
         seen.files_not_tried += 1;
+        if let Some(file) = files.first().filter(|_| !reached.is_empty()) {
+            let name = file.strip_prefix(&work.ctx.project.root).unwrap_or(file);
+            let reached = reached.iter().copied();
+            (seen.left_out).add(&name.to_string_lossy(), reached, true);
+        }
         seen.no_answer.append(&mut reached);
         match why_not {
             WhyNot::Slow => seen.files_cut_short = true,
@@ -492,6 +547,11 @@ pub async fn try_rest(
         }
     }
     Ok(())
+}
+
+/// As a person calls it: every data set of a method has the same name.
+fn name_of(test: &TestResult) -> &String {
+    test.method.as_ref().unwrap_or(&test.id)
 }
 
 /// PHPUnit calls a test incomplete that is not written yet, so that one is the same everywhere.
@@ -535,7 +595,7 @@ fn take_rest(
         bad.extend(files.iter().filter(|file| !has_tests(file)));
     }
     seen.files_not_tried += bad.len();
-    let names = not_used.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
+    let names = not_used.map(|test| name_of(test).clone());
     seen.failing.extend(names);
     let reaching = end.tests.iter().filter(|test| !test.reached.is_empty());
     let reaching: BTreeSet<&PathBuf> = reaching.map(|test| &test.file).collect();

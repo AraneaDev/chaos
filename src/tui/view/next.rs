@@ -37,6 +37,7 @@ impl Next {
 
 const SEE: Hint = ("enter", "see what the tests miss");
 const RESULT: Hint = ("enter", "see its result");
+const REPAIR: Hint = ("enter", "see which tests to repair");
 const AUDIT: Hint = ("a", "audit this file");
 
 pub fn of(state: &State, sum: &Sum) -> Next {
@@ -78,7 +79,7 @@ pub fn of(state: &State, sum: &Sum) -> Next {
             AUDIT,
         );
     }
-    if sum.with > 0 && sum.count.missed() + sum.without + sum.edited == 0 && row.whole().is_some() {
+    if sum.with > 0 && sum.count.open() + sum.without + sum.edited == 0 && row.whole().is_some() {
         let says = "Your tests catch every mistake that has a result.";
         let how = &[
             "Nothing to do. Audit a file again with ",
@@ -150,6 +151,16 @@ fn of_row(state: &State, sum: &Sum, row: &Row) -> Next {
         ];
         return Next::new(name, says, how, RESULT);
     }
+    if count.missed() == 0 && count.possible > 0 {
+        let spots = many(count.possible, "possible weak spot");
+        let says = shown(format!("is not finished: {spots} open."));
+        let how = &[
+            "Press ",
+            "enter",
+            " to see which tests to repair. Until then nobody knows.",
+        ];
+        return Next::new(name, says, how, REPAIR);
+    }
     let Some(score) = count.score() else {
         let how = &["Press ", "enter", " to see why."];
         return Next::new(
@@ -173,7 +184,7 @@ fn of_row(state: &State, sum: &Sum, row: &Row) -> Next {
         };
     }
     let is_weakest = state.files.row == 0 && state.files.search.is_empty();
-    let only = match sign(score).0 {
+    let only = match sign(score, 0).0 {
         super::score::MISSED => "only ",
         _ => "",
     };

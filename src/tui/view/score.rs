@@ -13,6 +13,8 @@ const FINE: u8 = 80;
 /// The marks of a missed mistake and of one in code that no test runs.
 pub const MISSED: &str = "×";
 pub const NOT_RUN: &str = "○";
+/// Of one that only a test that was left out could notice.
+pub const POSSIBLE: &str = "?";
 
 /// The digits, three rows high.
 const DIGITS: [[&str; 3]; 10] = [
@@ -31,17 +33,19 @@ const DIGITS: [[&str; 3]; 10] = [
 pub const HIGH: u16 = 3;
 pub const LOW: u16 = 2;
 
-pub fn sign(score: u8) -> (&'static str, Ink) {
+/// Nothing is fine as long as there are possible weak spots.
+pub fn sign(score: u8, possible: usize) -> (&'static str, Ink) {
     match score {
         0..WEAK => (MISSED, WRONG),
         WEAK..FINE => (signs::LOOK, LOOK),
+        _ if possible > 0 => (POSSIBLE, LOOK),
         _ => (signs::FINE, GOOD),
     }
 }
 
 /// The score in large digits. Returns the cell after it.
-pub fn large(c: &mut Canvas, mut x: u16, y: u16, score: u8) -> u16 {
-    let ink = Ink(sign(score).1.0, true);
+pub fn large(c: &mut Canvas, mut x: u16, y: u16, score: u8, possible: usize) -> u16 {
+    let ink = Ink(sign(score, possible).1.0, true);
     let end = c.area().width;
     if c.look.ascii {
         // Digits of blocks cannot be read when the blocks are other characters.
@@ -62,6 +66,7 @@ pub fn bar(c: &mut Canvas, x: u16, y: u16, width: u16, count: &Count, rest: usiz
         (count.caught + count.timed_out, "━", GOOD),
         (count.survived, MISSED, WRONG),
         (count.not_reached, NOT_RUN, LOOK),
+        (count.possible, POSSIBLE, LOOK),
         (rest, "─", Ink(Role::Line, false)),
     ];
     // Without colours each part has a sign of its own.
@@ -107,10 +112,16 @@ pub fn numbers(c: &mut Canvas, x: u16, y: u16, count: &Count, more: &[(usize, &'
         (count.survived, "missed by the tests", WRONG),
         (count.not_reached, "in code that no test runs", LOOK),
     ];
+    let possible = (count.possible, "possible weak spots", LOOK);
+    parts.extend(Some(possible).filter(|(number, ..)| *number > 0));
     parts.extend(more.iter().filter(|(number, ..)| *number > 0));
     let width =
         |(number, what, _): &(usize, &str, Ink)| (number.to_string().len() + 1 + what.len()) as u16;
-    for (at, short) in [(1, "missed"), (2, "not run")] {
+    let shorter = [(1, "missed"), (2, "not run"), (3, "possible")];
+    for (at, short) in { shorter }
+        .into_iter()
+        .take(2 + usize::from(count.possible > 0))
+    {
         let wide: u16 = parts.iter().map(|part| width(part) + 4).sum();
         if x + wide > end + 4 {
             parts[at].1 = short;
@@ -153,13 +164,13 @@ pub fn summary(
         return numbers(c, 0, y + 1, count, more);
     };
     if !is_high {
-        let (sign, ink) = sign(score);
+        let (sign, ink) = sign(score, count.possible);
         let x = c.put(0, y, end, sign, ink) + 1;
         let x = c.put(x, y, end, shown(score.to_string()), Ink(ink.0, true)) + 2;
         c.parts(x, y, end, sentence);
         return numbers(c, x, y + 1, count, more);
     }
-    let x = large(c, 0, y, score) + 2;
+    let x = large(c, 0, y, score, count.possible) + 2;
     c.parts(x, y, end, sentence);
     bar(c, x, y + 1, (end - x).min(60), count, 0);
     numbers(c, x, y + 2, count, more);

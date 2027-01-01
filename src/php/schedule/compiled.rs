@@ -23,7 +23,7 @@ pub async fn try_compiled(
     first: &[Usable],
     changes: usize,
 ) -> Result<(), Failure> {
-    let whole: Vec<&Usable> = first.iter().filter(|run| run.is_whole).collect();
+    let whole: Vec<&Usable> = first.iter().filter(|run| run.is_repeatable).collect();
     let files: BTreeSet<&PathBuf> = whole.iter().flat_map(|run| &run.end.files).collect();
     let files: Vec<PathBuf> = files.into_iter().cloned().collect();
     let wait = wait_to_compile(&files).as_millis() as u64;
@@ -88,6 +88,7 @@ mod tests {
             files: vec![],
             end,
             is_whole: true,
+            is_repeatable: true,
         };
         // It takes 300 ms, and a run is 25 ms shorter.
         assert!(!is_worth_it(&[&run], 0, 24));

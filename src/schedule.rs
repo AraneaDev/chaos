@@ -13,6 +13,7 @@ pub(crate) mod trial;
 mod warm;
 
 use crate::config::Settings;
+use crate::left_out::LeftOutTests;
 use crate::limits::{Machine, Process};
 use crate::listen::Listen;
 use crate::mutant::{Mutant, Outcome};
@@ -82,6 +83,8 @@ pub struct Results {
     pub other_files_not_tried: usize,
     /// Tests that fail alone and pass together with the others, so they depend on those.
     pub unreliable_tests: Vec<String>,
+    /// Tests that fail without any change to the code, beside others too.
+    pub failing_tests: Vec<String>,
     /// The tests of the run without a change, with those that were skipped in it.
     pub skips: Skips,
     pub no_test_loads_file: bool,
@@ -357,6 +360,7 @@ async fn audit<P: Listen>(
             files_left_out: env.ctx.selection.total(),
             other_files_not_tried: env.ctx.selection.rest.len(),
             unreliable_tests: Vec::new(),
+            failing_tests: Vec::new(),
             skips: Skips::default(),
             no_test_loads_file: false,
             still_running: None,
@@ -380,6 +384,13 @@ async fn audit<P: Listen>(
     {
         return Err(Failure::OtherCopyLoaded { path });
     }
+
+    if let Some(failure) = seen.failure.take()
+        && seen.tests.is_empty()
+    {
+        return Err(failure);
+    }
+    board.leave_out(&seen.left_out);
 
     let reached = seen.reached();
     let not_reached = written.difference(&reached).copied();
@@ -429,6 +440,7 @@ async fn audit<P: Listen>(
         };
         board.set(id, outcome);
     }
+    board.leave_out(&seen.left_out);
     let all_tried = !rest.files_cut_short && rest.files_stopped.is_none();
     let no_test_loads_file = !seen.loaded && seen.knows_all() && all_tried;
     let outcomes = board.take_outcomes();
@@ -444,6 +456,7 @@ async fn audit<P: Listen>(
             .saturating_sub(seen.files_used + seen.files_skipped),
         other_files_not_tried: seen.files_skipped + rest.files_not_tried,
         unreliable_tests: seen.unreliable,
+        failing_tests: seen.failing,
         skips: seen.skips,
         no_test_loads_file,
         still_running: seen.still_running,
@@ -481,7 +494,12 @@ pub(crate) const STOPPED_BY_SETTING: &str = "PHPUnit stopped at";
 
 /// The outcomes so far. Tells who listens each new one, and how far it is after it.
 pub(crate) struct Tally<P> {
+    /// As the tests that work gave them. Who listens, and who takes them, gets them with `left_out`
+    /// counted.
     outcomes: BTreeMap<u32, Outcome>,
+    left_out: LeftOutTests,
+    /// What was told last of those that `left_out` can change.
+    told: BTreeMap<u32, Outcome>,
     /// Those that are not done yet, although they have an outcome.
     unsettled: BTreeSet<u32>,
     total: usize,
@@ -495,9 +513,39 @@ impl<P: Listen> Tally<P> {
         listen.progress(Progress { done: 0, total });
         Tally {
             outcomes: BTreeMap::new(),
+            left_out: LeftOutTests::default(),
+            told: BTreeMap::new(),
             unsettled: BTreeSet::new(),
             total,
             listen,
+        }
+    }
+
+    /// More tests that were left out. A change that one of them gets to is at most a possible weak
+    /// spot from now on.
+    pub fn leave_out(&mut self, tests: &LeftOutTests) {
+        self.left_out.extend(tests);
+        self.tell_again();
+    }
+
+    /// Tells those that are not what they were by what is known of the tests that were left out.
+    fn tell_again(&mut self) {
+        for (&id, outcome) in &self.outcomes {
+            let now = self.left_out.judge(id, outcome);
+            if self.told.get(&id).unwrap_or(outcome) != &now {
+                self.listen.outcome(id, &now);
+                self.told.insert(id, now);
+            }
+        }
+    }
+
+    fn tell_outcome(&mut self, id: u32, outcome: &Outcome) {
+        let now = self.left_out.judge(id, outcome);
+        self.listen.outcome(id, &now);
+        if now == *outcome {
+            self.told.remove(&id);
+        } else {
+            self.told.insert(id, now);
         }
     }
 
@@ -520,14 +568,18 @@ impl<P: Listen> Tally<P> {
 
     /// The first run got to none of these. That is only for who listens.
     pub fn unreached(&self, ids: impl IntoIterator<Item = u32>) {
-        let ids: Vec<u32> = ids.into_iter().collect();
+        let is_unreached = |id: &u32| {
+            let judged = self.left_out.judge(*id, &Outcome::NotReached);
+            judged == Outcome::NotReached
+        };
+        let ids: Vec<u32> = ids.into_iter().filter(is_unreached).collect();
         if !ids.is_empty() {
             self.listen.unreached(&ids);
         }
     }
 
     pub fn set(&mut self, id: u32, outcome: Outcome) {
-        self.listen.outcome(id, &outcome);
+        self.tell_outcome(id, &outcome);
         self.outcomes.insert(id, outcome);
         self.unsettled.remove(&id);
         self.tell();
@@ -535,7 +587,7 @@ impl<P: Listen> Tally<P> {
 
     /// An outcome that something still has to be done for. It counts as done after `settle`.
     pub fn set_for_now(&mut self, id: u32, outcome: Outcome) {
-        self.listen.outcome(id, &outcome);
+        self.tell_outcome(id, &outcome);
         self.outcomes.insert(id, outcome);
         self.unsettled.insert(id);
         self.tell();
@@ -562,6 +614,17 @@ impl<P: Listen> Tally<P> {
     }
 
     pub fn take(&mut self) -> BTreeMap<u32, Outcome> {
+        self.tell_again();
+        let outcomes = std::mem::take(&mut self.outcomes);
+        let judged = outcomes.into_iter().map(|(id, outcome)| {
+            let judged = self.left_out.judge(id, &outcome);
+            (id, judged)
+        });
+        judged.collect()
+    }
+
+    /// The outcomes as the tests that work gave them, for who puts them with those of others.
+    pub fn take_raw(&mut self) -> BTreeMap<u32, Outcome> {
         std::mem::take(&mut self.outcomes)
     }
 }
@@ -576,6 +639,10 @@ impl<P: Listen> Board<P> {
                 running: None,
             }),
         }
+    }
+
+    fn leave_out(&self, tests: &LeftOutTests) {
+        self.state.lock().unwrap().tally.leave_out(tests);
     }
 
     fn unreached(&self, ids: impl IntoIterator<Item = u32>) {

@@ -1,4 +1,6 @@
 use super::*;
+use crate::left_out::{Named, Reach};
+use crate::mutant::Outcome;
 use crate::project::git::test_git;
 use crate::schedule::ONE_AT_A_TIME;
 use std::fs;
@@ -67,6 +69,9 @@ fn row(file: &str, score: Option<u8>, survived: usize, not_reached: usize) -> Tr
     TriageRow {
         file: file.to_string(),
         run: None,
+        possible: None,
+        score_note: None,
+        worst_possible: None,
         score,
         mutants: survived + not_reached + 4,
         survived,
@@ -272,6 +277,62 @@ fn the_unused_values_of_the_worst_pattern_are_named() {
         text.ends_with("\n              No test uses 'e' (#4) or 'i' (#5) here.\n"),
         "{text}"
     );
+}
+
+/// An agent that works until nothing is left looks at the first row.
+#[test]
+fn a_full_score_with_possible_weak_spots_is_not_the_end() {
+    let source = "def f(a, b):\n    return a > b\n";
+    let possible = |_: &crate::mutant::Mutant| Outcome::Possible {
+        reach: Reach::Also,
+        tests: Named::of(["test_f"]),
+    };
+    let report = crate::report::tests::all_judged(source, 20, possible, &["test_f"]);
+    let count = report.possible;
+    let mut open = row_of("open.py", &report);
+    open.run = Some("7f3a2c".into());
+    let mut unscored = open.clone();
+    unscored.file = "unscored.py".into();
+    (open.score, unscored.score) = (Some(100), None);
+    let mut rows = vec![
+        row("none.py", None, 0, 0),
+        row("done.py", Some(100), 0, 0),
+        open,
+        unscored,
+    ];
+    weakest_first(&mut rows);
+    let order: Vec<&str> = rows.iter().map(|r| r.file.as_str()).collect();
+    assert_eq!(order, ["unscored.py", "open.py", "done.py", "none.py"]);
+    let json = serde_json::to_value(&rows).unwrap();
+    assert_eq!(json[1]["possible"], count);
+    assert!(json[1]["score_note"].is_string());
+    assert_eq!(json[1]["worst_possible"]["left_out_tests"][0], "test_f");
+    for key in ["possible", "score_note", "worst_possible"] {
+        assert!(json[2].get(key).is_none(), "{key}");
+    }
+    let report = TriageReport {
+        files: rows,
+        failed: vec![],
+        not_run: vec![],
+        left_out: vec![],
+        max_files: 25,
+        nothing_to_change: 0,
+        seconds: 1,
+        partial: false,
+        diff_base: None,
+        not_run_reason: None,
+        error: None,
+        notes: vec![],
+    };
+    let text = report.text();
+    for wanted in [
+        format!("score 100, {count} possible weak spots open"),
+        "worst possible: line 2".to_string(),
+        "runs this code too: test_f.".to_string(),
+        "After repairing the tests that were left out, or adding tests: verify 7f3a2c".to_string(),
+    ] {
+        assert!(text.contains(&wanted), "no {wanted:?} in {text}");
+    }
 }
 
 #[test]

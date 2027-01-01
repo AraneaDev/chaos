@@ -357,6 +357,40 @@ pub fn detail() -> Detail {
     detail
 }
 
+/// One file, in which all that is left are possible weak spots.
+pub fn with_possible() -> State {
+    let count = Count {
+        caught: 34,
+        possible: 2,
+        ..Count::default()
+    };
+    let mut listing = listing();
+    listing.rows.truncate(1);
+    let known = listing.rows[0].known.as_mut().unwrap();
+    (known.count, known.is_edited, known.is_part) = (count, false, false);
+    let run = known.run.clone();
+    let mut detail = detail();
+    let why = "Only a test that was left out runs this code: DiscountTest::testRefund.";
+    let changes = [(40, "$sum - 5", "$sum + 5"), (42, "5", "6")];
+    detail.places = vec![place(
+        Kind::Possible,
+        43,
+        "Discount.refund",
+        "- can be +",
+        &changes,
+        why,
+    )];
+    for change in &mut detail.places[0].changes {
+        change.test = "Repair DiscountTest::testRefund first.".into();
+    }
+    (detail.count, detail.score) = (count, count.score());
+    let mut state = state();
+    state.start();
+    state.update(Event::Listed(listing));
+    state.update(Event::Opened(run, Ok(detail)));
+    state
+}
+
 fn place_of_note(text: &'static str) -> Place {
     Place {
         kind: Kind::Note,

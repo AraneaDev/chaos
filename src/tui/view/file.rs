@@ -8,7 +8,7 @@ use super::super::job::Checked;
 use super::super::look::Ground;
 use super::super::state::{FilePanel, FileView, State};
 use super::super::text::{Shown, ago, many, shown};
-use super::score::{self, MISSED, NOT_RUN};
+use super::score::{self, MISSED, NOT_RUN, POSSIBLE};
 use super::{Hints, code, is_big, scroll, short_says, top};
 use ratatui::layout::Rect;
 
@@ -101,6 +101,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
         }
         return match place.kind {
             Kind::Survived | Kind::NotReached => vec![VERIFY, AGAIN, ("i", "ignore"), BACK],
+            Kind::Possible => vec![VERIFY, AGAIN, BACK],
             Kind::Ignored => vec![("u", "bring it back"), AGAIN, BACK],
             _ => vec![AGAIN, ("↑↓", "move"), BACK],
         };
@@ -117,7 +118,10 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
         }
         FilePanel::Code => {
             the_mistake(state, view, c, detail, &chosen, room);
-            vec![("tab", "what to test"), ("i", "ignore"), BACK]
+            match place.kind {
+                Kind::Possible => vec![("tab", "what to repair"), BACK],
+                _ => vec![("tab", "what to test"), ("i", "ignore"), BACK],
+            }
         }
         FilePanel::Test => {
             the_test(c, detail, &chosen, room);
@@ -189,6 +193,8 @@ fn together<'a>(changes: impl Iterator<Item = Option<&'a Checked>>) -> Option<(&
     let has = |what: fn(&Checked) -> bool| changes.iter().any(|checked| what(checked));
     Some(if has(|c| *c == Checked::Missed) {
         ("still missed", LOOK)
+    } else if has(|c| *c == Checked::Possible) {
+        ("still possible", LOOK)
     } else if has(|c| matches!(c, Checked::Unknown(_))) {
         ("unknown", QUIET)
     } else if has(|c| *c == Checked::Caught) {
@@ -210,6 +216,11 @@ fn is_missed(place: &Place) -> bool {
     place.kind <= Kind::NotReached
 }
 
+/// There is something to do about it.
+fn is_open(place: &Place) -> bool {
+    place.kind <= Kind::Possible
+}
+
 fn lines(places: &[Place], has_air: bool) -> Vec<Line> {
     let is_same = |a: &Place, b: &Place| match is_missed(a) && is_missed(b) {
         true => a.function == b.function,
@@ -225,6 +236,7 @@ fn lines(places: &[Place], has_air: bool) -> Vec<Line> {
             let count = here.map(|place| place.changes.len().max(1)).sum();
             let title = match place.kind {
                 Kind::Survived | Kind::NotReached => code::called(place.function.as_str()),
+                Kind::Possible => "POSSIBLE WEAK SPOTS".into(),
                 Kind::Ignored => "IGNORED".into(),
                 Kind::Unknown => "NOT KNOWN ANY MORE".into(),
                 Kind::Gone => "GONE SINCE THE AUDIT".into(),
@@ -241,9 +253,10 @@ fn lines(places: &[Place], has_air: bool) -> Vec<Line> {
 fn list(state: &State, view: &FileView, c: &mut Canvas, detail: &Detail, area: Rect) {
     let is_big = is_big(c.area());
     let inside = panel(c, area, is_big, None);
-    let title = match detail.places.first().is_some_and(is_missed) {
-        true => "WHAT THE TESTS MISS",
-        false => "NOTHING IS MISSED",
+    let title = match detail.places.first() {
+        Some(first) if is_missed(first) => "WHAT THE TESTS MISS",
+        Some(first) if is_open(first) => "WHAT THE TESTS MAY MISS",
+        _ => "NOTHING IS MISSED",
     };
     c.put(inside.x, inside.y, inside.right(), title, TITLE);
     let lines = lines(&detail.places, is_big);
@@ -320,6 +333,7 @@ fn place(
         _ if said.is_some_and(|(_, ink)| ink == GOOD) => ("●", GOOD),
         Kind::Survived => (MISSED, WRONG),
         Kind::NotReached => (NOT_RUN, LOOK),
+        Kind::Possible => (POSSIBLE, LOOK),
         _ => ("·", quiet(is_selected)),
     };
     c.put(x, y, end, sign, ink);
@@ -329,7 +343,7 @@ fn place(
         c.right(x, y, end, text, ink);
         end -= text.len() as u16 + 2;
     }
-    let ink = if is_missed(place) {
+    let ink = if is_open(place) {
         bold_if(is_selected)
     } else {
         quiet(is_selected)
@@ -407,6 +421,7 @@ fn the_mistake<'a>(
 /// What the tests did with this mistake.
 fn ran(place: &Place, change: Option<&ChangeRow>) -> Option<Shown> {
     let text = match (place.kind, change?.tests_run) {
+        (Kind::Possible, _) => return place.words.first().cloned(),
         (Kind::NotReached, _) => {
             "No test runs this code, so none can notice a mistake in it.".to_string()
         }
@@ -431,13 +446,14 @@ fn the_test<'a>(
     let place = chosen.place;
     let change = place.changes.get(chosen.change);
     let checked = change.and_then(&chosen.checked);
-    let is_open = is_missed(place) && checked != Some(&Checked::Caught);
+    let is_open = is_open(place) && checked != Some(&Checked::Caught);
     let inside = panel(c, area, is_big, Some(if is_open { ACCENT } else { QUIET }));
     let title = match place.kind {
         Kind::Ignored => "WHY IT IS IGNORED",
         Kind::Unknown => "NOT KNOWN ANY MORE",
         Kind::Gone => "GONE",
         _ if !is_open => "CAUGHT NOW",
+        Kind::Possible => "REPAIR THE TEST THAT WAS LEFT OUT",
         _ => "WRITE THIS TEST",
     };
     c.put(
@@ -473,12 +489,12 @@ fn the_test<'a>(
         ]
     };
     if !is_open {
-        for word in &place.words {
+        for word in place.words.iter().filter(|_| place.kind != Kind::Possible) {
             write("", vec![(word.clone(), TEXT)]);
         }
         match place.kind {
             Kind::Ignored => write("", press("u", " to bring it back.")),
-            Kind::Survived | Kind::NotReached => {
+            Kind::Survived | Kind::NotReached | Kind::Possible => {
                 write("", vec![("A test notices this mistake now.".into(), TEXT)]);
                 write("", press("a", " to audit again, for the new score."));
             }
@@ -489,7 +505,7 @@ fn the_test<'a>(
     if let Some(change) = change {
         write("1", vec![(change.test.clone(), TEXT)]);
     }
-    let missed = detail.count.missed();
+    let missed = detail.count.open();
     let after = match missed {
         1 => " here. Only the mistake that is not caught is tried again.".to_string(),
         _ => format!(" here. Only the {missed} mistakes that are not caught are tried again."),
@@ -499,6 +515,10 @@ fn the_test<'a>(
     write("2", second);
     match checked {
         Some(Checked::Missed) => write("", vec![("Tried again: still missed.".into(), LOOK)]),
+        Some(Checked::Possible) => {
+            let says = "Tried again: still a possible weak spot.";
+            write("", vec![(says.into(), LOOK)]);
+        }
         Some(Checked::Unknown(reason)) => {
             write(
                 "",

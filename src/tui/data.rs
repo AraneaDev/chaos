@@ -8,11 +8,12 @@ use crate::audit::has_changes;
 use crate::config::{Settings, UserSettings, load_settings};
 use crate::fingerprint::{of_bytes, of_text};
 use crate::ignored::{Ignored, load_ignored};
+use crate::left_out::Named;
 use crate::mutant::{self as code, Mutant};
 use crate::project::Language;
 use crate::python::instrument::decode_source;
 use crate::reopen::{Count, Reopened, reopen};
-use crate::report::{covered_line, language_of, rank};
+use crate::report::{covered_line, failing, language_of, rank};
 use crate::runs::{self, Head, RunId, SavedRun, VERSION};
 use crate::triage::{FilesBelow, files_in};
 use std::cmp::Reverse;
@@ -383,15 +384,16 @@ fn listing_of(
     }
 }
 
-/// The order of a triage. Files without a score come last.
+/// The order of a triage. Files without a score come last, unless they have possible weak spots.
 pub fn weakest_first(rows: &mut [Row]) {
     rows.sort_by_cached_key(|row| {
-        let missed = row.whole().map_or(0, |known| known.count.missed());
+        let count = row.whole().map(|known| known.count).unwrap_or_default();
         (
             row.is_bare,
-            row.score().is_none(),
+            row.score().is_none() && count.possible == 0,
             row.score(),
-            Reverse(missed),
+            Reverse(count.missed()),
+            Reverse(count.possible),
             row.name.as_str().to_string(),
         )
     });
@@ -422,6 +424,8 @@ pub struct Detail {
 pub enum Kind {
     Survived,
     NotReached,
+    /// Only a test that was left out could notice it: a possible weak spot.
+    Possible,
     Ignored,
     /// Its code is still there, but this change is not made in it any more.
     Unknown,
@@ -525,6 +529,24 @@ pub fn detail_of(again: &Reopened) -> Detail {
             None => places.push(place),
         }
     };
+    for spot in &report.possible_weak_spots {
+        let mutant = again.mutants.get(&spot.number);
+        let says = mutant.map(|mutant| shown(says::mistake(mutant, around)));
+        let mut change = row(spot.number, &spot.original, &spot.replacement);
+        let tests = Named {
+            names: spot.left_out_tests.clone(),
+            more: spot.left_out_tests_more,
+        };
+        change.test = shown(format!("Repair {} first.", tests.shown()));
+        add(Place {
+            kind: Kind::Possible,
+            line: spot.line,
+            function: shown(&spot.function),
+            says: says.unwrap_or_else(|| plainly(&change)),
+            changes: vec![change],
+            words: vec![one_line(&spot.why)],
+        });
+    }
     for i in &report.ignored_mutants {
         let mutant = again.mutants.get(&i.number);
         let change = row(i.number, &i.original, &i.replacement);
@@ -564,7 +586,9 @@ pub fn detail_of(again: &Reopened) -> Detail {
     let not_scored =
         not_scored.map(|r| format!("{} {}: {}", many(r.count, "mistake"), r.kind, r.reason));
     let covered = (report.covered > 0).then(|| covered_line(report.covered));
-    for note in not_scored
+    let failing = (!report.failing_tests.is_empty()).then(|| failing(&report.failing_tests));
+    for note in (failing.into_iter())
+        .chain(not_scored)
         .chain(covered)
         .chain(report.notes.iter().cloned())
     {
@@ -596,6 +620,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
             timed_out: report.timed_out,
             survived: report.survived,
             not_reached: report.not_reached,
+            possible: report.possible,
             ignored: report.not_scored.ignored,
             no_result: report.not_scored.total - report.not_scored.ignored,
         },

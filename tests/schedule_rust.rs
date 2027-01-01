@@ -8,6 +8,7 @@ mod rust;
 #[allow(dead_code)]
 mod rust_audit;
 
+use chaos::left_out::Reach;
 use chaos::mutant::Outcome;
 use chaos::schedule::Failure;
 use rust_audit::*;
@@ -50,10 +51,30 @@ async fn no_test_reaches_it() {
     assert!(!audit.results.partial);
 }
 
+/// It fails on the original file too, so it is left out. What it runs is a possible weak spot when no
+/// other test notices it, and so is what no other test gets to.
 #[tokio::test]
-async fn a_test_that_always_fails_stops_the_audit() {
+async fn a_test_that_always_fails_is_left_out() {
+    let halves = "pub fn half(e: i32) -> i32 { e / 2 }\npub fn less(f: i32) -> i32 { f - 9 }";
     let tests = "
-    #[test] fn good() { assert_eq!(add(1, 2), 3); }
+    #[test] fn good() { assert_eq!(add(1, 2), 3); half(4); }
+    #[test] fn bad() { add(1, 2); half(4); times(4, 2); assert!(false); less(1); }";
+    let code = format!("{ADD}\n{TIMES}\n{halves}");
+    let mut world = World::with(&code, tests).await.workers(2);
+    let (half, less) = (("e / 2", "e * 2"), ("f - 9", "f + 9"));
+    let audit = world.audit(&[MINUS, DIVIDED, half, less]).await;
+    audit.is_killed_by(MINUS, "tests::good");
+    audit.is_possible(half, Reach::Also, &["tests::bad"]);
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::bad"]);
+    audit.is_possible(less, Reach::Maybe, &["tests::bad"]);
+    assert_eq!(audit.results.failing_tests, ["tests::bad"]);
+    assert!(audit.results.unreliable_tests.is_empty());
+    assert!(!audit.results.partial, "{:?}", world.notes);
+}
+
+#[tokio::test]
+async fn the_audit_stops_when_every_test_fails() {
+    let tests = "
     #[test] fn bad() { assert_eq!(add(1, 2), 4, \"it says so\"); }";
     let mut world = World::with(ADD, tests).await.workers(2);
     match world.fail().await {
@@ -86,7 +107,7 @@ async fn a_change_that_aborts_is_noticed() {
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::a");
-    audit.is_killed_by(DIVIDED, "tests::b");
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::b"]);
 }
 
 #[tokio::test]
@@ -112,7 +133,7 @@ async fn only_a_test_that_needs_its_neighbours_reaches_it() {
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::a");
-    audit.is_not_measured(DIVIDED, "only reached by tests that could not be used");
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::b"]);
 }
 
 #[tokio::test]
@@ -184,7 +205,7 @@ async fn a_test_that_reads_the_source() {
     let mut world = World::new(&[("src/lib.rs", &code), ("tests/reads.rs", READS)]).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::sum");
-    audit.is_not_measured(DIVIDED, "");
+    audit.is_possible(DIVIDED, Reach::Maybe, &["it_reads"]);
     let note = world.notes.join("\n");
     assert!(
         note.contains("it_reads") && note.contains("original file"),
@@ -227,7 +248,10 @@ async fn the_first_run_is_no_proof() {
     let audit = world.audit(&[MINUS, ("a + b", "a * b"), DIVIDED]).await;
     for (id, outcome) in &audit.results.outcomes {
         assert!(
-            matches!(outcome, Outcome::NotMeasured { .. }),
+            matches!(
+                outcome,
+                Outcome::NotMeasured { .. } | Outcome::Possible { .. }
+            ),
             "{id}: {outcome:?}"
         );
     }
@@ -752,8 +776,11 @@ async fn a_test_that_fails(when: &str, others: &str) {
     let mut world = World::with(SUMS, &test).await.workers(4);
     let audit = world.audit(&[]).await;
     for (id, outcome) in &audit.results.outcomes {
-        let is_not_measured = matches!(outcome, Outcome::NotMeasured { .. });
-        assert!(is_not_measured, "{id}: {outcome:?}");
+        let is_open = matches!(
+            outcome,
+            Outcome::NotMeasured { .. } | Outcome::Possible { .. }
+        );
+        assert!(is_open, "{id}: {outcome:?}");
     }
 }
 
@@ -889,7 +916,7 @@ async fn a_test_that_goes_on_failing_proves_nothing() {
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), &tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_not_measured(MINUS, "now also fails without it");
-    audit.is_not_measured(DIVIDED, "could not be used");
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::a"]);
     assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
 }
 

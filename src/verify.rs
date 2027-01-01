@@ -8,12 +8,13 @@ use crate::config::{UserSettings, load_settings};
 use crate::find::Found;
 use crate::identity::{MutantKey, Subset, by_key, keys};
 use crate::ignored::load_ignored;
+use crate::left_out::why;
 use crate::limits::Machine;
 use crate::mutant::{Mutant, Mutator, Place, Skipped};
 use crate::project::{Language, locate};
 use crate::report::{
-    NOT_MEASURED, NOT_RUN, RAISE_THE_LIMIT, SWITCH, Shown, copy_is_left, hint_in, name,
-    no_test_loads, rank, stopped_at_time_limit, unreliable,
+    NOT_MEASURED, NOT_RUN, PossibleWeakSpot, RAISE_THE_LIMIT, SWITCH, Shown, copy_is_left, failing,
+    hint_in, name, no_test_loads, rank, stopped_at_time_limit, unreliable,
 };
 use crate::runs::{self, RunId, SavedMutant, SavedResult, SavedRun, results_of};
 use crate::rust::build::BuildFolders;
@@ -27,7 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Every change that the run had missed is in exactly one of the four lists.
+/// Every change that the run had missed, or that was a possible weak spot in it, is in exactly one of
+/// the lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct VerifyReport {
     /// Relative to the project folder.
@@ -40,6 +42,15 @@ pub struct VerifyReport {
     pub now_caught: Vec<Change>,
     /// Changes that were tested again and still no test notices, worst first.
     pub still_missed: Vec<Change>,
+    /// Possible weak spots: changes that were tested again and that no test that works notices, while
+    /// a test that was left out could. The work is not finished: repair those tests first. Each
+    /// has them in its hint. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_possible: Vec<Change>,
+    /// Tests that fail without any change to the code, so they were left out. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_tests: Vec<String>,
     /// Changes of code that is not there any more or is written otherwise, so they were not
     /// tested. That says nothing about the tests.
     pub gone: Vec<Change>,
@@ -65,11 +76,24 @@ pub struct Change {
     pub mutator: Mutator,
     pub original: String,
     pub replacement: String,
-    /// What the tests do not notice, as in the text. Only for still missed changes.
+    /// What the tests do not notice, as in the text, or which tests to repair. Only for still missed
+    /// changes and possible weak spots.
     pub hint: Option<String>,
 }
 
 impl Change {
+    pub(crate) fn possible(spot: &PossibleWeakSpot) -> Change {
+        Change {
+            number: spot.number,
+            line: spot.line,
+            function: spot.function.clone(),
+            mutator: spot.mutator,
+            original: spot.original.clone(),
+            replacement: spot.replacement.clone(),
+            hint: Some(spot.why.clone()),
+        }
+    }
+
     /// As the run knows it: the code without layout, on the line it had then.
     pub(crate) fn as_it_was(saved: &SavedMutant) -> Change {
         Change {
@@ -249,7 +273,7 @@ pub async fn verify(
 fn is_missed(result: &SavedResult) -> bool {
     matches!(
         result,
-        SavedResult::Survived { .. } | SavedResult::NotReached
+        SavedResult::Survived { .. } | SavedResult::NotReached | SavedResult::Possible { .. }
     )
 }
 
@@ -270,6 +294,8 @@ impl VerifyReport {
             seconds: 0,
             now_caught: Vec::new(),
             still_missed: Vec::new(),
+            still_possible: Vec::new(),
+            failing_tests: Vec::new(),
             gone: Vec::new(),
             unknown: Vec::new(),
             ignored: 0,
@@ -321,8 +347,9 @@ impl VerifyReport {
             list.sort_by_key(|change| change.number);
         }
         self.unknown.sort_by_key(|unknown| unknown.change.number);
-        self.still_missed
-            .sort_by_key(|change| (rank(change.mutator), change.line, change.number));
+        for list in [&mut self.still_missed, &mut self.still_possible] {
+            list.sort_by_key(|change| (rank(change.mutator), change.line, change.number));
+        }
         Ok(())
     }
 
@@ -364,6 +391,11 @@ impl VerifyReport {
                 self.still_missed.push(Change { hint, ..change });
                 return;
             }
+            Some(SavedResult::Possible { reach, tests }) => {
+                let hint = Some(why(*reach, tests));
+                self.still_possible.push(Change { hint, ..change });
+                return;
+            }
             Some(SavedResult::NotMeasured { reason }) => format!("{NOT_MEASURED}: {reason}"),
             Some(SavedResult::NotRun { reason }) => format!("{NOT_RUN}: {reason}"),
             Some(SavedResult::CouldNotBeSwitched { reason }) => format!("{SWITCH}: {reason}"),
@@ -388,6 +420,7 @@ impl VerifyReport {
             if results.no_test_loads_file {
                 self.notes.push(no_test_loads(language).to_string());
             }
+            self.failing_tests.clone_from(&results.failing_tests);
             if !results.unreliable_tests.is_empty() {
                 self.notes.push(unreliable(&results.unreliable_tests));
             }
@@ -398,7 +431,11 @@ impl VerifyReport {
     }
 
     fn checked(&self) -> usize {
-        self.now_caught.len() + self.still_missed.len() + self.gone.len() + self.unknown.len()
+        self.now_caught.len()
+            + self.still_missed.len()
+            + self.still_possible.len()
+            + self.gone.len()
+            + self.unknown.len()
     }
 }
 
@@ -440,14 +477,33 @@ impl Shown for VerifyReport {
         } else if self.checked() == 0 {
             out.push_str("That run had missed nothing, so no test ran.\n");
         } else {
+            let possible = match self.still_possible.len() {
+                0 => String::new(),
+                1 => " 1 still a possible weak spot,".to_string(),
+                n => format!(" {n} still possible weak spots,"),
+            };
             let _ = writeln!(
                 out,
-                "{} now caught, {} still missed, {} gone, {} unknown",
+                "{} now caught, {} still missed,{possible} {} gone, {} unknown",
                 self.now_caught.len(),
                 self.still_missed.len(),
                 self.gone.len(),
                 self.unknown.len()
             );
+        }
+        if !self.still_possible.is_empty() {
+            let _ = writeln!(
+                out,
+                "Not finished: no test that works notices {}, and a test that Chaos left out could. \
+                 Repair the tests that were left out, and check this run again.",
+                match self.still_possible.len() {
+                    1 => "that possible weak spot",
+                    _ => "those possible weak spots",
+                }
+            );
+        }
+        if !self.failing_tests.is_empty() {
+            let _ = writeln!(out, "{}", failing(&self.failing_tests));
         }
         if self.ignored > 0 {
             let _ = writeln!(out, "{} ignored.", self.ignored);
@@ -465,6 +521,8 @@ impl Shown for VerifyReport {
 
         list(&mut out, "Now caught", &self.now_caught);
         list(&mut out, "Still missed, worst first", &self.still_missed);
+        let possible = "Still possible weak spots, worst first";
+        list(&mut out, possible, &self.still_possible);
         let gone = "Gone, because this code has changed (the line is where it was)";
         list(&mut out, gone, &self.gone);
         let mut reasons: Vec<&str> = Vec::new();
@@ -484,7 +542,7 @@ impl Shown for VerifyReport {
 }
 
 /// One line for each change. A hint comes once below the changes of one place that share it.
-fn list(out: &mut String, title: &str, changes: &[Change]) {
+pub(crate) fn list(out: &mut String, title: &str, changes: &[Change]) {
     if changes.is_empty() {
         return;
     }
@@ -517,6 +575,7 @@ fn list(out: &mut String, title: &str, changes: &[Change]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::left_out::{Named, Reach};
     use crate::mutant::Span;
 
     fn mutant(id: u32, replacement: &str) -> Mutant {
@@ -579,6 +638,7 @@ mod tests {
             test_files_left_out: 0,
             test_files_not_tried: 0,
             no_test_loads_file: false,
+            failing_tests: Vec::new(),
             unreliable_tests: Vec::new(),
             still_running: None,
             mutants: mutants.collect(),
@@ -644,6 +704,38 @@ mod tests {
         assert_eq!(hints(&report.now_caught), [None, None]);
         assert_eq!(hints(&report.gone), [None]);
         assert!(report.unknown.iter().all(|u| u.change.hint.is_none()));
+    }
+
+    #[test]
+    fn a_possible_weak_spot_is_not_finished() {
+        let possible = SavedResult::Possible {
+            reach: Reach::Only,
+            tests: Named::of(["test_b"]),
+        };
+        let mut report = empty(vec![possible.clone(), SavedResult::NotReached]);
+        let now = mutant(1, "a >= b");
+        let caught = SavedResult::TimedOut;
+        report.add(
+            &saved(1, ""),
+            Now::Made(&now, Some(&possible)),
+            Language::Python,
+        );
+        report.add(
+            &saved(2, ""),
+            Now::Made(&now, Some(&caught)),
+            Language::Python,
+        );
+        assert_eq!(report.still_possible.len(), 1);
+        let text = report.text();
+        for wanted in [
+            "1 now caught, 0 still missed, 1 still a possible weak spot, 0 gone",
+            "Not finished: ",
+            "Still possible weak spots",
+            "Only a test that was left out runs this code: test_b.",
+        ] {
+            assert!(text.contains(wanted), "no {wanted:?} in {text}");
+        }
+        assert!(is_missed(&possible), "it is tested again");
     }
 
     #[test]

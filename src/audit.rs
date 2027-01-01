@@ -772,6 +772,7 @@ async fn audit_located(
             || report.test_files_not_tried > 0
             || report.still_running.is_some()
             || !report.unreliable_tests.is_empty()
+            || !report.failing_tests.is_empty()
             || results.as_ref().is_some_and(|r| r.config_above_unused)
             || of_rust.is_some_and(|of| of.do_doc_tests_fail),
         notes: report.notes.clone(),
@@ -779,6 +780,7 @@ async fn audit_located(
         test_files_not_tried: report.test_files_not_tried,
         no_test_loads_file: report.no_test_loads_file,
         unreliable_tests: report.unreliable_tests.clone(),
+        failing_tests: report.failing_tests.clone(),
         still_running: report.still_running.clone(),
         complete: is_whole && !report.partial,
         limit: Limit {
@@ -1176,6 +1178,7 @@ struct NewRun {
     test_files_not_tried: usize,
     no_test_loads_file: bool,
     unreliable_tests: Vec<String>,
+    failing_tests: Vec<String>,
     still_running: Option<String>,
     complete: bool,
     limit: Limit,
@@ -1225,6 +1228,7 @@ impl NewRun {
             test_files_not_tried: self.test_files_not_tried,
             no_test_loads_file: self.no_test_loads_file,
             unreliable_tests: self.unreliable_tests,
+            failing_tests: self.failing_tests,
             still_running: self.still_running,
             skipped: self.skipped,
         };
@@ -1734,6 +1738,7 @@ mod tests {
             test_files_left_out: left_out,
             test_files_not_tried: not_tried,
             no_test_loads_file: id == "cccccc",
+            failing_tests: Vec::new(),
             unreliable_tests: if id == "bbbbbb" {
                 vec!["t1".into(), "t2".into()]
             } else {

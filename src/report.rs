@@ -8,6 +8,7 @@ mod rust;
 use crate::audit::Listing;
 use crate::by_hand::{Edit, Written};
 use crate::ignored::{Entry, FILE, IgnoredChange};
+use crate::left_out::{Named, Reach, beside_score, why};
 use crate::mutant::{
     FIRST_SIDE, LAST_SIDE, Mutant, Mutator, Outcome, Place, RAISES, Skipped, Span,
 };
@@ -17,6 +18,7 @@ use crate::schedule::{Progress, Results, STOPPED_BY_SETTING, reason};
 use crate::skips::SkippedTests;
 use crate::switches::{LeftOut, NOT_VALID};
 use crate::typescript::instrument::BREAKS_FILE;
+use crate::verify::{Change, list};
 pub(crate) use patterns::UnusedValue;
 use patterns::{NAMED, UnusedInPattern, short};
 use rust::RustReport;
@@ -275,7 +277,7 @@ pub fn score(outcomes: &[Outcome]) -> Option<u8> {
         match outcome {
             Outcome::Killed { .. } | Outcome::TimedOut => caught += 1,
             Outcome::Survived { .. } | Outcome::NotReached => missed += 1,
-            Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => {}
+            Outcome::Possible { .. } | Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => {}
         }
     }
     score_of(caught, missed)
@@ -295,6 +297,15 @@ pub struct Report {
     pub file: String,
     /// Absent when nothing could be scored.
     pub score: Option<u8>,
+    /// Only there with possible weak spots: the score says nothing about those, so the work is not
+    /// finished, whatever the score is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_note: Option<String>,
+    /// Changes that no test that works notices, while a test that was left out could: it runs that
+    /// code, or failed before it could get there. Each can be a real weak spot. They do not count in
+    /// the score, and `possible_weak_spots` has every one. Absent when there are none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub possible: usize,
     /// Every mutant that was found, scored or not. Those in `covered` come on top of it.
     pub mutants: usize,
     /// Changes that were not made, because another one on the same line that was tested shows
@@ -335,6 +346,10 @@ pub struct Report {
     /// The partial result is because of the time limit, not of something else.
     pub stopped_at_time_limit: bool,
     pub unreliable_tests: Vec<String>,
+    /// Tests that fail without any change to the code. They were left out: repair them, since until
+    /// then nobody knows what they would notice. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_tests: Vec<String>,
     /// The test that was running when there was no more time for other test files.
     pub still_running: Option<String>,
     /// How many were used.
@@ -353,6 +368,12 @@ pub struct Report {
     pub survivors: Vec<Survivor>,
     /// Entries that are not in `survivors`, because of `max_survivors`.
     pub survivors_hidden: usize,
+    /// One entry for each of `possible`, worst first, and never cut. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_weak_spots: Vec<PossibleWeakSpot>,
+    /// At most how many places of each kind the text shows.
+    #[serde(skip)]
+    pub(crate) most_shown: usize,
     /// For Rust: patterns such as `1 | 2` that a test gets to, with the alternatives or ends of a
     /// range that no test uses. They are among `not_reached` and are no survivors. A pattern in
     /// `survivors` has them there. At most `max_survivors` of them, however many
@@ -495,6 +516,47 @@ impl Survivor {
     }
 }
 
+/// A change that no test that works notices, and that a test that was left out could.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PossibleWeakSpot {
+    /// Its number in `run`.
+    pub number: u32,
+    pub line: u32,
+    pub function: String,
+    pub mutator: Mutator,
+    pub original: String,
+    pub replacement: String,
+    /// Whether tests that work run this code too, and whether the tests that were left out do.
+    pub left_out_tests_reach: Reach,
+    /// The first tests to repair before it is known whether this is a weak spot.
+    pub left_out_tests: Vec<String>,
+    /// How many more there are.
+    pub left_out_tests_more: usize,
+    /// The same in words.
+    pub why: String,
+}
+
+impl PossibleWeakSpot {
+    pub(crate) fn new(mutant: &Mutant, reach: Reach, tests: &Named) -> PossibleWeakSpot {
+        PossibleWeakSpot {
+            number: mutant.id,
+            line: mutant.line,
+            function: mutant.function.clone(),
+            mutator: mutant.mutator,
+            original: mutant.original.clone(),
+            replacement: mutant.replacement.clone(),
+            left_out_tests_reach: reach,
+            left_out_tests: tests.names.clone(),
+            left_out_tests_more: tests.more,
+            why: why(reach, tests),
+        }
+    }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Unreached {
     /// Its number in `run`.
@@ -595,6 +657,7 @@ impl Report {
         let (mut killed, mut timed_out, mut survived, mut not_reached) = (0, 0, 0, 0);
         let mut missed: Vec<&Mutant> = Vec::new();
         let mut unreached: Vec<&Mutant> = Vec::new();
+        let mut possible: Vec<PossibleWeakSpot> = Vec::new();
         let by_id: BTreeMap<u32, &Mutant> = facts.mutants.iter().map(|m| (m.id, m)).collect();
         for (id, outcome) in outcomes {
             match outcome {
@@ -607,6 +670,10 @@ impl Report {
                 Outcome::Survived { .. } => {
                     survived += 1;
                     missed.extend(by_id.get(id));
+                }
+                Outcome::Possible { reach, tests } => {
+                    let mutant = by_id.get(id);
+                    possible.extend(mutant.map(|m| PossibleWeakSpot::new(m, *reach, tests)));
                 }
                 // Already counted from `left_out`, with its own reason.
                 Outcome::NotMeasured { .. } if left_out.contains(id) => {}
@@ -647,6 +714,7 @@ impl Report {
         let unused_in_patterns_hidden =
             unused_in_patterns.len().saturating_sub(facts.max_survivors);
         unused_in_patterns.truncate(facts.max_survivors);
+        possible.sort_by_key(|spot| (rank(spot.mutator), spot.line, spot.number));
         unreached.sort_by_key(|m| (m.line, m.column, m.id));
         let not_reached_mutants = unreached
             .iter()
@@ -665,6 +733,8 @@ impl Report {
             run: None,
             file: facts.file.clone(),
             score: score(&all),
+            score_note: beside_score(possible.len()),
+            possible: possible.len(),
             mutants: outcomes.len() + facts.skipped.len() + facts.ignored.len(),
             covered: facts.covered,
             seconds: facts.seconds,
@@ -684,6 +754,7 @@ impl Report {
             partial: results.is_some_and(|r| r.partial),
             stopped_at_time_limit,
             unreliable_tests: results.map_or_else(Vec::new, |r| r.unreliable_tests.clone()),
+            failing_tests: results.map_or_else(Vec::new, |r| r.failing_tests.clone()),
             still_running: results.and_then(|r| r.still_running.clone()),
             workers: results.map_or(0, |r| r.workers),
             workers_allowed: facts.workers_allowed,
@@ -700,6 +771,8 @@ impl Report {
             warm_left_out: results.map_or_else(Vec::new, |r| r.warm_left_out.clone()),
             survivors,
             survivors_hidden,
+            possible_weak_spots: possible,
+            most_shown: facts.max_survivors,
             unused_in_patterns,
             unused_in_patterns_hidden,
             not_reached_mutants,
@@ -719,9 +792,7 @@ impl Report {
     /// The text for a person or an agent. Every number in it is in the structured output too.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        let score = self
-            .score
-            .map_or_else(|| "no score".to_string(), |s| format!("score {s}"));
+        let score = score_text(self.score, self.possible);
         let run = (self.run.as_ref()).map_or_else(String::new, |id| format!("   run {id}"));
         let _ = writeln!(
             out,
@@ -740,6 +811,13 @@ impl Report {
             "{} caught, {} timed out, {} survived, {} not reached by {reached}",
             self.killed, self.timed_out, self.survived, self.not_reached
         );
+        // Before all else: a score of 100 can stand above.
+        if let Some(line) = &self.score_note {
+            let _ = writeln!(out, "{line}");
+        }
+        if !self.failing_tests.is_empty() {
+            let _ = writeln!(out, "{}", failing(&self.failing_tests));
+        }
         self.not_scored_lines(&mut out);
         if self.covered > 0 {
             let _ = writeln!(out, "{}", covered_line(self.covered));
@@ -769,6 +847,7 @@ impl Report {
         }
         self.extra_lines(&mut out);
         self.survivor_lines(&mut out);
+        self.possible_lines(&mut out);
         patterns::lines(
             &self.unused_in_patterns,
             self.unused_in_patterns_hidden,
@@ -776,9 +855,9 @@ impl Report {
             &mut out,
         );
         if let Some(id) = &self.run
-            && self.survived + self.not_reached > 0
+            && self.survived + self.not_reached + self.possible > 0
         {
-            let _ = writeln!(out, "\nAfter adding tests: verify {id}");
+            let _ = writeln!(out, "\nAfter {}: verify {id}", next_step(self.possible));
         }
         out
     }
@@ -988,6 +1067,32 @@ impl Report {
         }
     }
 
+    /// All of them by place, up to as many as survivors are shown. How many more there are is said.
+    fn possible_lines(&self, out: &mut String) {
+        if self.possible == 0 {
+            return;
+        }
+        let shown = self.possible.min(self.most_shown);
+        let changes: Vec<Change> = (self.possible_weak_spots.iter().take(shown))
+            .map(Change::possible)
+            .collect();
+        let title = format!(
+            "Possible weak spots, worst first ({shown} of {}). Each is one, unless a test that was left out notices it",
+            self.possible
+        );
+        list(out, &title, &changes);
+        if shown == 0 {
+            let _ = writeln!(out, "\n{title}.");
+        }
+        if shown < self.possible {
+            let _ = writeln!(
+                out,
+                " and {} more. Show them with `max_survivors` in chaos.toml, `--max-survivors` or, over MCP, `maxSurvivors`.",
+                self.possible - shown
+            );
+        }
+    }
+
     fn survivor_lines(&self, out: &mut String) {
         if self.survived == 0 {
             return;
@@ -1115,6 +1220,43 @@ pub(crate) fn unreliable(tests: &[String]) -> String {
     let (n, names) = (tests.len(), tests.join(", "));
     let word = if n == 1 { "test" } else { "tests" };
     format!("Left out {n} unreliable {word}: {names}")
+}
+
+/// How many failing tests a line names. The structured output has them all.
+const FAILING_NAMED: usize = 10;
+
+pub(crate) fn failing(tests: &[String]) -> String {
+    let names = tests[..tests.len().min(FAILING_NAMED)].join(", ");
+    let more = match tests.len().saturating_sub(FAILING_NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let (these, they) = match tests.len() {
+        1 => ("this test fails".to_string(), "it was left out. Repair it"),
+        n => (format!("{n} tests fail"), "they were left out. Repair them"),
+    };
+    format!(
+        "Warning: {these} without any change to the code, so {they}: {names}{more}. What passes in \
+         your project can fail here because of what the copy does not have, such as `.git`."
+    )
+}
+
+/// `score 100, 7 possible weak spots open`
+pub(crate) fn score_text(score: Option<u8>, possible: usize) -> String {
+    let score = score.map_or_else(|| "no score".to_string(), |s| format!("score {s}"));
+    match possible {
+        0 => score,
+        1 => format!("{score}, 1 possible weak spot open"),
+        n => format!("{score}, {n} possible weak spots open"),
+    }
+}
+
+/// What has to be done before `verify` can say something new.
+pub(crate) fn next_step(possible: usize) -> &'static str {
+    match possible {
+        0 => "adding tests",
+        _ => "repairing the tests that were left out, or adding tests",
+    }
 }
 
 /// A change of `==` or `!=`, strict or not, into one of these.
@@ -1681,6 +1823,10 @@ pub(crate) mod tests {
         Report {
             run: Some("7f3a2c".into()),
             file: "src/pricing.py".into(),
+            possible: 0,
+            score_note: None,
+            possible_weak_spots: Vec::new(),
+            most_shown: 20,
             score: Some(78),
             mutants: 62,
             covered: 0,
@@ -1711,6 +1857,7 @@ pub(crate) mod tests {
             no_test_loads_file: false,
             partial: false,
             stopped_at_time_limit: false,
+            failing_tests: Vec::new(),
             unreliable_tests: Vec::new(),
             still_running: None,
             workers: 1,
@@ -2147,6 +2294,7 @@ Survived, worst first (10 of 10 places):
             files_used: 1,
             files_left_out: 0,
             other_files_not_tried: 0,
+            failing_tests: Vec::new(),
             unreliable_tests: Vec::new(),
             skips: Default::default(),
             no_test_loads_file: false,
@@ -2191,12 +2339,98 @@ Survived, worst first (10 of 10 places):
         assert_eq!(report.survivors_hidden, 1);
     }
 
+    #[test]
+    fn a_full_score_never_stands_alone_beside_possible_weak_spots() {
+        let source = "def f(a, b):\n    return a > b\n\ndef g(a):\n    return a > 3\n";
+        let judged = |is_open: fn(&Mutant) -> bool, max| {
+            let outcome = |m: &Mutant| match is_open(m) {
+                true => Outcome::Possible {
+                    reach: Reach::Also,
+                    tests: Named::of(["test_f"]),
+                },
+                false => Outcome::Killed { test: "t".into() },
+            };
+            all_judged(source, max, outcome, &["test_f"])
+        };
+        let mut report = judged(|m| m.line == 2, 20);
+        report.run = Some("7f3a2c".into());
+        let count = report.possible;
+        assert!(count > 1);
+        assert_eq!(report.score, Some(100));
+        assert_eq!(report.possible_weak_spots.len(), count);
+        assert_eq!(report.not_scored.total, 0);
+        let text = report.text();
+        let first = text.lines().next().unwrap();
+        let beside = format!("score 100, {count} possible weak spots open");
+        assert!(first.contains(&beside), "{text}");
+        let note = report.score_note.as_ref().unwrap();
+        assert!(note.starts_with("Not finished: "), "{note}");
+        assert!(text.contains(note), "{text}");
+        for wanted in [
+            "this test fails without any change to the code, so it was left out. Repair it: test_f",
+            "Possible weak spots, worst first",
+            "A test that was left out runs this code too: test_f.",
+            "After repairing the tests that were left out, or adding tests: verify 7f3a2c",
+        ] {
+            assert!(text.contains(wanted), "no {wanted:?} in {text}");
+        }
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["failing_tests"], serde_json::json!(["test_f"]));
+        let spot = &json["possible_weak_spots"][0];
+        assert_eq!(spot["left_out_tests"], serde_json::json!(["test_f"]));
+        assert_eq!(spot["left_out_tests_reach"], "also");
+
+        // Never only a number, and no change is hidden without a word.
+        let few = judged(|m| m.line == 2, 1);
+        assert_eq!(few.possible_weak_spots.len(), count);
+        let more = format!(" and {} more. Show them with", count - 1);
+        assert!(few.text().contains(&more), "{}", few.text());
+        let none = judged(|m| m.line == 2, 0);
+        assert!(none.text().contains(&format!("(0 of {count})")));
+        // Nothing at all could be scored.
+        let all = judged(|_| true, 20);
+        assert_eq!(all.score, None);
+        assert!(all.text().contains("no score, "), "{}", all.text());
+    }
+
+    #[test]
+    fn without_possible_weak_spots_and_failing_tests_nothing_tells_of_them() {
+        let report = all_survived("def f(a, b):\n    return a > b\n", 20);
+        let json = serde_json::to_value(&report).unwrap();
+        for key in [
+            "score_note",
+            "possible",
+            "possible_weak_spots",
+            "failing_tests",
+        ] {
+            assert!(json.get(key).is_none(), "{key}");
+        }
+        assert!(!report.text().contains("ossible weak"), "{}", report.text());
+    }
+
+    #[test]
+    fn many_failing_tests_are_counted_after_ten() {
+        let names: Vec<String> = (0..12).map(|n| format!("t{n}")).collect();
+        let text = failing(&names);
+        assert!(text.contains("12 tests fail"), "{text}");
+        assert!(text.contains("t9 and 2 more."), "{text}");
+    }
+
     /// The report of an audit of `source` in which every mutant has survived.
     pub(crate) fn all_survived(source: &str, max_survivors: usize) -> Report {
+        let survived = |_: &Mutant| Outcome::Survived { tests_run: 1 };
+        all_judged(source, max_survivors, survived, &[])
+    }
+
+    /// The same with these outcomes, when these tests fail without any change.
+    pub(crate) fn all_judged(
+        source: &str,
+        max_survivors: usize,
+        outcome: impl Fn(&Mutant) -> Outcome,
+        failing: &[&str],
+    ) -> Report {
         let found = find_mutants(source, &FindOptions::default()).unwrap();
-        let outcomes = (found.mutants.iter())
-            .map(|m| (m.id, Outcome::Survived { tests_run: 1 }))
-            .collect();
+        let outcomes = (found.mutants.iter()).map(|m| (m.id, outcome(m))).collect();
         Report::build(&Facts {
             file: "a.py".into(),
             source,
@@ -2218,6 +2452,7 @@ Survived, worst first (10 of 10 places):
                 files_used: 1,
                 files_left_out: 0,
                 other_files_not_tried: 0,
+                failing_tests: failing.iter().map(|name| name.to_string()).collect(),
                 unreliable_tests: Vec::new(),
                 skips: Default::default(),
                 no_test_loads_file: false,
@@ -2416,6 +2651,7 @@ Survived, worst first (10 of 10 places):
             files_used: 1,
             files_left_out: 0,
             other_files_not_tried: 0,
+            failing_tests: Vec::new(),
             unreliable_tests: Vec::new(),
             skips: Default::default(),
             no_test_loads_file: false,

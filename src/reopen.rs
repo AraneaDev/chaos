@@ -114,6 +114,10 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
                 Outcome::Survived { tests_run: *ran }
             }
             SavedResult::NotReached => Outcome::NotReached,
+            SavedResult::Possible { reach, tests } => Outcome::Possible {
+                reach: *reach,
+                tests: tests.clone(),
+            },
             SavedResult::NotMeasured { reason } => {
                 no_result(NOT_MEASURED, reason);
                 continue;
@@ -150,6 +154,7 @@ pub fn reopen(run: &SavedRun, user: &UserSettings) -> Result<Reopened, AuditErro
         other_files_not_tried: run.test_files_not_tried,
         no_test_loads_file: run.no_test_loads_file,
         unreliable_tests: run.unreliable_tests.clone(),
+        failing_tests: run.failing_tests.clone(),
         still_running: run.still_running.clone(),
         partial: run.partial,
         // Told below, from the reasons.
@@ -220,7 +225,7 @@ fn add_reasons(report: &mut Report, without: BTreeMap<(&'static str, String), us
 fn is_missed(result: &SavedResult) -> bool {
     matches!(
         result,
-        SavedResult::Survived { .. } | SavedResult::NotReached
+        SavedResult::Survived { .. } | SavedResult::NotReached | SavedResult::Possible { .. }
     )
 }
 
@@ -231,6 +236,8 @@ pub struct Count {
     pub timed_out: usize,
     pub survived: usize,
     pub not_reached: usize,
+    /// Possible weak spots, which are not in the score.
+    pub possible: usize,
     pub ignored: usize,
     /// Not measured, not run or not switched.
     pub no_result: usize,
@@ -247,6 +254,7 @@ impl Count {
                 SavedResult::TimedOut => &mut count.timed_out,
                 SavedResult::Survived { .. } => &mut count.survived,
                 SavedResult::NotReached => &mut count.not_reached,
+                SavedResult::Possible { .. } => &mut count.possible,
                 SavedResult::NotMeasured { .. }
                 | SavedResult::NotRun { .. }
                 | SavedResult::CouldNotBeSwitched { .. }
@@ -259,6 +267,11 @@ impl Count {
 
     pub fn missed(&self) -> usize {
         self.survived + self.not_reached
+    }
+
+    /// Everything there is still to do: what is missed and what is a possible weak spot.
+    pub fn open(&self) -> usize {
+        self.missed() + self.possible
     }
 
     pub fn scored(&self) -> usize {
@@ -274,6 +287,7 @@ impl Count {
         self.timed_out += other.timed_out;
         self.survived += other.survived;
         self.not_reached += other.not_reached;
+        self.possible += other.possible;
         self.ignored += other.ignored;
         self.no_result += other.no_result;
     }
@@ -399,6 +413,7 @@ pub(crate) mod tests {
             test_files_left_out: 1,
             test_files_not_tried: 0,
             no_test_loads_file: false,
+            failing_tests: Vec::new(),
             unreliable_tests: Vec::new(),
             still_running: None,
             skipped: None,

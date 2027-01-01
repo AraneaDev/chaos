@@ -298,8 +298,11 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
                 ACCENT,
                 job.done.saturating_sub(*before).min(part.total),
             ),
-            Part::Done { score, .. } => {
-                let (sign, ink) = score.map_or(("·", quiet), score::sign);
+            Part::Done {
+                score, possible, ..
+            } => {
+                let sign = |score| score::sign(score, *possible);
+                let (sign, ink) = score.map_or(("·", quiet), sign);
                 (sign, ink, part.total)
             }
             Part::Failed(_) => ("✕", WRONG, 0),
@@ -330,7 +333,7 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
             }
             Part::Runs { since, .. } if job.is_busy() => {
                 if let Some(live) = &job.live {
-                    c.number(y, missed, live.count().missed(), bold_if(is_selected));
+                    c.number(y, missed, live.count().open(), bold_if(is_selected));
                 }
                 c.right(
                     missed,

@@ -70,6 +70,10 @@ pub fn outcome_words(outcome: &Outcome) -> (&'static str, Option<String>) {
         Outcome::TimedOut => ("timed_out", None),
         Outcome::Survived { .. } => ("survived", None),
         Outcome::NotReached => ("not_reached", None),
+        Outcome::Possible { reach, .. } => {
+            let reach = serde_json::to_value(reach).unwrap();
+            ("possible", Some(reach.as_str().unwrap().to_string()))
+        }
         Outcome::NotMeasured { reason } => ("not_measured", Some(reason.to_string())),
         Outcome::NotRun { reason } => ("not_run", Some(reason.to_string())),
     }

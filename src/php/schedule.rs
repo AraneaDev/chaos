@@ -47,6 +47,7 @@ mod whole;
 
 use crate::config::Settings;
 use crate::find::Found;
+use crate::left_out::LeftOutTests;
 use crate::limits::Machine;
 use crate::listen::Listen;
 use crate::mutant::{Mutant, Outcome};
@@ -218,6 +219,12 @@ async fn audit<'a, P: Listen>(
 
     let lane = &mut Lane::new(work, ctx.sandbox)?;
     let mut seen = first_run(work, lane, &written, notes).await?;
+    if let Some(failure) = seen.failure.take()
+        && seen.runs.is_empty()
+    {
+        return Err(failure);
+    }
+    tally.lock().unwrap().leave_out(&seen.left_out);
     let known = Known::new(&seen.runs, &seen.unusable());
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
@@ -264,6 +271,7 @@ async fn audit<'a, P: Listen>(
             .append(&mut round.unreliable.lock().unwrap());
         last = Some(round);
     }
+    tally.lock().unwrap().leave_out(&seen.left_out);
     for &id in unreached.difference(&reached) {
         set(id, seen.unreached(id));
     }
@@ -314,6 +322,7 @@ async fn audit<'a, P: Listen>(
         no_test_loads_file: !seen.loaded && seen.knows_all(),
         still_running: seen.still_running,
         unreliable_tests: seen.unreliable.into_iter().collect(),
+        failing_tests: seen.broken.into_iter().collect(),
         skips: seen.skips,
         partial: !checked || cut_short || has_left,
         has_other_reason: checked && !cut_short && has_left,
@@ -619,6 +628,11 @@ impl<'a, P: Listen> Round<'a, P> {
             .collect();
         if !failing.is_empty() {
             sum.no_answer = Some(NoAnswer::Fails);
+            let mut left_out = LeftOutTests::default();
+            for name in &failing {
+                left_out.add(name, [task.id], false);
+            }
+            self.tally.lock().unwrap().leave_out(&left_out);
             let mut unreliable = self.unreliable.lock().unwrap();
             unreliable.extend(failing.into_iter().cloned());
         } else if !sum.open.is_empty() {

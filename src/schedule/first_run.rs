@@ -5,6 +5,7 @@ use super::lane::{Env, Halt, Lane, Open};
 use super::signals::sent_by_machines;
 use super::trial::{self, Candidate, Ended, KnownTest};
 use super::{Failure, reason};
+use crate::left_out::LeftOutTests;
 use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::instrument::Instrumented;
@@ -37,6 +38,12 @@ pub struct Seen {
     /// Only tests that can be used, in the order of the rings and then that of pytest.
     pub tests: Vec<Measured>,
     pub unreliable: Vec<String>,
+    /// Tests that fail on the original file too, also beside the others.
+    pub failing: Vec<String>,
+    /// Both, and those of `rest`, with what they reach.
+    pub left_out: LeftOutTests,
+    /// What to say of the first in `failing` when there is no test that can be used.
+    pub failure: Option<Failure>,
     /// Every test that ran alone. Those of a file that does not seem to load the audited file only
     /// do so when that file reaches a mutant.
     pub skips: Skips,
@@ -288,6 +295,7 @@ async fn run_ring(
         .iter()
         .map(|m| m.test.id.clone())
         .chain(seen.unreliable.iter().cloned())
+        .chain(seen.failing.iter().cloned())
         .collect();
     let new: Vec<String> = lane
         .tests()
@@ -331,8 +339,9 @@ async fn run_ring(
     Ok(complete)
 }
 
-/// Finds out why tests fail alone. When they pass together with all others they depend on
-/// those, and are left out. Otherwise the audit cannot go on.
+/// Finds out why tests fail alone. They are left out when they pass together with all others,
+/// because they depend on those, and when they fail on the original file too. Otherwise the audit
+/// cannot go on.
 async fn settle(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
@@ -345,6 +354,7 @@ async fn settle(
         .iter()
         .map(|m| &m.test.id)
         .chain(&seen.unreliable)
+        .chain(&seen.failing)
         .chain(failing.iter().map(|(id, _)| id))
         .collect();
     let all: Vec<String> = lane
@@ -376,15 +386,19 @@ async fn settle(
     let results = together.results();
 
     let mut still_failing = Vec::new();
-    for (id, reached) in failing {
-        match results.iter().find(|test| test.id == id && test.passed) {
-            // A process that a signal ended says nothing about the order of the tests.
-            Some(test) if !seen.stopped.contains_key(&id) => {
-                seen.unreliably_reached.extend(reached);
-                seen.unreliably_reached.extend(&test.reached);
-                seen.unreliable.push(id);
-            }
-            _ => still_failing.push(id),
+    let mut reached_by_failing = Vec::new();
+    for (id, mut reached) in failing {
+        let beside_others = results.iter().find(|test| test.id == id);
+        reached.extend(beside_others.iter().flat_map(|test| &test.reached));
+        // A process that a signal ended says nothing about the order of the tests.
+        let needs_others = beside_others.is_some_and(|test| test.passed);
+        if needs_others && !seen.stopped.contains_key(&id) {
+            seen.unreliably_reached.extend(&reached);
+            seen.left_out.add(&id, reached, false);
+            seen.unreliable.push(id);
+        } else {
+            still_failing.push(id);
+            reached_by_failing.push(reached);
         }
     }
     if still_failing.is_empty() {
@@ -394,7 +408,20 @@ async fn settle(
         .iter()
         .find_map(|id| Some((Some(id.clone()), *seen.stopped.get(id)?)))
         .or(stopped_together);
-    Err(blame(env, lane, still_failing, &all, stopped).await)
+    let (names, output) = blame(env, lane, &still_failing, &all, stopped).await?;
+    // One that passes on the original fails because of Chaos, or only at times.
+    let is_known = still_failing.iter().all(|id| names.contains(id));
+    let failure = Failure::TestsFail { names, output };
+    if !is_known {
+        return Err(failure);
+    }
+    for (id, reached) in still_failing.into_iter().zip(reached_by_failing) {
+        seen.unreliably_reached.extend(&reached);
+        seen.left_out.add(&id, reached, true);
+        seen.failing.push(id);
+    }
+    seen.failure.get_or_insert(failure);
+    Ok(())
 }
 
 /// Pytest cannot load `files`. Loads them with the file as it was, to know whether they or
@@ -456,34 +483,37 @@ fn names_of(env: &Env<'_>, files: &[PathBuf]) -> Vec<String> {
 }
 
 /// Runs the tests on the file as it was, to know whether they or Chaos is wrong. `failing`
-/// fail alone, and also when `all` run together.
+/// fail alone, and also when `all` run together. Returns those that do so there too, with pytest's
+/// description of it, or why the audit cannot go on.
 async fn blame(
     env: &Env<'_>,
     lane: &mut Lane<'_>,
-    failing: Vec<String>,
+    failing: &[String],
     all: &[String],
     stopped: Option<(Option<String>, Signal)>,
-) -> Failure {
+) -> Result<(Vec<String>, String), Failure> {
     // The unchanged file takes the place of the one this session reads.
     lane.close().await;
     let files = lane.files().to_vec();
     let source = unchanged(env.ctx.source);
     let mut lane = Lane::new(env, env.ctx.sandbox, &source);
-    let result = failing_in(env, &mut lane, &files, &failing, all).await;
+    let result = failing_in(env, &mut lane, &files, failing, all).await;
     lane.close().await;
     match result {
         // What is known is that they fail. Nothing points to Chaos.
-        Err(Halt::Deadline | Halt::Memory) => Failure::TestsFail {
-            names: failing,
+        Err(Halt::Deadline | Halt::Memory) => Err(Failure::TestsFail {
+            names: failing.to_vec(),
             output: String::new(),
-        },
-        Err(Halt::Failed(failure)) => failure,
+        }),
+        Err(Halt::Failed(failure)) => Err(failure),
         // A process that was stopped from outside, and tests that pass on the original.
-        Ok((names, _)) if names.is_empty() => match stopped {
+        Ok((names, _)) if names.is_empty() => Err(match stopped {
             Some((test, signal)) => Failure::Stopped { signal, test },
-            None => Failure::BrokenByChaos { names: failing },
-        },
-        Ok((names, output)) => Failure::TestsFail { names, output },
+            None => Failure::BrokenByChaos {
+                names: failing.to_vec(),
+            },
+        }),
+        Ok(found) => Ok(found),
     }
 }
 

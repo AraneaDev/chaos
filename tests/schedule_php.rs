@@ -4,6 +4,7 @@ mod common;
 
 use chaos::config::Settings;
 use chaos::find::FindOptions;
+use chaos::left_out::Reach;
 use chaos::limits::Machine;
 use chaos::mutant::{Mutant, Outcome};
 use chaos::php::find::find_mutants;
@@ -227,6 +228,7 @@ fn letter(outcome: &Outcome) -> char {
         Outcome::TimedOut => 'T',
         Outcome::Survived { .. } => 'S',
         Outcome::NotReached => 'N',
+        Outcome::Possible { .. } => 'P',
         Outcome::NotMeasured { .. } => '?',
         Outcome::NotRun { .. } => '-',
     }
@@ -567,6 +569,15 @@ async fn a_whole_file_that_passes_is_an_answer() {
     assert_eq!(results.unreliable_tests, [] as [&str; 0]);
 }
 
+/// A possible weak spot, with this test to repair first.
+#[track_caller]
+fn is_possible(outcome: &Outcome, by: Reach, test: &str) {
+    let Outcome::Possible { reach, tests } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!((*reach, &*tests.names), (by, &[test.to_string()][..]));
+}
+
 #[track_caller]
 fn not_measured(outcome: &Outcome, why: &str) {
     assert!(
@@ -577,7 +588,7 @@ fn not_measured(outcome: &Outcome, why: &str) {
 
 /// `BTest` needs what `ATest` leaves behind, so its own file does not help.
 #[tokio::test]
-async fn a_mutant_is_not_measured_when_a_test_that_reached_it_gives_no_answer() {
+async fn a_mutant_is_a_possible_weak_spot_when_a_test_that_reached_it_gives_no_answer() {
     let state =
         "<?php\nnamespace Tests;\nfinal class State { public static bool $ready = false; }\n";
     let first = class(
@@ -600,7 +611,8 @@ async fn a_mutant_is_not_measured_when_a_test_that_reached_it_gives_no_answer() 
     ];
     let mut world = World::new(&files).await.on(&[TOTAL, NET]);
     let results = world.audit().await;
-    not_measured(world.outcome(&results, NET, PLUS), "could not be used");
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Also, "Tests\\BTest::testNet");
     assert_eq!(results.unreliable_tests, ["Tests\\BTest::testNet"]);
     // Another test that notices a mutant decides as before.
     assert_eq!(letter(world.outcome(&results, TOTAL, MINUS)), 'K');
@@ -649,7 +661,8 @@ async fn a_test_that_failed_in_the_first_run_leaves_its_mutants_without_an_answe
     let mut world = World::with(&body, &[]).await.on(&[NET]);
     let results = world.audit().await;
     assert_eq!(results.unreliable_tests, ["Tests\\ATest::testNet"]);
-    not_measured(world.outcome(&results, NET, PLUS), "could not be used");
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Also, "Tests\\ATest::testNet");
 }
 
 /// `BTest` uses the audited file through `Shop`, so it is in the second ring.
@@ -1864,8 +1877,46 @@ async fn other_test_files_run_with_a_survivor_only_when_the_audited_file_has_sta
 
 // Who is at fault.
 
+/// It fails on the original file too. What it runs is a possible weak spot when no other test notices
+/// it, and so is what no other test gets to.
 #[tokio::test]
-async fn a_test_that_fails_anyway_is_the_fault_of_the_project() {
+async fn a_test_that_fails_anyway_is_left_out() {
+    let body = "
+    public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); Price::net(3); }
+    public function testBad(): void { Price::total(1, 2); Price::net(3); self::assertTrue(false); }";
+    let mut world = World::with(body, &[]).await;
+    let results = world.audit().await;
+    let bad = "Tests\\ATest::testBad";
+    assert_eq!(world.letters(&results, TOTAL), "K");
+    is_possible(world.outcome(&results, NET, PLUS), Reach::Also, bad);
+    assert_eq!(world.letters(&results, NET), "P");
+    assert_eq!(world.letters(&results, UNUSED), "P");
+    let unused = world.mutants.iter().find(|m| m.line == UNUSED).unwrap();
+    is_possible(&results.outcomes[&unused.id], Reach::Maybe, bad);
+    assert_eq!(results.failing_tests, [bad]);
+    assert!(results.unreliable_tests.is_empty());
+    assert!(!results.partial, "{:?}", world.notes);
+}
+
+/// The data of `testRows` cannot be made, so PHPUnit never comes to that test.
+#[tokio::test]
+async fn a_data_provider_that_fails_anyway_leaves_out_its_test() {
+    let body = "
+    public static function rows(): array { throw new \\Exception('no rows'); }
+    #[DataProvider('rows')]
+    public function testRows(int $a): void { self::assertSame(2, Price::net($a)); }
+    public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); }";
+    let mut world = World::with(body, &[]).await;
+    let results = world.audit().await;
+    // PHPUnit tells the error again in every run of the class, also when only the other test runs.
+    assert_eq!(world.letters(&results, TOTAL), "P");
+    assert_eq!(world.letters(&results, NET), "P");
+    let bad = &results.failing_tests;
+    assert!(bad.len() == 1 && bad[0].contains("testRows"), "{bad:?}");
+}
+
+#[tokio::test]
+async fn the_audit_stops_when_every_test_fails_anyway() {
     let body = "public function testNet(): void { self::assertSame(7, Price::net(3)); }";
     let mut world = World::with(body, &[]).await;
     let failure = world
@@ -1928,7 +1979,7 @@ async fn a_test_that_failed_once_is_not_used() {
     let results = world.audit().await;
     assert_eq!(results.unreliable_tests, ["Tests\\ATest::testNet"]);
     assert_eq!(letter(world.outcome(&results, TOTAL, MINUS)), 'K');
-    assert_eq!(letter(world.outcome(&results, NET, PLUS)), '?');
+    assert_eq!(letter(world.outcome(&results, NET, PLUS)), 'P');
 }
 
 #[tokio::test]
@@ -2007,7 +2058,7 @@ final class BTest extends \\PHPUnit\\Framework\\TestCase {
     let broken = hidden.replace("assertSame(4", "assertSame(5");
     let mut world = World::with(USUAL, &[("tests/BTest.php", &broken)]).await;
     let results = world.audit().await;
-    assert_eq!(world.letters(&results, UNUSED), "?");
+    assert_eq!(world.letters(&results, UNUSED), "P");
     assert_eq!(results.other_files_not_tried, 1);
 }
 

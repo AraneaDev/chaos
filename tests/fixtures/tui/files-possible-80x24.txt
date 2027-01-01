@@ -1,0 +1,24 @@
+
+   乱 chaos  ›  shop                             1 of 1 file audited · 2h ago
+
+   ? 100  Your tests notice 34 of 34 small mistakes in this project
+          34 caught    0 missed    0 not run    2 possible weak spots
+
+   ▌  NEXT  src/Cart/Coupon.php
+   ▌        is not finished: 2 possible weak spots open.
+
+      WEAKEST FILES FIRST              SCORE              MISSED   NOT RUN
+   ▌  src/Cart/Coupon.php  2 possible  ? 100  ━━━━━━━━━        -         -
+
+
+
+
+
+
+
+
+
+
+
+
+     enter see which tests to repair     a audit   / search        ? all keys

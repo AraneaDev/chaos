@@ -116,8 +116,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a - b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -125,8 +125,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a * b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -134,8 +134,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a / b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -143,8 +143,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a // b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -152,8 +152,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a % b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -161,8 +161,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a ** b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -170,8 +170,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a >> b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -179,8 +179,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a << b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -188,8 +188,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a | b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -197,8 +197,8 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a & b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 # test_second fails by itself, so it is not used
 [[mutant]]
@@ -206,16 +206,16 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a ^ b"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "return"
 replacement = "None"
-outcome = "not_measured"
-reason = "only reached by tests that could not be used"
+outcome = "possible"
+reason = "only"
 
 [[mutant]]
 file = "store.py"

@@ -1,5 +1,6 @@
 //! Types shared by every step of an audit: what a mutant is and where it sits.
 
+use crate::left_out::{Named, Reach};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +182,9 @@ pub enum Outcome {
     Survived { tests_run: usize },
     /// No test that seems to load the file reached it.
     NotReached,
+    /// No test that works notices it, and a test that was left out could: it runs that code, or
+    /// failed before it could get there.
+    Possible { reach: Reach, tests: Named },
     /// Nothing can be said about it.
     NotMeasured { reason: &'static str },
     /// There was no time for it, or not enough memory.

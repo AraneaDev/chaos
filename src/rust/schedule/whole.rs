@@ -4,6 +4,7 @@
 use super::first_run::{LeftOut, by_program};
 use super::judge::Judge;
 use super::lane::{Active, Lane, Ran, Said};
+use crate::left_out::LeftOutTests;
 use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::rust::session::{End, Tests, memory_for};
@@ -158,6 +159,17 @@ impl<'a, P: Listen> Judge<'a, P> {
             }
         }
         Ok(())
+    }
+
+    /// The tests that fail without a change now, and did not in the first run.
+    pub fn unreliable_tests(&self) -> LeftOutTests {
+        let mut all = LeftOutTests::default();
+        for &test in self.unreliable.lock().unwrap().iter() {
+            let reached = self.seen.known.get(&test).map(|known| &known.reached);
+            let reached = reached.into_iter().flatten().copied();
+            all.add(&self.seen.tests[test].shown, reached, false);
+        }
+        all
     }
 
     /// Runs each survivor with the whole programs of its tests, in one process and one thread. One

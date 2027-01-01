@@ -14,6 +14,7 @@
 use super::first_run::{LeftOut, Pass, Seen, Test, known, run_all};
 use super::lane::{Lane, Said};
 use super::{NOT_ALL_RAN, Work, judge, say_less};
+use crate::left_out::LeftOutTests;
 use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::rust::build::{BuildError, Examples, doc_tests, fail_without_changes, has_doc_tests};
@@ -215,7 +216,9 @@ pub async fn try_doc_tests<P: Listen>(
         if said == Some(Said::Fails) && !matches!(end.end, End::Unclear) {
             failing.insert(test, reached);
         } else {
-            seen.is_unfinished |= said != Some(Said::Passes);
+            if said != Some(Said::Passes) {
+                seen.unfinished.insert(test);
+            }
             seen.left_out.insert(test, (LeftOut::Unsteady, reached));
         }
     }
@@ -229,9 +232,12 @@ pub async fn try_doc_tests<P: Listen>(
     unusable.extend(failing.keys().map(|&test| name(test)));
     let suspects = unusable.union(&made.not_compiled).cloned().collect();
     let (broken, mixed) = broken(work, &suspects).await?;
+    let mut left_out = LeftOutTests::default();
     for (test, reached) in failing {
-        if !broken.contains(&name(test)) {
-            seen.is_unfinished = true;
+        if broken.contains(&name(test)) {
+            left_out.add(&tests[test].shown, reached, true);
+        } else {
+            seen.unfinished.insert(test);
             seen.left_out.insert(test, (LeftOut::SeesSwitches, reached));
         }
     }
@@ -242,6 +248,12 @@ pub async fn try_doc_tests<P: Listen>(
         .filter(|it| !broken.contains(it) && !mixed.contains(it));
     let sees: Names = sees.cloned().collect();
     seen.tests = tests;
+    for (_, doc_test) in made.not_ready.union(&made.not_compiled) {
+        if broken.iter().any(|(_, it)| it == doc_test) {
+            left_out.add(doc_test, [], true);
+        }
+    }
+    left_out.extend(&seen.left_out_tests());
 
     let own = Mutex::new(Tally::new(open.len(), Tries(tally)));
     let reached = seen.reached();
@@ -265,9 +277,11 @@ pub async fn try_doc_tests<P: Listen>(
     let (round, left, _) = judge(work, &seen, &own, &mut lanes, ids, false).await?;
     say_less(work, &seen, &round);
 
+    left_out.extend(&round.unreliable_tests());
+    tally.lock().unwrap().leave_out(&left_out);
     let doubt_note = round.doubt_note();
     let mut late = 0;
-    for (id, outcome) in own.lock().unwrap().take() {
+    for (id, outcome) in own.lock().unwrap().take_raw() {
         late += usize::from(join(&mut tally.lock().unwrap(), id, outcome));
     }
     if sees_constants {

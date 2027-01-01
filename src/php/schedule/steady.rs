@@ -196,6 +196,7 @@ mod tests {
             files: FILES.map(Into::into).to_vec(),
             end: end(tests.to_vec(), &[9]),
             is_whole: true,
+            is_repeatable: true,
         };
         let known = Known::new(&[run], &BTreeSet::new());
         let mut steady = Steady::new(&known);
@@ -290,6 +291,7 @@ mod tests {
             files: all.files.clone(),
             end: end(waits.to_vec(), &[]),
             is_whole: false,
+            is_repeatable: false,
         };
         let known = Known::new(&[run], &BTreeSet::from(["B::two".to_string()]));
         let mut steady = Steady::new(&known);

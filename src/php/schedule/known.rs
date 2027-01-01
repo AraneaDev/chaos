@@ -41,6 +41,8 @@ pub struct Usable {
     pub end: JobEnd,
     /// Every test in `files` can be used, so they can all run without naming each.
     pub is_whole: bool,
+    /// Another run of `files` should do the same, with the tests that always fail.
+    pub is_repeatable: bool,
 }
 
 /// What a test did in a run.
@@ -793,6 +795,7 @@ pub mod tests {
             files,
             end,
             is_whole,
+            is_repeatable: is_whole,
         };
         Known::new(&[run], &BTreeSet::new())
     }
@@ -831,6 +834,7 @@ pub mod tests {
             files: vec!["/A.php".into()],
             end: end(tests, &[2]),
             is_whole: false,
+            is_repeatable: false,
         };
         let known = Known::new(&[run], &BTreeSet::from(["A::one".to_string()]));
         for mutant in [1, 2] {

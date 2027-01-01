@@ -233,17 +233,12 @@ fn link_all(from: &std::path::Path, node_modules: &std::path::Path) {
 pub fn nothing_is_known(json: &serde_json::Value, file: &str, error: &str) {
     assert_eq!(json["not_reached"], 0, "{json}");
     assert_eq!(json["survived"], 0, "{json}");
-    assert_eq!(
-        json["not_scored"]["not_measured"], json["mutants"],
-        "{json}"
-    );
+    assert_eq!(json["possible"], json["mutants"], "{json}");
     assert_eq!(json["score"], serde_json::Value::Null, "{json}");
     assert_eq!(json["no_test_loads_file"], false, "{json}");
-    let reasons = json["not_scored"]["reasons"].to_string();
-    assert!(
-        reasons.contains("failed before they could reach it"),
-        "{reasons}"
-    );
+    for spot in json["possible_weak_spots"].as_array().unwrap() {
+        assert_eq!(spot["left_out_tests_reach"], "maybe", "{spot}");
+    }
     let notes = json["notes"].to_string();
     assert!(notes.contains(file) && notes.contains(error), "{notes}");
 }

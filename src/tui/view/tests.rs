@@ -5,7 +5,8 @@ use super::super::live::{Heard, Seen};
 use super::super::look::{Depth, Look, Mode};
 use super::super::paint::Tones;
 use super::super::samples::{
-    LOOK, begun, detail, listing, press, running, state, with_files, with_open, with_settings,
+    LOOK, begun, detail, listing, press, running, state, with_files, with_open, with_possible,
+    with_settings,
 };
 use super::super::state::Event;
 use super::super::text::shown;
@@ -89,6 +90,34 @@ fn the_files_are_listed_weakest_first() {
     for size in SIZES {
         same_as_saved("files", &state, size);
     }
+}
+
+/// Everything else in it is caught, and still no screen says that it is finished.
+#[test]
+fn possible_weak_spots_show_on_every_screen() {
+    for size in SIZES {
+        let state = with_possible();
+        let text = rows(&drawn(&state, size)).join("\n");
+        for wanted in ["is not finished: 2 possible weak spots open", "2 possible"] {
+            assert!(text.contains(wanted), "no {wanted:?} in {text}");
+        }
+        assert!(!text.contains("catch every mistake"), "{text}");
+        same_as_saved("files-possible", &state, size);
+        let mut state = with_possible();
+        state.size = size;
+        press(&mut state, KeyCode::Enter);
+        let text = rows(&drawn(&state, size)).join("\n");
+        for wanted in ["WHAT THE TESTS MAY MISS", "POSSIBLE WEAK SPOTS", "? "] {
+            assert!(text.contains(wanted), "no {wanted:?} in {text}");
+        }
+        same_as_saved("file-possible", &state, size);
+    }
+    let mut state = with_possible();
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Char('i'));
+    assert!(state.dialog.is_none(), "it cannot be ignored");
+    press(&mut state, KeyCode::Char('v'));
+    assert!(state.job.is_some(), "it can be tried again");
 }
 
 #[test]
@@ -583,12 +612,14 @@ fn several() -> State {
                 name,
                 score: Some(78),
                 missed: 12,
+                possible: 0,
                 worst: Some(worst(88, Mutator::Condition, "false")),
             },
             1 => News::Audited {
                 name,
                 score: Some(85),
                 missed: 4,
+                possible: 0,
                 worst: Some(worst(6, Mutator::Boundary, "$age >= 65")),
             },
             2 => News::Failed(name, "No test loads this file.".into()),

@@ -127,6 +127,10 @@ pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Ve
             let tests = crate::report::unreliable(&run.unreliable_tests);
             theirs.push(format!("From run {id}: {tests}"));
         }
+        if !run.failing_tests.is_empty() {
+            let tests = crate::report::failing(&run.failing_tests);
+            theirs.push(format!("From run {id}: {tests}"));
+        }
         if run.test_files_not_tried > 0 {
             let n = run.test_files_not_tried;
             let (do_not, were) = if n == 1 {

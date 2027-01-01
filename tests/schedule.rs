@@ -3,6 +3,7 @@
 mod common;
 
 use chaos::config::{Settings, WarmStart};
+use chaos::left_out::Reach;
 use chaos::limits::Machine;
 use chaos::mutant::{Mutant, Mutator, Outcome, Place, Skipped};
 use chaos::process::Signal;
@@ -46,6 +47,7 @@ fn word(outcome: &Outcome) -> &'static str {
         Outcome::TimedOut => "timed out",
         Outcome::Survived { .. } => "survived",
         Outcome::NotReached => "not reached",
+        Outcome::Possible { .. } => "possible",
         Outcome::NotMeasured { .. } => "not measured",
         Outcome::NotRun { .. } => "not run",
     }
@@ -1468,9 +1470,43 @@ fn names(tests: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// It fails on the original file too. What it runs is a possible weak spot when no other test notices
+/// it, and so is what no other test gets to.
+#[tokio::test]
+async fn a_test_that_fails_anyway_is_left_out() {
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b\n\ndef half(a):\n    return a / 2\n\n\
+         def less(a):\n    return a - 9\n\ndef more(a):\n    return a * 7\n",
+        "from price import half, less, more, total\n\n\
+         def test_total():\n    assert total(1, 2) == 3\n    half(4)\n\n\
+         def test_bad():\n    total(1, 2), half(4), less(1)\n    assert False\n    more(2)\n",
+    );
+    let audit = sample.audit("price.py").await;
+    let bad = names(&["test_bad"]);
+    let possible = |original, replacement, by| match audit.of(original, replacement) {
+        Outcome::Possible { reach, tests } => assert_eq!((*reach, &tests.names), (by, &bad)),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    possible("a / 2", "a * 2", Reach::Also);
+    possible("a - 9", "a + 9", Reach::Only);
+    possible("a * 7", "a / 7", Reach::Maybe);
+    let results = audit.results();
+    assert_eq!(results.failing_tests, bad);
+    assert!(results.unreliable_tests.is_empty());
+    assert!(!results.partial);
+}
+
 #[tokio::test]
 async fn failing_suite_names_the_tests() {
-    let audit = Sample::copy_of("failing_suite").audit("price.py").await;
+    let sample = Sample::copy_of("failing_suite");
+    let wrong = "def test_wrong():\n    assert total(1, 2) == 4\n\n\n\
+                 def test_also_wrong():\n    assert total(2, 2) == 5\n";
+    sample.write(
+        "tests/test_price.py",
+        &format!("from price import total\n\n\n{wrong}"),
+    );
+    let audit = sample.audit("price.py").await;
     assert_eq!(
         failing_names(audit.failure()),
         names(&["test_wrong", "test_also_wrong"])
@@ -1478,17 +1514,16 @@ async fn failing_suite_names_the_tests() {
 }
 
 #[tokio::test]
-async fn test_that_dies_in_the_first_run_fails() {
+async fn tests_that_die_are_left_out() {
     let sample = Sample::with(
         "def total(a, b):\n    return a + b\n",
         "import os\nfrom price import total\n\ndef test_total():\n    assert total(1, 2) == 3\n\n\
          def test_dies():\n    os._exit(0)\n\ndef test_kills():\n    os.kill(os.getppid(), 9)\n",
     );
     let audit = sample.audit("price.py").await;
-    assert_eq!(
-        failing_names(audit.failure()),
-        names(&["test_dies", "test_kills"])
-    );
+    assert_eq!(word(audit.of("a + b", "a - b")), "killed");
+    let failing = &audit.results().failing_tests;
+    assert_eq!(*failing, names(&["test_dies", "test_kills"]));
 }
 
 #[tokio::test]
@@ -1752,7 +1787,7 @@ async fn nothing_is_called_not_reached_when_every_test_is_unreliable() {
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert!(audit.all_are("not measured"), "{:#?}", audit.words());
+    assert!(audit.all_are("possible"), "{:#?}", audit.words());
     let results = audit.results();
     assert_eq!(results.unreliable_tests, names(&["test_total"]));
     assert!(!results.no_test_loads_file);
@@ -1839,17 +1874,15 @@ async fn left_out_rings_give_not_measured_case() -> Duration {
 }
 
 #[tokio::test]
-async fn later_ring_that_fails_is_an_error_too() {
+async fn a_test_that_fails_in_a_later_ring_is_left_out_too() {
     let sample = Sample::copy_of("rings");
     sample.write(
         "tests/test_service.py",
         "import service\n\ndef test_run():\n    assert service.run(3) == 0\n",
     );
     let audit = sample.audit("extra.py").await;
-    assert_eq!(
-        failing_names(audit.failure()),
-        vec!["tests/test_service.py::test_run".to_string()]
-    );
+    let failing = &audit.results().failing_tests;
+    assert_eq!(*failing, ["tests/test_service.py::test_run"]);
     sample.write("tests/test_service.py", "import service, does_not_exist\n");
     let audit = sample.audit("extra.py").await;
     assert!(matches!(audit.failure(), Failure::CannotCollect { .. }));
@@ -1960,14 +1993,14 @@ async fn broken_other_test_files_change_nothing() {
 }
 
 #[tokio::test]
-async fn mutant_that_only_a_broken_other_file_reaches_is_not_measured() {
+async fn mutant_that_only_a_broken_other_file_reaches_is_a_possible_weak_spot() {
     let sample = Sample::with(TWO, TOTAL);
     sample.write(
         "tests/test_hidden.py",
         &HIDDEN.replace("half(4) == 2", "half(4) == 3"),
     );
     let audit = audit_rest(&sample, PLENTY).await;
-    assert_eq!(word(audit.of("a / 2", "a * 2")), "not measured");
+    assert_eq!(word(audit.of("a / 2", "a * 2")), "possible");
     assert_eq!(audit.results().other_files_not_tried, 1);
 }
 
@@ -2731,7 +2764,9 @@ async fn compare_with_plain_pytest(name: &str, file: &str, unknown: &[&str]) {
         let same = match outcome {
             Outcome::Killed { .. } | Outcome::TimedOut => fails[&m.id],
             Outcome::Survived { .. } | Outcome::NotReached => !fails[&m.id],
-            Outcome::NotMeasured { .. } => unknown.contains(&label(m).as_str()),
+            Outcome::NotMeasured { .. } | Outcome::Possible { .. } => {
+                unknown.contains(&label(m).as_str())
+            }
             Outcome::NotRun { .. } => false,
         };
         if !same {

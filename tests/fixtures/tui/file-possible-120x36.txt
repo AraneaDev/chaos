@@ -1,0 +1,36 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Coupon.php                                                           audited 2h ago
+
+   ▀█  █▀█ █▀█   The tests of this file notice 34 of 34 small mistakes
+    █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
+
+
+
+      WHAT THE TESTS MAY MISS                          THE MISTAKE                   line 43, in Discount.refund()
+
+      POSSIBLE WEAK SPOTS                     2        42        {
+   ▌  ?   43  - can be +                               43  -         return $sum - 5;                    your code
+                                                           +         return $sum + 5;                  the mistake
+                                                       44        }
+                                                       45    }
+
+                                                       Mistake 1 of 2 here. ← → shows the others.
+                                                       Only a test that was left out runs this code:
+                                                       DiscountTest::testRefund.
+
+
+                                                    ▌
+                                                    ▌  REPAIR THE TEST THAT WAS LEFT OUT
+                                                    ▌
+                                                    ▌  1  Repair DiscountTest::testRefund first.
+                                                    ▌
+                                                    ▌  2  Press v here. Only the 2 mistakes that are not caught
+                                                    ▌     are tried again.
+                                                    ▌
+                                                    ▌
+                                                    ▌
+
+
+     v verify with a new test     a audit again   esc back                                                 ? all keys
+

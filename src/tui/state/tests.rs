@@ -328,6 +328,8 @@ fn verify_marks_what_it_has_said() {
         run: run.to_string(),
         seconds: 1,
         now_caught: vec![change(17)],
+        still_possible: Vec::new(),
+        failing_tests: Vec::new(),
         still_missed: vec![change(21)],
         gone: vec![change(22)],
         unknown: vec![],
@@ -488,6 +490,7 @@ fn all_files_in_the_list_go_after_a_yes() {
         name: sort,
         score: Some(60),
         missed: 12,
+        possible: 0,
         worst: None,
     };
     state.update(Event::News(row));

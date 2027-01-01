@@ -1,6 +1,7 @@
 //! What a running audit has found so far. The saved run says how it was in the end: until then an
 //! outcome can still change, and then it changes here too.
 
+use super::data::Kind;
 use super::says;
 use super::text::{Shown, shown};
 use crate::listen;
@@ -37,6 +38,8 @@ pub enum Seen {
     TimedOut,
     Missed,
     NotReached,
+    /// A possible weak spot: only a test that was left out could notice it.
+    Possible,
     /// It has no result.
     Nothing,
 }
@@ -48,6 +51,7 @@ impl From<&Outcome> for Seen {
             Outcome::TimedOut => Seen::TimedOut,
             Outcome::Survived { .. } => Seen::Missed,
             Outcome::NotReached => Seen::NotReached,
+            Outcome::Possible { .. } => Seen::Possible,
             Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => Seen::Nothing,
         }
     }
@@ -98,7 +102,7 @@ struct Change {
 /// One row of what was found: every mistake on a line that comes to the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
-    pub is_missed: bool,
+    pub kind: Kind,
     pub line: u32,
     /// As `shipping()`.
     pub function: Shown,
@@ -108,7 +112,7 @@ pub struct Found {
 
 impl Found {
     pub fn is_same(&self, other: &Found) -> bool {
-        self.is_missed == other.is_missed
+        self.kind == other.kind
             && self.line == other.line
             && self.function == other.function
             && self.says == other.says
@@ -133,7 +137,7 @@ impl<'a> Rows<'a> {
             return;
         }
         let row = Found {
-            is_missed: false,
+            kind: Kind::NotReached,
             line,
             function: change.called.clone(),
             says: shown(says),
@@ -223,7 +227,7 @@ impl Live {
             return;
         }
         self.outcomes.insert(id, (seen, self.heard));
-        let is_found = |seen| matches!(seen, Seen::Missed | Seen::NotReached);
+        let is_found = |seen| matches!(seen, Seen::Missed | Seen::NotReached | Seen::Possible);
         if is_found(seen) || old.is_some_and(is_found) {
             self.found = OnceLock::new();
         }
@@ -237,6 +241,7 @@ impl Live {
                 Seen::TimedOut => &mut count.timed_out,
                 Seen::Missed => &mut count.survived,
                 Seen::NotReached => &mut count.not_reached,
+                Seen::Possible => &mut count.possible,
                 Seen::Nothing => &mut count.no_result,
             } += 1;
         }
@@ -284,7 +289,8 @@ impl Live {
         same.map(|change| change.says.clone())
     }
 
-    /// What the tests missed, the newest first, and then what they do not get to, the most first.
+    /// What the tests missed, the newest first, then what they do not get to, the most first, and
+    /// then the possible weak spots by line.
     pub fn found(&self) -> &[Found] {
         self.found.get_or_init(|| self.rows())
     }
@@ -297,6 +303,7 @@ impl Live {
     fn rows(&self) -> Vec<Found> {
         let mut missed = Rows::default();
         let mut not_reached = Rows::default();
+        let mut possible = Rows::default();
         let functions = self.not_run();
         for (id, (seen, order)) in &self.outcomes {
             let change = &self.changes[id];
@@ -311,6 +318,7 @@ impl Live {
                     let line = whole.map_or(change.line, |(first, _)| *first);
                     not_reached.add(change, line, says, 0);
                 }
+                Seen::Possible => possible.add(change, change.line, change.says.as_str(), *order),
                 Seen::Caught | Seen::TimedOut | Seen::Nothing => {}
             }
         }
@@ -319,9 +327,14 @@ impl Live {
         let mut not_reached = not_reached.all;
         not_reached.sort_by_key(|(_, row)| (Reverse(row.count), row.line));
         for (_, row) in &mut missed {
-            row.is_missed = true;
+            row.kind = Kind::Survived;
         }
-        let all = missed.into_iter().chain(not_reached);
+        let mut possible = possible.all;
+        possible.sort_by_key(|(_, row)| row.line);
+        for (_, row) in &mut possible {
+            row.kind = Kind::Possible;
+        }
+        let all = missed.into_iter().chain(not_reached).chain(possible);
         all.map(|(_, row)| row).collect()
     }
 

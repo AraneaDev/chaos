@@ -245,6 +245,12 @@ async fn try_file(
     // Whatever happens now, these are not mutants that nothing reaches.
     seen.unreliably_reached.extend(&reached);
     if !usable {
+        for test in results.iter().filter(|test| !test.passed) {
+            let reached = reached.iter().copied();
+            // One that does not load the audited file does not get to it when it works either.
+            let is_unfinished = reached.len() > 0;
+            seen.left_out.add(&test.id, reached, is_unfinished);
+        }
         return Ok(Err(why_not));
     }
     tried.reached = targets.intersection(&reached).copied().collect();
@@ -264,7 +270,10 @@ async fn try_file(
                 tried.loading.extend(&measured.loading);
                 tried.tests.push(measured);
             }
-            Alone::Failed { .. } => return Ok(Err(Untried::Fails)),
+            Alone::Failed { .. } => {
+                seen.left_out.add(id, reached.iter().copied(), false);
+                return Ok(Err(Untried::Fails));
+            }
             Alone::Stopped(signal) => return Ok(Err(Untried::Stopped(signal))),
             Alone::TimedOut => return Ok(Err(Untried::TimedOut)),
         }

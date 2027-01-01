@@ -6,6 +6,7 @@
 
 use crate::audit::AuditError;
 use crate::identity::MutantKey;
+use crate::left_out::{Named, Reach};
 use crate::mutant::{Mutant, Mutator, Outcome};
 use crate::report::LineRange;
 use crate::sandbox::{RUNS_DIR, cache_folder, own_folder, random_u32};
@@ -25,9 +26,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Of the files that this Chaos writes. Another one can mean something else with the same words. Those
 /// up to 3 can say that a change was caught when only another worker was in the way of the test, 4
 /// knows nothing of Rust, and up to 5 can say that a change survived when the test got its answer
-/// from what another change had started. New kinds of changes need no other number: a change that is
+/// from what another change had started. Up to 6 a change that a test which was left out gets to can
+/// be told as one that survived, or only as not measured. New kinds of changes need no other number: a change that is
 /// in no run is tested.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 const KEPT: usize = 200;
 /// All of them together. That of a large file can take some megabytes.
 const MOST_MEGABYTES: u64 = 500;
@@ -117,6 +119,9 @@ pub struct SavedRun {
     /// As in the report.
     pub no_test_loads_file: bool,
     pub unreliable_tests: Vec<String>,
+    /// Tests that failed without any change, which were left out too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_tests: Vec<String>,
     pub still_running: Option<String>,
     /// Those that the audit was to test, also when it could not.
     pub mutants: Vec<SavedMutant>,
@@ -163,6 +168,11 @@ pub enum SavedResult {
         tests_run: usize,
     },
     NotReached,
+    /// No test that works notices it, and these tests that were left out could.
+    Possible {
+        reach: Reach,
+        tests: Named,
+    },
     NotMeasured {
         reason: String,
     },
@@ -187,6 +197,10 @@ impl From<&Outcome> for SavedResult {
                 tests_run: *tests_run,
             },
             Outcome::NotReached => SavedResult::NotReached,
+            Outcome::Possible { reach, tests } => SavedResult::Possible {
+                reach: *reach,
+                tests: tests.clone(),
+            },
             Outcome::NotMeasured { reason } => SavedResult::NotMeasured {
                 reason: (*reason).to_string(),
             },
@@ -616,6 +630,7 @@ mod tests {
             test_files_left_out: 1,
             test_files_not_tried: 2,
             no_test_loads_file: false,
+            failing_tests: Vec::new(),
             unreliable_tests: vec!["t".into()],
             still_running: Some("s".into()),
             mutants: mutants.collect(),

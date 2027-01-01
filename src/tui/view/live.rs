@@ -1,6 +1,7 @@
 //! An audit of one file while it runs: the score so far, where the tests are, and what they missed.
 
 use super::super::canvas::{ACCENT, BOLD, Canvas, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet};
+use super::super::data::Kind;
 use super::super::job::{Job, Phase};
 use super::super::live::{Found, Live};
 use super::super::look::Ground;
@@ -68,8 +69,9 @@ fn so_far(job: &Job, live: &Live, c: &mut Canvas, area: Rect) {
     c.panel(area, Ground::Panel, None);
     let (x, end) = (area.x + edge(c), area.right() - 1);
     c.put(x, area.y + 1, end, "SCORE SO FAR", TITLE);
-    match live.count().score() {
-        Some(score) => _ = score::large(c, x, area.y + 3, score),
+    let count = live.count();
+    match count.score() {
+        Some(score) => _ = score::large(c, x, area.y + 3, score, count.possible),
         None => _ = c.put(x, area.y + 3, end, "nothing yet", QUIET),
     }
     if let Some(was) = was(job) {
@@ -145,9 +147,10 @@ fn found(job: &Job, live: &Live, c: &mut Canvas, area: Rect) {
 }
 
 fn one(c: &mut Canvas, y: u16, (x, end): (u16, u16), function: u16, row: &Found, is: bool) {
-    let (sign, ink) = match row.is_missed {
-        true => (score::MISSED, WRONG),
-        false => (score::NOT_RUN, LOOK),
+    let (sign, ink) = match row.kind {
+        Kind::Survived => (score::MISSED, WRONG),
+        Kind::Possible => (score::POSSIBLE, LOOK),
+        _ => (score::NOT_RUN, LOOK),
     };
     c.put(x, y, x + 1, sign, ink);
     c.number(y, x + 7, row.line as usize, quiet(is));

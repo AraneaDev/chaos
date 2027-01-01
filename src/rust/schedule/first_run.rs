@@ -3,6 +3,7 @@
 
 use super::lane::{Lane, Said};
 use super::{Work, too_slow};
+use crate::left_out::LeftOutTests;
 use crate::process::Signal;
 use crate::rust::cargo::Program;
 use crate::rust::session::{End, JobEnd, Tests, memory_for};
@@ -48,6 +49,8 @@ pub enum LeftOut {
     SeesSwitches,
     /// It failed and passed, and nothing explains that, or nobody can tell how it ends.
     Unsteady,
+    /// It fails on the file of the project, also with its whole program.
+    Fails,
 }
 
 #[derive(Default)]
@@ -62,8 +65,8 @@ pub struct Seen {
     pub not_run: BTreeSet<usize>,
     /// The one that was still running when the time for this was up.
     pub still_running: Option<usize>,
-    /// One of `left_out` can have ended before it reached all that it does.
-    pub is_unfinished: bool,
+    /// Those of `left_out` that can have ended before they reached all that they do.
+    pub unfinished: BTreeSet<usize>,
     /// Why there can be only one lane, when the tests are the reason.
     pub one_lane: Option<&'static str>,
     pub skips: Skips,
@@ -98,11 +101,22 @@ impl Seen {
             Some(reason::UNRELIABLE)
         } else if !self.not_run.is_empty() {
             Some(reason::RINGS_LEFT_OUT)
-        } else if self.is_unfinished {
+        } else if !self.unfinished.is_empty() {
             Some(reason::UNFINISHED)
         } else {
             None
         }
+    }
+
+    /// The tests that were left out, for the outcomes.
+    pub fn left_out_tests(&self) -> LeftOutTests {
+        let mut all = LeftOutTests::default();
+        for (test, (_, reached)) in &self.left_out {
+            let is_unfinished = self.unfinished.contains(test);
+            let reached = reached.iter().copied();
+            all.add(&self.tests[*test].shown, reached, is_unfinished);
+        }
+        all
     }
 
     /// How many tests the program with the most of them has, without the ignored ones.
@@ -334,11 +348,15 @@ async fn settle<'a>(
         let again = run(lane, tests, test).await?;
         let passes = again.said() == Said::Passes;
         if passes || matches!(end.end, End::Unclear) {
-            seen.is_unfinished |= !passes;
+            if !passes {
+                seen.unfinished.insert(test);
+            }
             let reached = end.reached.union(&again.end.reached).copied().collect();
             seen.left_out.insert(test, (LeftOut::Unsteady, reached));
         } else {
-            failing.insert(test, (again.end, again.stopped_by.or(stopped_by)));
+            let mut now = again.end;
+            now.reached.extend(end.reached);
+            failing.insert(test, (now, again.stopped_by.or(stopped_by)));
         }
     }
     if !failing.is_empty() {
@@ -405,6 +423,7 @@ async fn sort_out<'a>(
 ) -> Result<(), Failure> {
     let mut whole: BTreeMap<usize, End> = BTreeMap::new();
     let (mut names, mut output) = (Vec::new(), String::new());
+    let mut fails = BTreeMap::new();
     for (test, (end, stopped_by)) in failing {
         let (of, shown) = (&tests[test], &tests[test].shown);
         let own = &work.programs()[of.program];
@@ -423,7 +442,7 @@ async fn sort_out<'a>(
                 let test = Some(shown.clone());
                 return Err(Failure::Stopped { signal, test });
             }
-            seen.is_unfinished = true;
+            seen.unfinished.insert(test);
             seen.left_out
                 .insert(test, (LeftOut::SeesSwitches, end.reached));
             continue;
@@ -444,9 +463,16 @@ async fn sort_out<'a>(
             names.push(shown.clone());
             output.push_str(&alone.end.output);
             output.push('\n');
+            fails.insert(test, (LeftOut::Fails, end.reached));
         }
     }
     if names.is_empty() {
+        return Ok(());
+    }
+    // The others can still judge.
+    if !seen.known.is_empty() {
+        seen.unfinished.extend(fails.keys());
+        seen.left_out.extend(fails);
         return Ok(());
     }
     let is_in_git = work.ctx.workspace.is_in_git();
@@ -487,7 +513,9 @@ async fn look_at_whole<'a>(
             .iter()
             .filter(|&&test| tests[test].program == program)
         {
-            seen.is_unfinished |= !passes_in(&ran.end.end, &tests[test].name);
+            if !passes_in(&ran.end.end, &tests[test].name) {
+                seen.unfinished.insert(test);
+            }
             if let Some((_, reached)) = seen.left_out.get_mut(&test) {
                 reached.extend(more.clone());
             }

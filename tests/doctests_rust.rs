@@ -8,6 +8,7 @@ mod rust;
 #[allow(dead_code)]
 mod rust_audit;
 
+use chaos::left_out::Reach;
 use chaos::mutant::Outcome;
 use chaos::schedule::Failure;
 use rust::manifest;
@@ -137,7 +138,7 @@ async fn a_doc_test_that_fails_without_a_change() {
     ) + &shown("```\nassert_eq!(a::times(5, 2), 10);\n```", TIMES);
     let mut world = World::with(&code, QUIET).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
-    audit.has_survived(MINUS);
+    audit.is_possible(MINUS, Reach::Also, &["src/lib.rs - add (line 1)"]);
     audit.is_killed_by(DIVIDED, "src/lib.rs - times (line 8)");
     assert!(!audit.results.partial);
     assert_eq!(
@@ -147,6 +148,14 @@ async fn a_doc_test_that_fails_without_a_change() {
              src/lib.rs - add (line 1), src/lib.rs - add (line 4)."
         ]
     );
+}
+
+#[tokio::test]
+async fn what_a_doc_test_that_does_not_build_would_reach_nobody_knows() {
+    let code = shown("```\na::nothing();\n```", ADD) + TIMES;
+    let mut world = World::with(&code, QUIET).await;
+    let audit = world.audit(&[DIVIDED]).await;
+    audit.is_possible(DIVIDED, Reach::Maybe, &["src/lib.rs - add (line 1)"]);
 }
 
 #[tokio::test]
@@ -317,7 +326,7 @@ async fn a_doc_test_that_reads_the_source() {
     let tests = format!("{QUIET}\n    #[test] fn product() {{ times(2, 3); }}");
     let mut world = World::with(&code, &tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
-    audit.is_not_measured(MINUS, "could not be used");
+    audit.is_possible(MINUS, Reach::Also, &["src/lib.rs - add (line 1)"]);
     audit.has_survived(DIVIDED);
     assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
     assert!(world.notes[0].contains("works on the original file"));
@@ -406,7 +415,13 @@ pub fn halved(f: i32) {{ if f != 4 {{ panic!(\"not four\") }} }}
     let mut world = World::with(&twins([sum, &product.replace('8', "9")]), QUIET).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     assert!(matches!(audit.of(MINUS), Outcome::Killed { .. }));
-    audit.is_not_measured(DIVIDED, "could not be used");
+    match audit.of(DIVIDED) {
+        Outcome::Possible { reach, tests } => {
+            assert_eq!(*reach, Reach::Only);
+            assert!(tests.names[0].contains("V::from"), "{tests:?}");
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(audit.results.partial);
     assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
     assert!(world.notes[0].starts_with("More doc tests have this name"));
