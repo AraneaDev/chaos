@@ -51,13 +51,25 @@ fn mode(ours: &File) -> libc::termios {
     }
 }
 
+type Flags = (
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    [libc::cc_t; libc::NCCS],
+);
+
+fn flags(m: &libc::termios) -> Flags {
+    (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc)
+}
+
 impl App {
     fn start(project: &Project, vars: &[(&str, &str)]) -> App {
-        App::start_by(project, vars, None)
+        App::start_by(project, vars, &[env!("CARGO_BIN_EXE_chaos"), "tui"])
     }
 
-    /// With a script, a shell with job control runs that, and `$0` in it is the binary.
-    fn start_by(project: &Project, vars: &[(&str, &str)], script: Option<&str>) -> App {
+    /// With a shell, which has the path of the binary in `CHAOS`.
+    fn start_by(project: &Project, vars: &[(&str, &str)], program: &[&str]) -> App {
         let one_at_a_time = STARTS.lock().unwrap_or_else(|lock| lock.into_inner());
         let (mut ours, mut theirs) = (0, 0);
         let size = libc::winsize {
@@ -82,19 +94,13 @@ impl App {
             (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
         };
         let before = mode(&ours);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
-        if let Some(script) = script {
-            command = Command::new("sh");
-            // As an option of the shell itself, bash 3.2 forgets it, which is `sh` on macOS.
-            let script = format!("set -m; {script}");
-            command.args(["-c", &script, env!("CARGO_BIN_EXE_chaos")]);
-        } else {
-            command.arg("tui");
-        }
+        let mut command = Command::new(program[0]);
+        command.args(&program[1..]);
         project.env(&mut command);
         command
             .env("TERM", "xterm-256color")
             .env("LANG", "C.UTF-8")
+            .env("CHAOS", env!("CARGO_BIN_EXE_chaos"))
             .env_remove("LC_ALL")
             .envs(vars.iter().copied())
             .stdin(terminal.try_clone().unwrap())
@@ -210,45 +216,6 @@ impl App {
         found
     }
 
-    /// For when an app that went to sleep does not give its shell the turn. Tells whether the app
-    /// has stopped, and whether it or the shell goes on when it is woken.
-    fn why_the_shell_waits(&self) -> String {
-        let mut told = format!("no AWAY in {:?}", self.output());
-        let before = self.processes();
-        told += &format!("\npid ppid pgid tpgid stat wchan command: {before:#?}");
-        let shell = self.child.id() as i32;
-        let app = before.iter().map(|(pid, _)| *pid).find(|pid| *pid != shell);
-        if let (true, Some(app)) = (cfg!(target_os = "macos"), app) {
-            let sample = Command::new("sample")
-                .args([&app.to_string(), "1", "-mayDie"])
-                .output();
-            let sample = sample.map(|it| String::from_utf8_lossy(&it.stdout).into_owned());
-            let start = |text: String| text.chars().take(12_000).collect::<String>();
-            told += &format!(
-                "\nthe stacks of the app: {}",
-                sample.map_or_else(|error| error.to_string(), start)
-            );
-        }
-        for (what, pid, signal) in [
-            ("SIGCHLD to the shell", Some(shell), libc::SIGCHLD),
-            ("SIGCONT to the shell", Some(shell), libc::SIGCONT),
-            ("SIGCONT to the app", app, libc::SIGCONT),
-        ] {
-            let Some(pid) = pid else { continue };
-            let seen = self.output().len();
-            // SAFETY: a plain system call. The shell has not been waited for, and it has the app.
-            let sent = unsafe { libc::kill(pid, signal) };
-            std::thread::sleep(Duration::from_secs(2));
-            let output = self.output();
-            let after = self.processes();
-            told += &format!(
-                "\nafter {what} ({sent}): {:?}, {after:#?}",
-                output.get(seen..)
-            );
-        }
-        told
-    }
-
     fn signal(&self, signal: libc::c_int) {
         // SAFETY: the child has not been waited for, so its number is still its own.
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
@@ -293,9 +260,32 @@ impl App {
 
     #[track_caller]
     fn is_given_back(&self) {
-        let now = mode(self.keys.as_ref().unwrap());
-        let flags = |m: &libc::termios| (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc);
-        assert_eq!(flags(&now), flags(&self.before));
+        assert_eq!(flags(&self.mode()), flags(&self.before));
+        self.screen_is_given_back();
+    }
+
+    fn mode(&self) -> libc::termios {
+        mode(self.keys.as_ref().unwrap())
+    }
+
+    /// A shell that somebody types in has a mode of its own at its prompt, and may still be at it.
+    #[track_caller]
+    fn has_mode(&self, wanted: &libc::termios) {
+        // The system sets this one itself, when there is input from before a change of the mode.
+        let flags = |mode: &libc::termios| {
+            let mut mode = *mode;
+            mode.c_lflag &= !libc::PENDIN;
+            flags(&mode)
+        };
+        let until = Instant::now() + PATIENCE;
+        while flags(&self.mode()) != flags(wanted) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(flags(&self.mode()), flags(wanted));
+    }
+
+    #[track_caller]
+    fn screen_is_given_back(&self) {
         self.wait_for(0, LEAVES);
         let output = self.output();
         assert!(output.rfind(LEAVES) > output.rfind(ENTERS), "{output:?}");
@@ -332,11 +322,7 @@ fn the_app_opens_and_gives_the_terminal_back() {
     let project = Project::new();
     let mut app = App::start(&project, &[]);
     let seen = app.wait_for(0, "quit");
-    assert_ne!(
-        mode(app.keys.as_ref().unwrap()).c_lflag,
-        app.before.c_lflag,
-        "no raw mode"
-    );
+    assert_ne!(app.mode().c_lflag, app.before.c_lflag, "no raw mode");
     app.press("?");
     app.wait_for(seen, "KEYS");
     app.press("\x1b");
@@ -358,24 +344,17 @@ fn a_signal_ends_it_as_the_keys_do() {
     }
 }
 
+/// Not on macOS: a shell there that runs a script does not see that a job has stopped, also when
+/// that is a small program without Chaos. The next test has the shells that people type in.
+#[cfg(not(target_os = "macos"))]
 #[test]
-fn the_shell_has_the_terminal_while_the_app_sleeps() {
+fn a_script_has_the_terminal_while_the_app_sleeps() {
     let project = Project::new();
-    let script = "\"$0\" tui; echo AWAY; sleep 1; echo AGAIN; fg";
-    let mut app = App::start_by(&project, &[], Some(script));
+    let script = "set -m; \"$CHAOS\" tui; echo AWAY; sleep 1; echo AGAIN; fg";
+    let mut app = App::start_by(&project, &[], &["sh", "-c", script]);
     app.wait_for(0, "quit");
     app.press("\x1a");
-    if app.comes(0, "AWAY", PATIENCE).is_none() {
-        let why = app.why_the_shell_waits();
-        // Without Chaos, to see whether it is the shell and this terminal.
-        let script = "sh -c 'kill -TSTP 0'; echo AWAY";
-        let other = App::start_by(&project, &[], Some(script));
-        let comes = other.comes(0, "AWAY", Duration::from_secs(5)).is_some();
-        panic!(
-            "{why}\na shell that stops gives AWAY: {comes}, {:#?}",
-            other.processes()
-        );
-    }
+    app.wait_for(0, "AWAY");
     app.is_given_back();
     app.wait_for(0, "AGAIN");
     let seen = app.output().find("AGAIN").unwrap();
@@ -383,6 +362,68 @@ fn the_shell_has_the_terminal_while_the_app_sleeps() {
     app.wait_for(seen, "quit");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// The shells that people type in, without their own settings, and what gives each a prompt that
+/// is known. What is typed is never the prompt itself. They must not turn on the paste mode, or it
+/// would hide whether the app has turned it off.
+const SHELLS: &[(&[&str], &str)] = &[
+    #[cfg(target_os = "macos")]
+    (
+        &["/bin/zsh", "-f", "-i"],
+        "unset zle_bracketed_paste; PS1='REA''DY> '\r",
+    ),
+    (
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        "unset HISTFILE; bind 'set enable-bracketed-paste off'; PS1='REA''DY> '\r",
+    ),
+];
+const PROMPT: &str = "READY> ";
+
+#[test]
+fn the_shell_has_the_terminal_while_the_app_sleeps() {
+    for (shell, setup) in SHELLS {
+        let project = Project::new();
+        let mut app = App::start_by(&project, &[], shell);
+        app.press(setup);
+        app.wait_for(0, PROMPT);
+        let at_prompt = app.mode();
+        let seen = app.output().len();
+        app.press("\"$CHAOS\" tui\r");
+        let seen = app.wait_for(seen, "quit");
+        app.press("\x1a");
+        if app.comes(seen, PROMPT, PATIENCE).is_none() {
+            let (said, processes) = (app.output(), app.processes());
+            // Without Chaos, to see whether it is the shell and this terminal.
+            let mut other = App::start_by(&project, &[], shell);
+            other.press(setup);
+            let seen = other.wait_for(0, PROMPT);
+            other.press("sh -c 'kill -TSTP 0'\r");
+            let comes = other.comes(seen, PROMPT, Duration::from_secs(5)).is_some();
+            panic!(
+                "{shell:?}: no prompt in {said:?}\n\
+                 pid ppid pgid tpgid stat wchan command: {processes:#?}\n\
+                 a small program that stops gives the prompt: {comes}, {:#?}",
+                other.processes()
+            );
+        }
+        app.has_mode(&at_prompt);
+        app.screen_is_given_back();
+        let seen = app.output().len();
+        app.press("echo AW\"\"AY\r");
+        let seen = app.wait_for(seen, "AWAY");
+        app.press("fg\r");
+        // All of it is drawn again.
+        let seen = app.wait_for(seen, "quit");
+        app.press("q");
+        app.wait_for(seen, PROMPT);
+        app.has_mode(&at_prompt);
+        app.screen_is_given_back();
+        // It ends with the code of the app.
+        app.press("exit\r");
+        let status = app.wait().expect("the shell did not end");
+        assert_eq!(status.code(), Some(0), "{shell:?}: {status}");
+    }
 }
 
 /// Without a shell nothing could wake it, as when a terminal window starts it itself.
