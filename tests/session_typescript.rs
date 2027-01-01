@@ -1375,7 +1375,9 @@ async fn a_program_of_an_earlier_mutant_does_not_join_the_next_one() {
                   if (!fs.existsSync('go')) return;
                   clearInterval(wait);
                   const { total } = await import('./price.ts');
-                  fs.writeFileSync('said', String(total(1, 2)));
+                  // In one step, so that nobody reads it while it is empty.
+                  fs.writeFileSync('said.new', String(total(1, 2)));
+                  fs.renameSync('said.new', 'said');
                 }, 20);";
     let test = "import fs from 'node:fs'; import { spawn } from 'node:child_process';
                 import { expect, test } from 'vitest'; import { net } from '../src/price';
