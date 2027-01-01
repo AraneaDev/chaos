@@ -608,7 +608,8 @@ impl Shop {
             let options = SetupOptions { code_folder: None };
             let result = setup::setup(&context, &options, &mut Answers::Ask(&mut ask), &mut out);
             let _ = out.flush();
-            result
+            // What was left is in the text.
+            result.map(|_| ())
         });
         let end = tokio::spawn(async move {
             let result = setting_up.await.unwrap_or_else(|error| {

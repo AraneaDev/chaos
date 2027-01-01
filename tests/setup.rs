@@ -337,3 +337,73 @@ fn a_record_from_a_newer_chaos_stops_setup_and_uninstall() {
     assert!(machine.binary().exists());
     assert_eq!(machine.claude_changes(), Vec::<String>::new());
 }
+
+/// The exit code when something that was asked for was not done.
+const LEFT: i32 = 2;
+
+#[test]
+fn setup_that_leaves_a_file_alone_has_an_exit_code_of_its_own() {
+    let entry = r#"{"mcpServers": {"chaos": {"command": "/my/own", "args": ["mcp"]}}}"#;
+    for (file, told) in [
+        (entry, "already has an entry `chaos` that runs something"),
+        ("{ // mine\n}", "is left as it is, because"),
+    ] {
+        let machine = Machine::new();
+        fs::write(machine.desktop(), file).unwrap();
+        // Also the second time, when everything else is there already.
+        for _ in 0..2 {
+            let (status, text) = machine.run(&["setup", "--yes"]);
+            assert_eq!(status, LEFT, "{text}");
+            assert!(text.contains(told), "{text}");
+            assert!(text.contains("Not everything was done"), "{text}");
+            assert_eq!(fs::read_to_string(machine.desktop()).unwrap(), file);
+        }
+        // Without a yes nothing was asked for.
+        let (status, text) = machine.run(&["setup"]);
+        assert_eq!(status, 0, "{text}");
+        assert!(!text.contains("Not everything was done"), "{text}");
+        fs::write(machine.desktop(), "{}").unwrap();
+        for _ in 0..2 {
+            let (status, text) = machine.run(&["setup", "--yes"]);
+            assert_eq!(status, 0, "{text}");
+            assert!(!text.contains("Not everything was done"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn setup_that_refuses_the_folder_it_was_given_has_that_exit_code_too() {
+    let machine = Machine::new();
+    let (status, text) = machine.run(&["setup", "--yes", "--code-folder", "/"]);
+    assert_eq!(status, LEFT, "{text}");
+    assert!(text.contains("/ cannot be allowed"), "{text}");
+}
+
+#[test]
+fn uninstall_that_leaves_an_entry_has_that_exit_code_too() {
+    for (from, to, told) in [
+        ("\"mcp\"", "\"mcp\", \"--mine\"", "was changed since setup"),
+        ("{", "{ // mine", "is left as it is, because"),
+    ] {
+        let machine = Machine::new();
+        let (status, text) = machine.run(&["setup", "--yes"]);
+        assert_eq!(status, 0, "{text}");
+        let changed = (fs::read_to_string(machine.cursor()).unwrap()).replacen(from, to, 1);
+        fs::write(machine.cursor(), &changed).unwrap();
+        let (status, text) = machine.run(&["uninstall", "--yes"]);
+        assert_eq!(status, LEFT, "{text}");
+        assert!(text.contains(told), "{text}");
+        assert!(text.contains("Not everything was done"), "{text}");
+        assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), changed);
+    }
+}
+
+#[test]
+fn uninstall_of_what_is_gone_already_has_nothing_to_do() {
+    let machine = Machine::new();
+    let (status, text) = machine.run(&["setup", "--yes"]);
+    assert_eq!(status, 0, "{text}");
+    fs::remove_file(machine.cursor()).unwrap();
+    let (status, text) = machine.run(&["uninstall", "--yes"]);
+    assert_eq!(status, 0, "{text}");
+}

@@ -158,6 +158,15 @@ pub struct SetupOptions {
     pub code_folder: Option<PathBuf>,
 }
 
+/// How setup or uninstall ended, when nothing went wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// All that was asked for is done, or was so already. A step that got a no was not asked for.
+    Done,
+    /// Something that was asked for was not done, and the text says what and why.
+    Left,
+}
+
 /// What setup did, in `installed.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -323,11 +332,27 @@ struct Session<'a, 'b> {
     answers: &'a mut Answers<'b>,
     out: &'a mut dyn Write,
     record: Record,
+    /// Something was left that is not as it was asked for.
+    has_left: bool,
 }
 
 impl Session<'_, '_> {
     fn say(&mut self, text: &str) {
         let _ = writeln!(self.out, "{text}");
+    }
+
+    /// Says why something that was asked for is not done.
+    fn say_left(&mut self, text: &str) {
+        self.has_left = true;
+        self.say(text);
+    }
+
+    fn outcome(&mut self) -> Outcome {
+        if !self.has_left || self.nobody() {
+            return Outcome::Done;
+        }
+        self.say("\nNot everything was done: what was left, and why, is above.");
+        Outcome::Left
     }
 
     fn nobody(&self) -> bool {
@@ -358,7 +383,7 @@ impl Session<'_, '_> {
             _ => false,
         };
         if !is_same {
-            self.say(&format!(
+            self.say_left(&format!(
                 "{} has changed while this question was open, so nothing was {done}. Run `chaos \
                  {again}` again to be asked about the file as it is now.",
                 file.display()
@@ -558,7 +583,7 @@ impl Session<'_, '_> {
         if plugins.ok && has_name(&plugins.output, PLUGIN) {
             if let Some(first) = other {
                 let runs = self.bare_chaos_runs(first.as_deref());
-                self.say(&format!(
+                self.say_left(&format!(
                     "Claude Code: the plugin {PLUGIN} is already installed, but its MCP server \
                      runs the `chaos` it finds on the PATH, and {runs}. Setup does not register \
                      a second server `{SERVER}` next to it. Put this binary first on the PATH \
@@ -575,6 +600,7 @@ impl Session<'_, '_> {
         }
         let server = claude.run(&["mcp", "get", SERVER]);
         if server.ok {
+            self.has_left |= !mentions_path(&server.output, &self.ctx.binary);
             self.say(&format!(
                 "Claude Code already has an MCP server `{SERVER}` that setup did not add, so it \
                  is left as it is:\n{}\nTo point it at this binary, run `claude mcp remove \
@@ -583,6 +609,8 @@ impl Session<'_, '_> {
             ));
             return Ok(());
         }
+        // The registration below is as good as the plugin.
+        let mut has_failed = false;
         if let Some(first) = other {
             let runs = self.bare_chaos_runs(first.as_deref());
             self.say(&format!(
@@ -598,9 +626,12 @@ impl Session<'_, '_> {
                  runs:\n    claude plugin marketplace add {MARKETPLACE_SOURCE}   (only when the \
                  marketplace {MARKETPLACE} is not added yet)\n    claude plugin install {PLUGIN}"
             ));
-            if self.confirm("Install the plugin?") && self.install_plugin(claude)? {
-                self.say("");
-                return Ok(());
+            if self.confirm("Install the plugin?") {
+                if self.install_plugin(claude)? {
+                    self.say("");
+                    return Ok(());
+                }
+                has_failed = true;
             }
         }
         let line = self.claude_add_line();
@@ -617,10 +648,13 @@ impl Session<'_, '_> {
                     name: SERVER.to_string(),
                 })?;
                 self.say("Registered.");
+                has_failed = false;
             } else {
                 self.failed(&line, &ran.output, "");
+                has_failed = true;
             }
         }
+        self.has_left |= has_failed;
         self.say("");
         Ok(())
     }
@@ -675,7 +709,7 @@ impl Session<'_, '_> {
         };
         let (root, text) = match read_json(file) {
             JsonFile::Refused(why) => {
-                self.say(&refused(&why));
+                self.say_left(&refused(&why));
                 return Ok(());
             }
             JsonFile::Missing => (Map::new(), None),
@@ -688,6 +722,7 @@ impl Session<'_, '_> {
                     file.display()
                 )
             } else {
+                self.has_left = true;
                 format!(
                     "{name}: {} already has an entry `{SERVER}` that runs something else, so it \
                      is left as it is. To run this binary, change it to:\n{}",
@@ -723,7 +758,7 @@ impl Session<'_, '_> {
                         (new_text, Some(splice))
                     }
                     _ => {
-                        self.say(&refused(
+                        self.say_left(&refused(
                             "setup could not add the entry without changing other parts of it",
                         ));
                         return Ok(());
@@ -786,7 +821,7 @@ impl Session<'_, '_> {
             return match check(self.ctx, &entry) {
                 Ok(folder) => Some(folder),
                 Err(why) => {
-                    self.say(&format!("{entry} cannot be allowed: {why}."));
+                    self.say_left(&format!("{entry} cannot be allowed: {why}."));
                     None
                 }
             };
@@ -830,6 +865,8 @@ impl Session<'_, '_> {
         ));
         let (mut doc, bytes) = match read_settings(&file) {
             SettingsFile::Refused(why) => {
+                // `--yes` alone asks for no folder.
+                self.has_left |= given.is_some() || !matches!(self.answers, Answers::All);
                 self.say(&format!(
                     "{} is left as it is, because {why}. To allow a folder, add it by hand:\n    \
                      allowed_folders = [\"/path/to/your/code\"]",
@@ -933,7 +970,7 @@ impl Session<'_, '_> {
         let binary = binary.unwrap_or(&self.ctx.binary).to_path_buf();
         let remove = format!("claude mcp remove --scope user {name}");
         let Some(claude) = self.ctx.claude() else {
-            self.say(&format!(
+            self.say_left(&format!(
                 "Claude Code: `claude` is not on the PATH, so its server `{name}` is left, and \
                  stays in the record. Run `chaos uninstall` again where `claude` is found, or \
                  remove it with: {remove}"
@@ -953,7 +990,7 @@ impl Session<'_, '_> {
             } else {
                 indented(&server.output)
             };
-            self.say(&format!(
+            self.say_left(&format!(
                 "Claude Code: `claude mcp get {name}` failed, so uninstall cannot tell whether \
                  the server `{name}` is still there. It is left, and stays in the record. Run \
                  `chaos uninstall` again, or remove it with: {remove}\nWhat it printed:\n{output}"
@@ -961,7 +998,7 @@ impl Session<'_, '_> {
             return Undone::Kept;
         }
         if !mentions_path(&server.output, &binary) {
-            self.say(&format!(
+            self.say_left(&format!(
                 "Claude Code: the server `{name}` was changed since setup (it no longer runs {}), \
                  so it is left as it is:\n{}",
                 binary.display(),
@@ -980,6 +1017,7 @@ impl Session<'_, '_> {
             self.say("Removed.");
             Undone::Gone
         } else {
+            self.has_left = true;
             self.failed(&remove, &ran.output, "");
             Undone::Kept
         }
@@ -988,7 +1026,7 @@ impl Session<'_, '_> {
     fn undo_plugin(&mut self, id: &str) -> Undone {
         let remove = format!("claude plugin uninstall {id}");
         let Some(claude) = self.ctx.claude() else {
-            self.say(&format!(
+            self.say_left(&format!(
                 "Claude Code: `claude` is not on the PATH, so the plugin {id} is left, and stays \
                  in the record. Run `chaos uninstall` again where `claude` is found, or remove \
                  it with: {remove}"
@@ -997,7 +1035,7 @@ impl Session<'_, '_> {
         };
         let list = claude.run(&["plugin", "list"]);
         if !list.ok {
-            self.say(&format!(
+            self.say_left(&format!(
                 "Claude Code: cannot tell whether the plugin {id} is still installed, so it is \
                  left. To remove it: {remove}"
             ));
@@ -1020,6 +1058,7 @@ impl Session<'_, '_> {
             self.say("Removed.");
             Undone::Gone
         } else {
+            self.has_left = true;
             self.failed(&remove, &ran.output, "");
             Undone::Kept
         }
@@ -1047,7 +1086,7 @@ impl Session<'_, '_> {
                 return Ok(Undone::Gone);
             }
             JsonFile::Refused(why) => {
-                self.say(&format!(
+                self.say_left(&format!(
                     "{} is left as it is, because {why}. The entry `{key}` stays in the record: \
                      remove it by hand if it is still there, or fix the file and run `chaos \
                      uninstall` again.",
@@ -1066,7 +1105,7 @@ impl Session<'_, '_> {
                 return Ok(Undone::Gone);
             }
             Some(current) if *current != expected => {
-                self.say(&format!(
+                self.say_left(&format!(
                     "The entry `{key}` in {} was changed since setup, so it is left as it is.",
                     file.display()
                 ));
@@ -1099,7 +1138,7 @@ impl Session<'_, '_> {
                 .filter(|candidate| fits(candidate))
         });
         let Some(new_text) = new_text.filter(|_| !delete).or(delete.then(String::new)) else {
-            self.say(&format!(
+            self.say_left(&format!(
                 "The entry `{key}` in {} cannot be taken out without changing other parts of the \
                  file, so it is left, and stays in the record. Remove it by hand.",
                 file.display()
@@ -1147,7 +1186,7 @@ impl Session<'_, '_> {
                 return Ok(Undone::Gone);
             }
             SettingsFile::Refused(why) => {
-                self.say(&format!(
+                self.say_left(&format!(
                     "{} is left as it is, because {why}. Remove \"{value}\" from \
                      allowed_folders by hand if it is still there.",
                     file.display()
@@ -1194,6 +1233,8 @@ impl Session<'_, '_> {
     /// True when nothing is left to do for the binary.
     fn remove_binary(&mut self, binary: &Path) -> Result<bool, String> {
         if let Some(why) = binary_kept(binary) {
+            // The manager of its folder removes it, and one that is gone needs nothing.
+            self.has_left |= managed_by(binary).is_none() && binary.symlink_metadata().is_ok();
             self.say(&format!("The binary {} is left: {why}.", binary.display()));
             return Ok(true);
         }
@@ -1261,7 +1302,7 @@ pub fn setup(
     options: &SetupOptions,
     answers: &mut Answers,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<Outcome, String> {
     let record = match load_record(&ctx.record_path())? {
         Some(record) if record.binary != ctx.binary => {
             return Err(format!(
@@ -1285,6 +1326,7 @@ pub fn setup(
         answers,
         out,
         record,
+        has_left: false,
     };
     if session.nobody() {
         session.say(
@@ -1326,11 +1368,15 @@ pub fn setup(
             path.display()
         ));
     }
-    Ok(())
+    Ok(session.outcome())
 }
 
 /// Undoes what the record says setup did, each step on a yes, and removes the binary last.
-pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> Result<(), String> {
+pub fn uninstall(
+    ctx: &Context,
+    answers: &mut Answers,
+    out: &mut dyn Write,
+) -> Result<Outcome, String> {
     let record = load_record(&ctx.record_path())?;
     let mut session = Session {
         ctx,
@@ -1342,6 +1388,7 @@ pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> R
             steps: vec![],
             created_folders: vec![],
         }),
+        has_left: false,
     };
     if session.nobody() {
         session.say(
@@ -1354,7 +1401,7 @@ pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> R
         if session.nobody() {
             session.say("\nNothing changed. Run `chaos uninstall --yes` to do it.");
         }
-        return Ok(());
+        return Ok(session.outcome());
     };
     let mut kept = vec![];
     for step in record.steps.iter().rev() {
@@ -1377,7 +1424,7 @@ pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> R
     };
     if session.nobody() {
         session.say("\nNothing changed. Run `chaos uninstall --yes` to do it.");
-        return Ok(());
+        return Ok(session.outcome());
     }
     let path = ctx.record_path();
     if only_marketplace && binary_done {
@@ -1396,7 +1443,7 @@ pub fn uninstall(ctx: &Context, answers: &mut Answers, out: &mut dyn Write) -> R
             path.display()
         ));
     }
-    Ok(())
+    Ok(session.outcome())
 }
 
 #[cfg(test)]

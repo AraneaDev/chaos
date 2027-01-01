@@ -180,16 +180,24 @@ impl Machine {
     }
 
     fn setup(&self, answers: &mut Answers, code_folder: Option<PathBuf>) -> String {
+        self.setup_ends(answers, code_folder).1
+    }
+
+    fn setup_ends(&self, answers: &mut Answers, code_folder: Option<PathBuf>) -> (Outcome, String) {
         let mut out = Vec::new();
         let options = SetupOptions { code_folder };
-        setup(&self.ctx, &options, answers, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        let outcome = setup(&self.ctx, &options, answers, &mut out).unwrap();
+        (outcome, String::from_utf8(out).unwrap())
     }
 
     fn uninstall(&self, answers: &mut Answers) -> String {
+        self.uninstall_ends(answers).1
+    }
+
+    fn uninstall_ends(&self, answers: &mut Answers) -> (Outcome, String) {
         let mut out = Vec::new();
-        uninstall(&self.ctx, answers, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        let outcome = uninstall(&self.ctx, answers, &mut out).unwrap();
+        (outcome, String::from_utf8(out).unwrap())
     }
 }
 
@@ -1515,4 +1523,94 @@ fn files_that_changed_while_uninstall_asked_are_left_and_stay_in_the_record() {
     assert!(text.contains("nothing was removed"), "{text}");
     assert_eq!(fs::read_to_string(machine.settings()).unwrap(), changed);
     assert_eq!(machine.record().unwrap().steps.len(), 1);
+}
+
+// How it ended
+
+#[test]
+fn a_no_is_not_something_that_was_left() {
+    let machine = Machine::with_clients();
+    let mut ask = scripted(&["n", "n", "n", "n", ""]);
+    let (outcome, text) = machine.setup_ends(&mut Answers::Ask(&mut ask), None);
+    assert_eq!(outcome, Outcome::Done, "{text}");
+    machine.setup(&mut Answers::All, None);
+    let mut ask = scripted(&["n", "n", "n"]);
+    let (outcome, text) = machine.uninstall_ends(&mut Answers::Ask(&mut ask));
+    assert_eq!(outcome, Outcome::Done, "{text}");
+}
+
+#[test]
+fn a_plugin_that_fails_counts_only_without_the_registration_in_its_place() {
+    for (register, expected) in [("y", Outcome::Done), ("n", Outcome::Left)] {
+        let machine = Machine::with_clients();
+        let mut ask = scripted(&["y", register, "n", "n", ""]);
+        let (outcome, text) = machine.setup_ends(&mut Answers::Ask(&mut ask), None);
+        assert_eq!(outcome, expected, "{register}: {text}");
+    }
+}
+
+#[test]
+fn a_server_of_claude_code_that_was_there_counts_when_it_runs_something_else() {
+    let machine = Machine::with_clients();
+    let state = machine.ctx.home.join("fake-claude");
+    fs::create_dir_all(&state).unwrap();
+    let ours = format!("{} mcp", machine.ctx.binary.display());
+    for (runs, expected) in [(ours.as_str(), Outcome::Done), ("/my/own", Outcome::Left)] {
+        fs::write(state.join("mcp-chaos"), format!("chaos -- {runs}\n")).unwrap();
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+        assert_eq!(outcome, expected, "{text}");
+    }
+}
+
+#[test]
+fn settings_that_cannot_be_read_count_only_when_a_folder_was_asked_for() {
+    let machine = only_cursor();
+    let settings = machine.ctx.settings_path();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "not toml").unwrap();
+    for (folder, expected) in [(None, Outcome::Done), (Some(machine.code()), Outcome::Left)] {
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, folder);
+        assert_eq!(outcome, expected, "{text}");
+        assert!(text.contains("is left as it is, because"), "{text}");
+    }
+}
+
+#[test]
+fn a_change_while_the_question_is_open_is_something_that_was_left() {
+    let machine = only_cursor();
+    let mut ask = meanwhile("Add it?", machine.cursor(), Some("{}"));
+    let (outcome, text) = machine.setup_ends(&mut Answers::Ask(&mut ask), None);
+    assert_eq!(outcome, Outcome::Left, "{text}");
+    machine.setup(&mut Answers::All, None);
+    let mut ask = meanwhile("Remove it?", machine.cursor(), Some("{\"a\": 1}"));
+    let (outcome, text) = machine.uninstall_ends(&mut Answers::Ask(&mut ask));
+    assert_eq!(outcome, Outcome::Left, "{text}");
+}
+
+#[test]
+fn what_uninstall_cannot_undo_is_something_that_was_left() {
+    let setup = || {
+        let machine = Machine::with_clients();
+        machine.setup(&mut Answers::All, None);
+        machine
+    };
+    let ends = |machine: &Machine, expected| {
+        let (outcome, text) = machine.uninstall_ends(&mut Answers::All);
+        assert_eq!(outcome, expected, "{text}");
+    };
+    // Setup has added the marketplace, which uninstall leaves each time.
+    ends(&setup(), Outcome::Done);
+    let machine = setup();
+    fs::write(machine.ctx.home.join("fake-claude/fail-remove"), "").unwrap();
+    ends(&machine, Outcome::Left);
+    let machine = setup();
+    fs::remove_file(machine.root().join("fake/claude")).unwrap();
+    ends(&machine, Outcome::Left);
+    let machine = setup();
+    fs::remove_file(&machine.ctx.binary).unwrap();
+    ends(&machine, Outcome::Done);
+    let machine = setup();
+    fs::remove_file(&machine.ctx.binary).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &machine.ctx.binary).unwrap();
+    ends(&machine, Outcome::Left);
 }

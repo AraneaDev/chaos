@@ -89,6 +89,8 @@ Every client but the plugin is given the full path of the binary that runs setup
 
 What setup did is recorded in `installed.json` next to the settings file, as soon as each step is done. Running setup again does not add a second entry. A record from a newer Chaos, or one that cannot be read, stops setup and uninstall with the reason, and is never overwritten.
 
+The exit code is 0 when everything you asked for is done, or was so already. It is 2 when setup left something that you did ask for: an entry `chaos` that runs something else, a file it does not rewrite, a folder it refuses, or a command of `claude` that failed. The text says which and why, and the other steps are done. It is 1 when setup could not go on. A step you say no to does not count, and neither does a setup that only shows what it would offer.
+
 ## Updating
 
 ```text
@@ -113,6 +115,8 @@ chaos uninstall [--yes]
 - The binary goes last, and only when no step is left to undo, the record names it, it is still a file in that place, and no package manager owns its folder. While a step is left, because you said no or its command failed, the binary stays so that a next `chaos uninstall` can finish. A step for Claude Code stays too when `claude` is not on your path.
 
 An entry that was changed by hand since, or a file that is no longer valid JSON, is left, and the answer says which and why. Without a record, uninstall removes only the entries that still match what setup writes for this binary, and leaves your settings, the plugin and the binary, with the command for each. A step you say no to stays in the record, for the next `chaos uninstall`.
+
+The exit codes are those of setup: 2 when something was left that you did not say no to, such as an entry that was changed by hand. What is gone already counts as done. So does what uninstall always leaves: the marketplace, a binary that a package manager owns, and without a record your settings, the plugin and the binary.
 
 ## Use
 

@@ -10,7 +10,10 @@ use crate::release::{asset_name, release_key};
 use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
-use crate::setup::{Answers, Context as SetupContext, SetupOptions, Terminal, setup, uninstall};
+use crate::setup::{
+    Answers, Context as SetupContext, Outcome as SetupOutcome, SetupOptions, Terminal, setup,
+    uninstall,
+};
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
 use crate::tui::Asked;
 use crate::update::{DEFAULT_RELEASE_URL, Outcome, Request as UpdateRequest, self_update};
@@ -387,6 +390,15 @@ fn answers_for<'a>(yes: bool, terminal: &'a mut Terminal) -> Answers<'a> {
     }
 }
 
+/// Not 1, so that a script can tell it from a setup that could not go on.
+fn ended(result: Result<SetupOutcome, String>) -> ExitCode {
+    match result {
+        Ok(SetupOutcome::Done) => ExitCode::SUCCESS,
+        Ok(SetupOutcome::Left) => ExitCode::from(2),
+        Err(error) => fail(&error),
+    }
+}
+
 fn run_setup(args: &SetupArgs) -> ExitCode {
     let ctx = match SetupContext::of_this_process() {
         Ok(ctx) => ctx,
@@ -403,10 +415,7 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
     let options = SetupOptions {
         code_folder: args.code_folder.clone(),
     };
-    match setup(&ctx, &options, &mut answers, &mut Printer) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(&error),
-    }
+    ended(setup(&ctx, &options, &mut answers, &mut Printer))
 }
 
 fn run_uninstall(args: &UninstallArgs) -> ExitCode {
@@ -416,10 +425,7 @@ fn run_uninstall(args: &UninstallArgs) -> ExitCode {
     };
     let mut terminal = Terminal;
     let mut answers = answers_for(args.yes, &mut terminal);
-    match uninstall(&ctx, &mut answers, &mut Printer) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(&error),
-    }
+    ended(uninstall(&ctx, &mut answers, &mut Printer))
 }
 
 async fn run_mcp(user: UserSettings) -> ExitCode {
