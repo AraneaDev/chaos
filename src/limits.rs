@@ -331,7 +331,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_peak_that_was_hardly_seen_gives_no_ceiling_that_every_test_exceeds_on_a_mac() {
         assert_eq!(least_ceiling(0), 256 * MB);
@@ -340,6 +339,7 @@ mod tests {
         assert_eq!(least_ceiling(MB), small * MB);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_was_there_before_a_process_was_not_started_by_it() {
         let folder = std::env::temp_dir().join(format!("chaos-started-{}", std::process::id()));
