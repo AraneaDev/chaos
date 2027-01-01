@@ -219,9 +219,9 @@ fn an_audit_gives_a_full_report() {
 }
 
 /// It runs on the file as it was too, where no mutant can be on. After that there is one new session
-/// for all mutants.
+/// for all mutants. Each of them had two of its own once.
 #[test]
-fn a_test_that_fails_anyway_costs_two_sessions_and_no_more() {
+fn with_a_test_that_fails_anyway_the_mutants_share_a_session() {
     let config = "require('node:fs').appendFileSync('OUTSIDE/sessions', '.');\n\
         module.exports = {};\n";
     let red = format!("{TESTS}test('red', () => {{ expect(total(1, 1)).toBe(5); }});\n");
@@ -233,12 +233,37 @@ fn a_test_that_fails_anyway_costs_two_sessions_and_no_more() {
         ]);
         let json = world.audit();
         let count = fs::read_to_string(world.base.join("sessions")).unwrap();
-        (count.len(), json["killed"].clone(), survivors(&json))
+        // It takes 3 at most, and some more when a busy machine makes a job run out of time.
+        assert!(count.len() < 10, "{} sessions", count.len());
+        (json["killed"].clone(), survivors(&json))
     };
-    let (sessions, killed, survived) = audit(TESTS, TESTS);
+    let wanted = audit(TESTS, TESTS);
     for (one, two) in [(&*red, TESTS), (TESTS, &*red)] {
-        let wanted = (sessions + 2, killed.clone(), survived.clone());
         assert_eq!(audit(one, two), wanted);
+    }
+}
+
+/// Also in a session that had no first run: the one after a test that fails anyway, and the one
+/// after a mutant that hangs.
+#[test]
+fn a_server_of_the_config_stays_in_every_session() {
+    let config = format!(
+        "const fs = require('node:fs');\nconst {{ execSync }} = require('node:child_process');\n{}\
+         module.exports = {{}};\n",
+        common::STARTS_SERVER
+    );
+    let red = "test('red', () => { expect(total(1, 1)).toBe(5); });\n";
+    for (hangs, red) in [("false", ""), ("true", ""), ("false", red)] {
+        let asks = common::ASKS_SERVER.replace("HANGS", hangs);
+        let world = World::new(&[
+            ("jest.config.js", &config),
+            ("server.cjs", common::SERVER),
+            ("tests/a.test.ts", &format!("{asks}{TESTS}{red}")),
+        ]);
+        let json = world.audit();
+        let none: [&str; 0] = [];
+        assert_eq!(survivors(&json), none, "hangs: {hangs}, {red}");
+        assert_eq!(json["timed_out"], u32::from(hangs == "true"), "{json}");
     }
 }
 

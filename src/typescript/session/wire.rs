@@ -4,7 +4,7 @@ use super::files::Asked;
 use super::node::Node;
 use super::results::TestResult;
 use super::{END_TIME, REACHED, SessionError};
-use crate::limits::{Process, Starved, end_orphans, orphans};
+use crate::limits::{Process, Starved, end_orphans, orphans, started_by};
 use crate::sandbox::SessionFolder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -29,8 +29,10 @@ pub(super) struct Live {
     write: OwnedWriteHalf,
     /// A request was sent and not answered yet. It stays set when its future is dropped.
     pub(super) busy: bool,
-    /// What the global setup has left running on its own.
-    pub(super) helpers: HashSet<Process>,
+    /// What the project has left running on its own, such as a server that its config or its global
+    /// setup starts. `None` until a first run or a job has begun in this process: a later job can
+    /// leave programs of a mutant.
+    pub(super) helpers: Option<HashSet<Process>>,
     pub(super) folder: Arc<Mutex<SessionFolder>>,
 }
 
@@ -134,7 +136,7 @@ impl Live {
             lines: BufReader::new(read).lines(),
             write,
             busy: true,
-            helpers: HashSet::new(),
+            helpers: None,
             folder: Arc::new(Mutex::new(folder)),
         }
     }
@@ -241,9 +243,20 @@ impl Live {
         look.await.unwrap_or_default()
     }
 
+    /// Call this right before a job. Without a first run in this process, all that it has started
+    /// by then is of the project. When it has started with a mutant on, that can be the work of the
+    /// mutant, and then no other one ever runs in here.
+    pub(super) async fn note_helpers(&mut self, folder: &Path) {
+        if self.helpers.is_none() {
+            let (id, folder) = (self.node.id(), folder.to_path_buf());
+            let look = tokio::task::spawn_blocking(move || started_by(id, &folder));
+            self.helpers = Some(look.await.unwrap_or_default());
+        }
+    }
+
     pub(super) async fn end_orphans(&self, folder: &Path) -> Vec<Process> {
         let (id, folder) = (self.node.id(), folder.to_path_buf());
-        let keep = self.helpers.clone();
+        let keep = self.helpers.clone().unwrap_or_default();
         let end = tokio::task::spawn_blocking(move || end_orphans(id, &folder, &keep));
         end.await.unwrap_or_default()
     }

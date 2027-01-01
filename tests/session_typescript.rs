@@ -433,6 +433,66 @@ test("sleeps", () => net(1) === 0 || new Promise(() => {}), 1e9);
     }
 }
 
+/// In a session without a first run too, and when its process starts again. What a mutant starts
+/// does not stay, whatever process it was in.
+#[tokio::test]
+async fn only_what_the_config_has_started_stays_after_a_job() {
+    // The last one loses its parent after a while.
+    let config = r#"import { execSync, spawn } from "node:child_process";
+execSync("sleep 601 > /dev/null 2>&1 &");
+spawn("sh", ["-c", "sleep 602 & sleep 1"], { stdio: "ignore" });
+export default {};
+"#;
+    let tests = r#"import { execSync } from "node:child_process";
+import { expect, test } from "vitest";
+import { net, total } from "../src/price";
+test("leaves", () => { if (total(1, 2) === -1) execSync("sleep 603 > /dev/null 2>&1 &"); });
+test("hangs", () => {
+  if (net(5) !== 6) return;
+  execSync("sleep 604 > /dev/null 2>&1 &");
+  for (;;);
+});
+"#;
+    let files = [("vitest.config.mjs", config), ("tests/a.test.ts", tests)];
+    for major in VERSIONS {
+        let world = World::new(major, &files).await;
+        let (session, first) = world.start().await;
+        session.close().await.unwrap();
+        let (total, net) = (
+            world.mutant("a + b", "a - b"),
+            world.mutant("a - 1", "a + 1"),
+        );
+        let left = || {
+            let mut left = running_with(world.repo.parent().unwrap());
+            left.retain(|command| command.starts_with("sleep 6"));
+            left.sort();
+            left.iter()
+                .map(|c| c.trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut session = world.open(Options::default()).await.unwrap();
+        session.know(&first);
+        for id in [Some(total), None, Some(net), Some(total), None] {
+            let (limit, stop) = (Duration::from_secs(8), CancellationToken::new());
+            let end = session.run(id, &all(&first), limit, &stop).await;
+            let hangs = matches!(end, JobEnd::TimedOut { .. });
+            assert_eq!(hangs, id == Some(net), "vitest {major}, {end:?}");
+            if let JobEnd::Done(result) = end {
+                assert_eq!(result.reached, id.is_some(), "vitest {major}, {id:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let wanted: &[&str] = if id == Some(net) {
+                &[]
+            } else {
+                &["sleep 601", "sleep 602"]
+            };
+            assert_eq!(left(), wanted, "vitest {major}, {id:?}");
+        }
+        session.close().await.unwrap();
+        assert!(left().is_empty(), "vitest {major}");
+    }
+}
+
 /// The processes that have this folder in their command or environment.
 fn running_with(folder: &Path) -> Vec<String> {
     let wanted = folder.to_str().unwrap();

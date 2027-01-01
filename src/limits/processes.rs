@@ -340,6 +340,23 @@ fn orphans_in(all: &Processes, root: libc::pid_t, folder: &std::path::Path) -> H
         .collect()
 }
 
+/// Everything that was started with `folder` in its environment since `root` was, with what still
+/// has the process that started it. What an earlier process with the same folder has left is older.
+pub(crate) fn started_by(root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+    let all = list();
+    let Some(began) = all.get(&root).map(|info| info.start) else {
+        return HashSet::new();
+    };
+    all.iter()
+        .filter(|&(&pid, info)| pid > 1 && pid != root && !info.ended && info.start >= began)
+        .filter(|(pid, _)| system::has_in_environment(**pid, folder))
+        .map(|(&pid, info)| Process {
+            pid,
+            start: info.start,
+        })
+        .collect()
+}
+
 /// Ends the `orphans` that are not in `keep`. Returns what is still there. Blocking.
 pub(crate) fn end_orphans(
     root: libc::pid_t,

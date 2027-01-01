@@ -34,6 +34,37 @@ pub fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// For a runner config: puts a server in the background and waits until it is there. `fs` and
+/// `execSync` have to be there. Each session has one of its own, which `ASKS_SERVER` looks for.
+#[allow(dead_code)]
+pub const STARTS_SERVER: &str = r#"
+process.env.SERVER = `OUTSIDE/s${process.pid}.${Date.now()}`;
+execSync(`"${process.execPath}" server.cjs "${process.env.SERVER}" > /dev/null 2>&1 &`);
+while (!fs.existsSync(process.env.SERVER)) execSync("sleep 0.05");
+"#;
+
+#[allow(dead_code)]
+pub const SERVER: &str = "require('node:net').createServer().listen(process.argv[2]);\n";
+
+/// Checks the limit of `discount` only when the server is there, as tests do that skip without one.
+/// Another test hangs by one mutant, and the session after that is a new one.
+#[allow(dead_code)]
+pub const ASKS_SERVER: &str = r#"
+import net from "node:net";
+test("limit", async () => {
+  discount(1);
+  const isThere = await new Promise((done) => {
+    const client = net.connect(process.env.SERVER!);
+    client.on("connect", () => { client.destroy(); done(true); });
+    client.on("error", () => done(false));
+  });
+  if (!isThere) return;
+  expect(discount(100)).toBe(100);
+  expect(discount(101)).toBe(91);
+});
+test("waits", () => { if (HANGS && total(1, 2) === -1) for (;;); });
+"#;
+
 /// Git for the test's own setup, free of the machine's configuration.
 #[allow(dead_code)]
 pub fn git(dir: &std::path::Path, args: &[&str]) {

@@ -5,7 +5,7 @@ mod starved;
 mod watch;
 
 pub use processes::{Process, stop_tree};
-pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, tree, usage};
+pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, started_by, tree, usage};
 pub use starved::Starved;
 pub use watch::{Slot, Waiting, Watch};
 
@@ -304,6 +304,29 @@ mod tests {
             total: 16 * GB,
             available,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_there_before_a_process_was_not_started_by_it() {
+        let folder = std::env::temp_dir().join(format!("chaos-started-{}", std::process::id()));
+        let sleep = |folder: &std::path::Path| {
+            let mut command = std::process::Command::new("sleep");
+            let child = command.arg("60").env("TMPDIR", folder.join("t")).spawn();
+            // The system counts starts in steps of 10 ms.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            child.unwrap()
+        };
+        let elsewhere = folder.with_extension("2");
+        let mut all = [&folder, &folder, &folder, &elsewhere].map(|folder| sleep(folder));
+        let ids = all.each_ref().map(|child| child.id() as libc::pid_t);
+        let found = started_by(ids[1], &folder);
+        for child in &mut all {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let found: Vec<_> = found.iter().map(|process| process.pid).collect();
+        assert_eq!(found, [ids[2]]);
     }
 
     #[test]

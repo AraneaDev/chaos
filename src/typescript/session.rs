@@ -472,7 +472,7 @@ impl Session {
             first.ended(last);
         }
         if let Some(live) = &mut self.live {
-            live.helpers = live.orphans(&self.launch.folder).await;
+            live.helpers = Some(live.orphans(&self.launch.folder).await);
         }
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
@@ -654,6 +654,7 @@ impl Session {
         let Some(mut live) = self.live.take() else {
             return failed("there is no process".to_string());
         };
+        live.note_helpers(&self.launch.folder).await;
         let request = Request::Run(Run {
             active: mutant.unwrap_or(0),
             loading: plan.loading,
