@@ -357,13 +357,15 @@ pub(crate) fn has_run_all(partial: bool, left_tests_out: bool) -> bool {
     !partial && !left_tests_out
 }
 
-/// When a run was saved, or 0 when that is still to come. Otherwise it would stay the newest of its
-/// file, and hide every audit after it.
+/// Saved at a time that is still to come, so the clock was wrong then or it is now.
+fn is_ahead(saved_at: u64, now: u64) -> bool {
+    saved_at > now.saturating_add(CLOCK_STEP)
+}
+
+/// When a run was saved for those who read it, or 0 when that is still to come. Otherwise it would
+/// stay the newest of its file, and hide every audit after it.
 fn believed(saved_at: u64, now: u64) -> u64 {
-    if saved_at > now.saturating_add(CLOCK_STEP) {
-        return 0;
-    }
-    saved_at
+    if is_ahead(saved_at, now) { 0 } else { saved_at }
 }
 
 /// When a run was last saved or removed. Nothing when there is none.
@@ -565,19 +567,19 @@ fn clear_to(folder: &Path, saved: &Path, most_bytes: u64) {
     }
     let index = Index::read(folder, &runs);
     let now = now();
-    runs.sort_by_cached_key(|run| {
+    let saved_at = |run: &Entry| {
         // Without a head there is only the time of the file.
         let of_file = || u64::try_from(run.stamp.0).unwrap_or(0);
-        let at = index
-            .heads
-            .get(&run.id)
-            .map_or_else(of_file, |h| h.saved_at);
-        Reverse((
-            run.path == saved,
-            believed(at, now),
-            run.stamp,
-            run.id.0.clone(),
-        ))
+        let head = index.heads.get(&run.id);
+        head.map_or_else(of_file, |head| head.saved_at)
+    };
+    // The clock can be behind for a moment, and then these are the newest. Until their time has come
+    // they take the place of no other run, and only the limit in bytes removes them.
+    let (ahead, mut runs): (Vec<Entry>, Vec<Entry>) =
+        (runs.into_iter()).partition(|run| run.path != saved && is_ahead(saved_at(run), now));
+    runs.sort_by_cached_key(|run| {
+        let is_saved = run.path == saved;
+        Reverse((is_saved, saved_at(run), run.stamp, run.id.0.clone()))
     });
 
     let recent: HashSet<&RunId> = runs.iter().take(KEPT).map(|run| &run.id).collect();
@@ -591,7 +593,8 @@ fn clear_to(folder: &Path, saved: &Path, most_bytes: u64) {
         head.is_some_and(|head| now.saturating_sub(head.saved_at) > GONE_FOR.as_secs())
     };
     // Otherwise a file that is gone makes no difference yet.
-    let has_too_much = size(&newest) + size(&others) > most_bytes;
+    let ahead: Vec<&Entry> = ahead.iter().collect();
+    let has_too_much = size(&ahead) + size(&newest) + size(&others) > most_bytes;
     let may_go = |run: &&&Entry| run.path != saved && (has_too_much || is_old(run));
     let files = some_of(newest.iter().filter(may_go).collect())
         .filter_map(|run| Some((run.id.clone(), index.heads.get(&run.id)?.file.clone())));
@@ -603,11 +606,12 @@ fn clear_to(folder: &Path, saved: &Path, most_bytes: u64) {
     removed.extend(old);
 
     // What is at the end goes first.
-    let mut left = [newest, gone, others].concat();
+    let mut left = [ahead, newest, gone, others].concat();
     let mut bytes = size(&left);
     while bytes > most_bytes
-        && let Some(run) = left.pop_if(|run| run.path != saved)
+        && let Some(last) = left.iter().rposition(|run| run.path != saved)
     {
+        let run = left.remove(last);
         bytes -= run.bytes;
         removed.push(run);
     }
@@ -1128,7 +1132,44 @@ mod tests {
         put_others(cache);
         save_in(cache, whole("eeeeee", "/p/z.py")).unwrap();
         let left = ["aaaaa1", "aaaaa2", "bbbbb1", "bbbbb2"].map(|name| is_there(cache, name));
-        assert_eq!(left, [false, true, true, false]);
+        // What is still to come stays until then.
+        assert_eq!(left, [false, true, true, true]);
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_for_a_moment_costs_no_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        // Saved before the clock went back an hour.
+        let put_ahead = |run: SavedRun, seconds: u64| {
+            put(cache, &run, 0);
+            let run = SavedRun {
+                saved_at: now() + seconds,
+                ..run
+            };
+            let path = path_in(&folder_in(cache).unwrap(), &run.id);
+            fs::write(path, serde_json::to_vec(&run).unwrap()).unwrap();
+        };
+        put(cache, &whole("aaaaa1", "/p/a.py"), 9000);
+        put_ahead(whole("aaaaa2", "/p/a.py"), 3000);
+        put_ahead(whole("aaaaa3", "/p/a.py"), 3100);
+        put(cache, &whole("bbbbb1", "/p/b.py"), 9000);
+        put_others(cache);
+        let saved = save_in(cache, whole("eeeeee", "/p/z.py")).unwrap();
+        let folder = folder_in(cache).unwrap();
+        let left = names(&folder);
+        let of = |start: &str| left.iter().filter(|name| name.starts_with(start)).count();
+        // They take the place of no other either.
+        assert_eq!((of("a"), of("b"), of("d")), (3, 1, KEPT - 1));
+        // Only the limit in bytes takes them, after the others.
+        let size = fs::metadata(folder.join("aaaaa2.json")).unwrap().len();
+        clear_to(&folder, &path_in(&folder, &saved), size * 3 + 100);
+        assert_eq!(
+            names(&folder),
+            ["aaaaa2.json", "aaaaa3.json", "eeeeee.json"]
+        );
+        clear_to(&folder, &path_in(&folder, &saved), 1);
+        assert_eq!(names(&folder), ["eeeeee.json"]);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! not take opening thousands of them.
 //!
 //! ```text
-//! <cache>/chaos/runs/index-1.jsonl     a line of JSON for each run
+//! <cache>/chaos/runs/index-2.jsonl     a line of JSON for each run
 //! ```
 //!
 //! Only the runs themselves count. A line is believed while the size and the time of its run are
@@ -19,7 +19,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// With another number when a line gets to say more, since a Chaos of before would leave that out.
-pub(super) const INDEX: &str = "index-1.jsonl";
+pub(super) const INDEX: &str = "index-2.jsonl";
 /// Far more than it takes for all runs that are kept. A larger one is not read, and made again.
 const MOST_BYTES: u64 = 256 * 1024 * 1024;
 /// So many runs are read as quickly as the index is.
