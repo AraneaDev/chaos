@@ -101,7 +101,14 @@ impl Copy {
                 if entry.file_type().unwrap().is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).unwrap_or_default()));
+                    let bytes = fs::read(&path);
+                    // A link can go to a folder, or to nothing. A file that cannot be read is no
+                    // empty one, or it would look like a change.
+                    let bytes = match bytes {
+                        Err(error) if !path.is_symlink() => panic!("{}: {error}", path.display()),
+                        bytes => bytes.unwrap_or_default(),
+                    };
+                    out.push((path, bytes));
                 }
             }
         }

@@ -19,6 +19,7 @@ use chaos::typescript::schedule::{Context, test_mutants};
 use common::covered::{Line, check_all, check_program};
 use common::expected::{Rows, rows_of};
 use common::sample::{Audited, Copy, copy_folder, list_of, verified};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -137,6 +138,23 @@ async fn audit(copy: &Copy, file: &str) -> (Audited, Vec<String>) {
     (Audited { rows, results }, notes)
 }
 
+/// The files that are not in both of these with the same content, and how large they are in each.
+fn changed(before: &[(PathBuf, Vec<u8>)], after: &[(PathBuf, Vec<u8>)]) -> Vec<String> {
+    let all = |files: &[(PathBuf, Vec<u8>)]| files.iter().cloned().collect::<BTreeMap<_, _>>();
+    let (before, after) = (all(before), all(after));
+    let paths: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let differ = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path));
+    let size = |of: Option<&Vec<u8>>| of.map(Vec::len);
+    differ
+        .map(|path| {
+            let (before, after) = (size(before.get(path)), size(after.get(path)));
+            format!("{}: {before:?} bytes, then {after:?}", path.display())
+        })
+        .collect()
+}
+
 /// Audits `file` and compares with `expected`. Afterwards the project has to be as it was, with
 /// no sandbox left.
 async fn audit_as(copy: &Copy, major: u32, file: &str, expected: &Expected) {
@@ -150,7 +168,11 @@ async fn audit_on(copy: &Copy, runner: &str, file: &str, expected: &Expected) ->
         panic!("{file} on {runner}: {difference}");
     }
     assert_eq!(notes, expected.notes, "{file} on {runner}: the notes");
-    assert!(copy.snapshot() == before, "{file}: the project changed");
+    let changed = changed(&before, &copy.snapshot());
+    assert!(
+        changed.is_empty(),
+        "{file}: the project changed: {changed:#?}"
+    );
     assert_eq!(copy.sandboxes(), 0, "{file}: a sandbox is left");
     audited
 }
