@@ -95,6 +95,13 @@ impl Seen {
         left_out.any(|(_, reached)| reached.contains(&id))
     }
 
+    /// Those of `ids` that no other test reached.
+    pub fn only_left_out(&self, ids: impl Iterator<Item = u32>) -> Vec<u32> {
+        let reached = self.reached();
+        let is_only = |id: &u32| !reached.contains(id) && self.is_reached_by_left_out(*id);
+        ids.filter(is_only).collect()
+    }
+
     /// Why nothing is known of a change that no test reached, `None` when no test does.
     pub fn why_unreached(&self, id: u32) -> Option<&'static str> {
         if self.is_reached_by_left_out(id) {

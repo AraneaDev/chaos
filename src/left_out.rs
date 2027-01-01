@@ -131,6 +131,16 @@ impl LeftOutTests {
         }
     }
 
+    /// What this test reached and has not answered.
+    pub fn reached_by(&self, name: &str) -> impl Iterator<Item = u32> {
+        let tests = self.0.iter().filter(move |test| test.name == name);
+        tests.flat_map(|test| test.reached.iter().copied())
+    }
+
+    pub fn is_reached_by(&self, name: &str, id: u32) -> bool {
+        self.reached_by(name).any(|reached| reached == id)
+    }
+
     pub fn is_reached(&self, id: u32) -> bool {
         self.0.iter().any(|test| test.reached.contains(&id))
     }

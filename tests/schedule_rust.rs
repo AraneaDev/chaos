@@ -107,7 +107,7 @@ async fn a_change_that_aborts_is_noticed() {
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::a");
-    audit.is_possible(DIVIDED, Reach::Only, &["tests::b"]);
+    audit.is_killed_by(DIVIDED, "tests::b");
 }
 
 #[tokio::test]
@@ -125,7 +125,7 @@ async fn a_test_that_needs_its_neighbours_is_named() {
 }
 
 #[tokio::test]
-async fn only_a_test_that_needs_its_neighbours_reaches_it() {
+async fn a_test_that_needs_its_neighbours_judges_beside_them() {
     let tests = "
     static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     #[test] fn a() { SEEN.lock().unwrap().push(1); assert_eq!(add(1, 2), 3); }
@@ -133,7 +133,19 @@ async fn only_a_test_that_needs_its_neighbours_reaches_it() {
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::a");
-    audit.is_possible(DIVIDED, Reach::Only, &["tests::b"]);
+    audit.is_killed_by(DIVIDED, "tests::b");
+}
+
+#[tokio::test]
+async fn what_a_test_lets_through_beside_its_neighbours_is_a_sure_weak_spot() {
+    let tests = "
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    #[test] fn a() { SEEN.lock().unwrap().push(1); assert_eq!(add(1, 2), 3); }
+    #[test] fn b() { assert!(!SEEN.lock().unwrap().is_empty()); times(4, 2); }";
+    let mut world = World::with(&format!("{ADD}\n{TIMES}"), tests).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "tests::a");
+    audit.has_survived(DIVIDED);
 }
 
 #[tokio::test]

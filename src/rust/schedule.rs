@@ -508,6 +508,15 @@ async fn judge<'a, P: Listen>(
     // a test failed, so nothing that was found so far counts.
     work.put_back_from_now_on().await?;
     lanes.truncate(1);
+    // The same goes for what tests that need their neighbours have answered.
+    tally.lock().unwrap().leave_out(&seen.left_out_tests());
+    for id in seen.only_left_out(work.to_test()) {
+        let reason = reason::UNRELIABLE;
+        tally
+            .lock()
+            .unwrap()
+            .set(id, Outcome::NotMeasured { reason });
+    }
     let round = Judge::new(work, seen, tally);
     let left = round.judge(lanes, ids, has_statics).await?;
     Ok((round, left, Some(why)))
@@ -548,7 +557,10 @@ fn say_less<P: Listen>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
         known.any(|known| known.reached.contains(&id))
     };
     for id in work.to_test() {
-        let outcome = round.tally.lock().unwrap().get(id).cloned();
+        let (outcome, is_open) = {
+            let tally = round.tally.lock().unwrap();
+            (tally.get(id).cloned(), tally.is_reached_by_left_out(id))
+        };
         let has_survived = matches!(outcome, Some(Outcome::Survived { .. }));
         if !has_survived && outcome != Some(Outcome::NotReached) {
             continue;
@@ -557,7 +569,7 @@ fn say_less<P: Listen>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
             reason::LOST_PROCESS
         } else if has_survived && reaches(&unsteady, id) {
             reason::UNSTEADY
-        } else if has_survived && (reaches(&unreliable, id) || seen.is_reached_by_left_out(id)) {
+        } else if has_survived && (reaches(&unreliable, id) || is_open) {
             reason::ALSO_UNRELIABLE
         } else if has_survived && !seen.not_run.is_empty() {
             NOT_ALL_RAN

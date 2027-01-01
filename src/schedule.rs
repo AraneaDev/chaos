@@ -1,5 +1,6 @@
 //! Decides which tests run for which mutant, and what the results mean.
 
+mod beside;
 pub(crate) mod bounds;
 mod confirm;
 mod first_run;
@@ -25,6 +26,7 @@ use crate::sandbox::{PutBackError, Sandbox};
 use crate::select::Selection;
 use crate::skips::Skips;
 use crate::switches::LeftOut;
+use beside::ask_beside_others;
 use confirm::{ToConfirm, confirm};
 use first_run::first_run;
 use lane::{Env, Lane};
@@ -424,7 +426,9 @@ async fn audit<P: Listen>(
     lane.close_warm().await;
     let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
 
-    let unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
+    let mut unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
+    let told = ask_beside_others(env, lane, &mut seen, board, &unreached).await?;
+    unreached.retain(|id| !told.contains(id));
     let rest = try_rest(env, lane, &mut seen, board, unreached).await?;
     // A file of the others that ran out of time, or that was stopped, may well reach these:
     // saying that no test does would claim more than was measured.
@@ -526,6 +530,15 @@ impl<P: Listen> Tally<P> {
     pub fn leave_out(&mut self, tests: &LeftOutTests) {
         self.left_out.extend(tests);
         self.tell_again();
+    }
+
+    /// As in `LeftOutTests`.
+    pub fn has_answered(&mut self, name: &str, id: u32) {
+        self.left_out.has_answered(name, id);
+    }
+
+    pub fn is_reached_by_left_out(&self, id: u32) -> bool {
+        self.left_out.is_reached(id)
     }
 
     /// Tells those that are not what they were by what is known of the tests that were left out.
@@ -639,6 +652,16 @@ impl<P: Listen> Board<P> {
                 running: None,
             }),
         }
+    }
+
+    /// As in `LeftOutTests`.
+    fn has_answered(&self, name: &str, id: u32) {
+        let mut state = self.state.lock().unwrap();
+        state.tally.has_answered(name, id);
+    }
+
+    fn trying(&self, id: u32) {
+        self.state.lock().unwrap().tally.trying(id);
     }
 
     fn leave_out(&self, tests: &LeftOutTests) {

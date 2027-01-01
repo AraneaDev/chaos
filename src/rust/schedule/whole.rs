@@ -81,7 +81,10 @@ enum Shows {
 
 /// What a whole program says about a change.
 enum Answer {
-    Nothing,
+    /// It does not notice it, and whether it came to it.
+    Nothing {
+        has_reached: bool,
+    },
     Notices(Outcome),
     /// Something else can be the reason, or it did not come back.
     Unsure(&'static str),
@@ -217,7 +220,7 @@ impl<'a, P: Listen> Judge<'a, P> {
                     answer = self.ask_whole(lane, &task, program, &wholes).await;
                 }
                 match answer {
-                    Ok(Answer::Nothing) => {}
+                    Ok(Answer::Nothing { .. }) => {}
                     Ok(Answer::Notices(outcome)) => self.set(id, outcome),
                     Ok(Answer::Unsure(reason)) => self.set(id, Outcome::NotMeasured { reason }),
                     Err(Halt::Deadline) => is_late = true,
@@ -231,6 +234,80 @@ impl<'a, P: Listen> Judge<'a, P> {
             }
         }
         Ok(())
+    }
+
+    /// Asks the tests that need their neighbours about the changes that they reach and that nothing
+    /// has noticed, by running their whole program. A change that gets no answer stays a possible weak
+    /// spot, so nothing that goes wrong here has to be told.
+    pub async fn ask_beside_others(&self, lane: &mut Lane<'a>) -> Result<(), Failure> {
+        let mut needy: BTreeMap<usize, Vec<(&String, &BTreeSet<u32>)>> = BTreeMap::new();
+        for (&test, (kind, reached)) in &self.seen.left_out {
+            if *kind == LeftOut::NeedsOthers && !self.seen.unfinished.contains(&test) {
+                let of = &self.seen.tests[test];
+                let tests = needy.entry(of.program).or_default();
+                tests.push((&of.shown, reached));
+            }
+        }
+        for (program, tests) in needy {
+            let open = self.work.to_test().filter(|id| self.is_open(*id));
+            let open = open.filter(|id| tests.iter().any(|(_, reached)| reached.contains(id)));
+            let open: Vec<u32> = open.collect();
+            let names = self.whole_program(program);
+            if open.is_empty() || names.len() < 2 {
+                continue;
+            }
+            let whole = match self.whole_without(lane, program, &names).await {
+                Ok(Some(whole)) => whole,
+                Ok(None) | Err(Halt::Deadline | Halt::Memory) => continue,
+                Err(Halt::Failed(failure)) => return Err(failure),
+            };
+            let count = u32::try_from(open.len()).unwrap_or(u32::MAX);
+            if limit(whole.millis).saturating_mul(count) > self.work.bounds.left() / 2 {
+                continue;
+            }
+            let wholes = BTreeMap::from([(program, (names, whole))]);
+            for id in open {
+                self.tally.lock().unwrap().trying(id);
+                let task = Task::new(id);
+                match self.ask_whole(lane, &task, program, &wholes).await {
+                    Ok(Answer::Notices(outcome)) => self.set(id, outcome),
+                    Ok(Answer::Nothing { has_reached: true }) => {
+                        let by = tests.iter().filter(|(_, reached)| reached.contains(&id));
+                        let names: Vec<&String> = by.map(|(name, _)| *name).collect();
+                        self.have_answered(id, &names);
+                    }
+                    Ok(Answer::Nothing { .. } | Answer::Unsure(_)) => {}
+                    Err(Halt::Deadline | Halt::Memory) => return Ok(()),
+                    Err(Halt::Failed(failure)) => return Err(failure),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing noticed it, or only tests reach it that were left out.
+    fn is_open(&self, id: u32) -> bool {
+        let tally = self.tally.lock().unwrap();
+        let only_unreliable = Outcome::NotMeasured {
+            reason: reason::UNRELIABLE,
+        };
+        let outcome = tally.get(id);
+        matches!(outcome, Some(Outcome::Survived { .. })) || outcome == Some(&only_unreliable)
+    }
+
+    /// These did not notice the change beside their neighbours.
+    fn have_answered(&self, id: u32, names: &[&String]) {
+        let is_settled = {
+            let mut tally = self.tally.lock().unwrap();
+            for name in names {
+                tally.has_answered(name, id);
+            }
+            !tally.is_reached_by_left_out(id)
+        };
+        if is_settled && !self.is_survivor(id) {
+            let tests_run = names.len();
+            self.set(id, Outcome::Survived { tests_run });
+        }
     }
 
     fn programs_of(&self, tests: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
@@ -318,7 +395,10 @@ impl<'a, P: Listen> Judge<'a, P> {
         for _ in 0..2 {
             let ran = run(lane, Some(active)).await?;
             let now = match ran.said() {
-                Said::Passes if shown.is_none() => return Ok(Answer::Nothing),
+                Said::Passes if shown.is_none() => {
+                    let has_reached = ran.end.reached.contains(&task.id);
+                    return Ok(Answer::Nothing { has_reached });
+                }
                 Said::Passes => return Ok(Answer::Unsure(reason::FAILED_ONCE)),
                 Said::Nothing | Said::Ignored => {
                     return Ok(Answer::Unsure(super::judge::why_nothing(&ran)));

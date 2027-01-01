@@ -130,6 +130,7 @@ impl<'a, P: Listen> Judge<'a, P> {
         if has_statics {
             self.try_whole(&mut lanes[0], &mut left).await?;
         }
+        self.ask_beside_others(&mut lanes[0]).await?;
         Ok(left)
     }
 

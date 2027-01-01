@@ -116,106 +116,94 @@ file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a - b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a * b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a / b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a // b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a % b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a ** b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a >> b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a << b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a | b"
-outcome = "possible"
-reason = "only"
+outcome = "survived"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a & b"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
-# test_second fails by itself, so it is not used
+# test_second fails by itself, so its whole file runs with the change
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "arithmetic"
 replacement = "a ^ b"
-outcome = "possible"
-reason = "only"
+outcome = "survived"
 
 [[mutant]]
 file = "store.py"
 line = 6
 mutator = "return"
 replacement = "None"
-outcome = "possible"
-reason = "only"
+outcome = "killed"
 
 [[mutant]]
 file = "store.py"

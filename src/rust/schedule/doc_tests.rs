@@ -256,6 +256,7 @@ pub async fn try_doc_tests<P: Listen>(
     left_out.extend(&seen.left_out_tests());
 
     let own = Mutex::new(Tally::new(open.len(), Tries(tally)));
+    own.lock().unwrap().leave_out(&seen.left_out_tests());
     let reached = seen.reached();
     for &id in open.difference(&reached) {
         let has_survived = matches!(
