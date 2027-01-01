@@ -518,7 +518,13 @@ mod system {
         let size = std::mem::size_of::<T>() as libc::c_int;
         // SAFETY: the buffer has the size that is given.
         let got = unsafe {
-            libc::proc_pidinfo(pid, what, also, std::ptr::from_mut(&mut answer).cast(), size)
+            libc::proc_pidinfo(
+                pid,
+                what,
+                also,
+                std::ptr::from_mut(&mut answer).cast(),
+                size,
+            )
         };
         (got == size).then_some(answer)
     }
