@@ -5,7 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 /// A `claude` that keeps its state in `$HOME/fake-claude` and logs every call there. The
-/// plugin is only found once `plugin-published` exists, as after a release.
+/// plugin is only found once `plugin-published` exists, as after a release. What it prints is from
+/// 2.1.358. Like the real one it also knows the servers of the project that it runs in, and the
+/// folder of these tests has one.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 s="$HOME/fake-claude"
 mkdir -p "$s"
@@ -17,7 +19,10 @@ case "$1 $2" in
   "mcp get")
     if [ -f "$s/fail-get" ]; then echo "Error: the user config is locked" >&2; exit 1; fi
     if [ -f "$s/mcp-chaos" ]; then echo "chaos:"; echo "  Command: $(cat "$s/mcp-chaos")"
-    else echo "No MCP server found with name: $3" >&2; exit 1; fi ;;
+    elif [ -f .mcp.json ]; then echo "chaos:"; echo "  Scope: Project config"; echo "  Command: /its/own"
+    elif [ -f "$s/old-words" ]; then echo "No MCP server found with name: $3" >&2; exit 1
+    elif [ -f "$s/new-words" ]; then echo "Nothing is called $3 here." >&2; exit 1
+    else echo "No MCP server named \"$3\". Run \`claude mcp add\` to add one." >&2; exit 1; fi ;;
   "mcp remove")
     if [ -f "$s/fail-remove" ]; then echo "cannot write the user config" >&2; exit 1; fi
     rm -f "$s/mcp-chaos"; echo "Removed MCP server chaos" ;;
@@ -1036,12 +1041,13 @@ fn an_entry_that_cannot_be_cut_out_keeps_the_step_and_the_binary() {
 }
 
 #[test]
-fn a_failing_claude_mcp_get_keeps_the_step_and_the_binary() {
+fn a_failing_claude_mcp_get_keeps_the_step_and_the_binary_until_a_yes() {
     let machine = Machine::with_clients();
     let mut ask = scripted(&["n", "y", "n", "n", ""]);
     machine.setup(&mut Answers::Ask(&mut ask), None);
     fs::write(machine.ctx.home.join("fake-claude/fail-get"), "").unwrap();
-    let text = machine.uninstall(&mut Answers::All);
+    let mut ask = scripted(&["n"]);
+    let text = machine.uninstall(&mut Answers::Ask(&mut ask));
     assert!(
         !machine
             .claude_changes()
@@ -1059,17 +1065,74 @@ fn a_failing_claude_mcp_get_keeps_the_step_and_the_binary() {
         "{text}"
     );
     assert!(machine.ctx.binary.exists(), "{text}");
+
+    // It can finish without an answer, and then says what to do by hand.
+    let (outcome, text) = machine.uninstall_ends(&mut Answers::All);
+    assert_eq!(outcome, Outcome::Left, "{text}");
+    let by_hand = "claude mcp remove --scope user chaos";
+    assert!(text.contains(by_hand), "{text}");
+    assert!(!machine.claude_changes().contains(&by_hand[7..].to_string()));
+    assert!(!machine.ctx.binary.exists(), "{text}");
+    assert!(!machine.ctx.record_path().exists(), "{text}");
+}
+
+/// Whoever has the server with the full path can still add the plugin for its skill.
+#[test]
+fn a_plugin_added_by_hand_beside_a_server_that_is_right_needs_nothing() {
+    let machine = Machine::with_clients();
+    machine.another_chaos_first();
+    machine.setup(&mut Answers::All, None);
+    fs::write(
+        machine.ctx.home.join("fake-claude/plugins"),
+        "chaos@aranea\n",
+    )
+    .unwrap();
+    let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+    assert_eq!(outcome, Outcome::Done, "{text}");
+    assert!(text.contains("it runs this binary"), "{text}");
+}
+
+#[test]
+fn without_claude_on_the_path_setup_and_a_yes_to_uninstall_say_what_is_left() {
+    let machine = Machine::with_clients();
+    machine.setup(&mut Answers::All, None);
+    fs::remove_file(machine.root().join("fake/claude")).unwrap();
+    let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+    assert_eq!(outcome, Outcome::Left, "{text}");
+    assert!(text.contains("`claude` is not on the PATH"), "{text}");
+    for (answer, expected) in [("n", Outcome::Done), ("y", Outcome::Left)] {
+        let mut ask = scripted(&[answer, answer]);
+        let (outcome, text) = machine.uninstall_ends(&mut Answers::Ask(&mut ask));
+        assert_eq!(outcome, expected, "{answer}: {text}");
+        assert!(machine.ctx.binary.exists(), "{text}");
+    }
 }
 
 #[test]
 fn a_claude_code_server_that_is_not_found_is_done() {
-    let machine = Machine::with_clients();
-    let mut ask = scripted(&["n", "y", "n", "n", ""]);
-    machine.setup(&mut Answers::Ask(&mut ask), None);
-    fs::remove_file(machine.ctx.home.join("fake-claude/mcp-chaos")).unwrap();
-    let text = machine.uninstall(&mut Answers::All);
-    assert!(text.contains("has no server `chaos` anymore"), "{text}");
-    assert!(!machine.ctx.binary.exists(), "{text}");
+    // As claude says it now, as it did once, and as it has never said it.
+    for words in ["real-words", "old-words", "new-words"] {
+        let machine = Machine::with_clients();
+        let state = machine.ctx.home.join("fake-claude");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join(words), "").unwrap();
+        // Without a record and without a server there is nothing to say about it.
+        let (outcome, text) = machine.uninstall_ends(&mut Answers::All);
+        assert_eq!(outcome, Outcome::Done, "{words}: {text}");
+        assert!(!text.contains("mcp get"), "{words}: {text}");
+
+        machine.setup(&mut Answers::All, None);
+        fs::remove_file(state.join("mcp-chaos")).unwrap();
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+        assert_eq!(outcome, Outcome::Done, "{words}: {text}");
+        assert!(state.join("mcp-chaos").exists(), "{words}: {text}");
+
+        fs::remove_file(state.join("mcp-chaos")).unwrap();
+        let (outcome, text) = machine.uninstall_ends(&mut Answers::All);
+        assert_eq!(outcome, Outcome::Done, "{words}: {text}");
+        assert!(text.contains("has no server `chaos` anymore"), "{text}");
+        assert!(!machine.ctx.binary.exists(), "{words}: {text}");
+    }
 }
 
 #[test]

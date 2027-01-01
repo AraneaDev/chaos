@@ -9,8 +9,8 @@ pub mod clients;
 use crate::report::in_order;
 use crate::update::managed_by;
 use clients::{
-    Claude, JsonFile, SERVERS, SettingsFile, add_allowed, add_entry, allowed_entries, backup,
-    backup_path, cut_entry, entry_text, find_program, has_name, new_file_text, read_json,
+    Claude, JsonFile, SERVERS, Server, SettingsFile, add_allowed, add_entry, allowed_entries,
+    backup, backup_path, cut_entry, entry_text, find_program, has_name, new_file_text, read_json,
     read_settings, remove_allowed, write_atomic,
 };
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,6 @@ use std::path::{Path, PathBuf};
 pub const RECORD_VERSION: u32 = 1;
 /// The name the server is registered under in every client.
 pub const SERVER: &str = "chaos";
-/// What `claude mcp get` says of a server that it does not have.
-const NO_SERVER: &str = "No MCP server found";
 pub const MARKETPLACE: &str = "aranea";
 pub const MARKETPLACE_SOURCE: &str = "AraneaDev/aranea-marketplace";
 pub const PLUGIN: &str = "chaos@aranea";
@@ -349,6 +347,10 @@ struct Session<'a, 'b> {
     record: Record,
     /// Something was left that is not as it was asked for.
     has_left: bool,
+    /// Uninstall could not undo a step, and it stays in the record. That was asked for when no
+    /// question got a no.
+    is_stuck: bool,
+    has_declined: bool,
 }
 
 impl Session<'_, '_> {
@@ -367,8 +369,15 @@ impl Session<'_, '_> {
         self.say(text);
     }
 
+    /// Says why uninstall keeps a step that it did not ask about.
+    fn say_stuck(&mut self, text: &str) {
+        self.is_stuck = true;
+        self.say(text);
+    }
+
     fn outcome(&self) -> Outcome {
-        if self.has_left && !self.nobody() {
+        let has_left = self.has_left || (self.is_stuck && !self.has_declined);
+        if has_left && !self.nobody() {
             Outcome::Left
         } else {
             Outcome::Done
@@ -388,7 +397,9 @@ impl Session<'_, '_> {
             }
             Answers::Ask(ask) => {
                 let _ = self.out.flush();
-                ask.yes(&format!("{question} [y/N] "))
+                let is_yes = ask.yes(&format!("{question} [y/N] "));
+                self.has_declined |= !is_yes;
+                is_yes
             }
             Answers::Nobody => false,
         }
@@ -593,6 +604,16 @@ impl Session<'_, '_> {
     fn claude_code(&mut self, claude: &Claude) -> Result<(), String> {
         let had_plugin = self.has_step(|s| matches!(s, Step::Plugin { .. }));
         let had_server = self.has_step(|s| matches!(s, Step::ClaudeCode { .. }));
+        let server = claude.server(SERVER);
+        if let Server::There(output) = &server
+            && mentions_path(output, &self.ctx.binary)
+        {
+            self.say(&format!(
+                "Claude Code already has the MCP server `{SERVER}`, and it runs this binary. \
+                 Nothing to do.\n"
+            ));
+            return Ok(());
+        }
         let other = self.other_chaos();
         let plugins = claude.run(&["plugin", "list"]);
         if had_plugin && !plugins.ok {
@@ -617,26 +638,21 @@ impl Session<'_, '_> {
             ));
             return Ok(());
         }
-        let server = claude.run(&["mcp", "get", SERVER]);
-        if server.ok && mentions_path(&server.output, &self.ctx.binary) {
-            self.say(&format!(
-                "Claude Code already has the MCP server `{SERVER}`, and it runs this binary. \
-                 Nothing to do.\n"
-            ));
-            return Ok(());
-        }
-        if server.ok {
-            self.say_left(&format!(
-                "Claude Code already has an MCP server `{SERVER}` that runs something else, so it \
-                 is left as it is:\n{}\nTo point it at this binary, run `claude mcp remove \
-                 --scope user {SERVER}` and then `chaos setup` again.\n",
-                indented(&server.output)
-            ));
-            return Ok(());
-        }
-        if had_server && !server.output.contains(NO_SERVER) {
-            self.cannot_tell(&format!("claude mcp get {SERVER}"), &server.output);
-            return Ok(());
+        match server {
+            Server::There(output) => {
+                self.say_left(&format!(
+                    "Claude Code already has an MCP server `{SERVER}` that runs something else, so \
+                     it is left as it is:\n{}\nTo point it at this binary, run `claude mcp remove \
+                     --scope user {SERVER}` and then `chaos setup` again.\n",
+                    indented(&output)
+                ));
+                return Ok(());
+            }
+            Server::Unclear(output) if had_server => {
+                self.cannot_tell(&format!("claude mcp get {SERVER}"), &output);
+                return Ok(());
+            }
+            Server::Unclear(_) | Server::Gone => {}
         }
         // What the record has is gone. It is recorded anew when it is there again.
         (self.record.steps).retain(|s| !matches!(s, Step::Plugin { .. } | Step::ClaudeCode { .. }));
@@ -1005,40 +1021,53 @@ impl Session<'_, '_> {
         }
     }
 
+    /// For a step that `claude` tells nothing about, which it may never do. Without a way past it
+    /// uninstall could not finish.
+    fn go_on_without(&mut self) -> Undone {
+        if self.confirm("Take it out of the record, so that uninstall can finish?") {
+            self.has_left = true;
+            Undone::Gone
+        } else {
+            Undone::Kept
+        }
+    }
+
     /// With `binary` `None`, the entry is removed only when it runs this binary.
     fn undo_claude_code(&mut self, name: &str, binary: Option<&Path>) -> Undone {
         let binary = binary.unwrap_or(&self.ctx.binary).to_path_buf();
         let remove = format!("claude mcp remove --scope user {name}");
         let Some(claude) = self.ctx.claude() else {
-            self.say_left(&format!(
+            self.say_stuck(&format!(
                 "Claude Code: `claude` is not on the PATH, so its server `{name}` is left, and \
                  stays in the record. Run `chaos uninstall` again where `claude` is found, or \
                  remove it with: {remove}"
             ));
             return Undone::Kept;
         };
-        let server = claude.run(&["mcp", "get", name]);
-        if !server.ok && server.output.contains(NO_SERVER) {
-            self.say(&format!(
-                "Claude Code has no server `{name}` anymore. Nothing to do."
-            ));
-            return Undone::Gone;
-        }
-        if !server.ok {
-            let output = printed(&server.output);
-            self.say_left(&format!(
-                "Claude Code: `claude mcp get {name}` failed, so uninstall cannot tell whether \
-                 the server `{name}` is still there. It is left, and stays in the record. Run \
-                 `chaos uninstall` again, or remove it with: {remove}\nWhat it printed:\n{output}"
-            ));
-            return Undone::Kept;
-        }
-        if !mentions_path(&server.output, &binary) {
+        let server = match claude.server(name) {
+            Server::There(output) => output,
+            Server::Gone => {
+                self.say(&format!(
+                    "Claude Code has no server `{name}` anymore. Nothing to do."
+                ));
+                return Undone::Gone;
+            }
+            Server::Unclear(output) => {
+                self.say(&format!(
+                    "Claude Code: `claude mcp get {name}` failed, so uninstall cannot tell whether \
+                     the server `{name}` is still there. It is left. If it is there, remove it \
+                     with: {remove}\nWhat it printed:\n{}",
+                    printed(&output)
+                ));
+                return self.go_on_without();
+            }
+        };
+        if !mentions_path(&server, &binary) {
             self.say_left(&format!(
                 "Claude Code: the server `{name}` was changed since setup (it no longer runs {}), \
                  so it is left as it is:\n{}",
                 binary.display(),
-                indented(&server.output)
+                indented(&server)
             ));
             return Undone::Gone;
         }
@@ -1062,7 +1091,7 @@ impl Session<'_, '_> {
     fn undo_plugin(&mut self, id: &str) -> Undone {
         let remove = format!("claude plugin uninstall {id}");
         let Some(claude) = self.ctx.claude() else {
-            self.say_left(&format!(
+            self.say_stuck(&format!(
                 "Claude Code: `claude` is not on the PATH, so the plugin {id} is left, and stays \
                  in the record. Run `chaos uninstall` again where `claude` is found, or remove \
                  it with: {remove}"
@@ -1071,11 +1100,13 @@ impl Session<'_, '_> {
         };
         let list = claude.run(&["plugin", "list"]);
         if !list.ok {
-            self.say_left(&format!(
-                "Claude Code: cannot tell whether the plugin {id} is still installed, so it is \
-                 left. To remove it: {remove}"
+            self.say(&format!(
+                "Claude Code: `claude plugin list` failed, so uninstall cannot tell whether the \
+                 plugin {id} is still installed. It is left. If it is there, remove it with: \
+                 {remove}\nWhat it printed:\n{}",
+                printed(&list.output)
             ));
-            return Undone::Kept;
+            return self.go_on_without();
         }
         if !has_name(&list.output, id) {
             self.say(&format!(
@@ -1122,7 +1153,7 @@ impl Session<'_, '_> {
                 return Ok(Undone::Gone);
             }
             JsonFile::Refused(why) => {
-                self.say_left(&format!(
+                self.say_stuck(&format!(
                     "{} is left as it is, because {why}. The entry `{key}` stays in the record: \
                      remove it by hand if it is still there, or fix the file and run `chaos \
                      uninstall` again.",
@@ -1174,7 +1205,7 @@ impl Session<'_, '_> {
                 .filter(|candidate| fits(candidate))
         });
         let Some(new_text) = new_text.filter(|_| !delete).or(delete.then(String::new)) else {
-            self.say_left(&format!(
+            self.say_stuck(&format!(
                 "The entry `{key}` in {} cannot be taken out without changing other parts of the \
                  file, so it is left, and stays in the record. Remove it by hand.",
                 file.display()
@@ -1294,16 +1325,17 @@ impl Session<'_, '_> {
             binary.display()
         ));
         if let Some(claude) = self.ctx.claude() {
-            let server = claude.run(&["mcp", "get", SERVER]);
-            if server.ok {
-                self.undo_claude_code(SERVER, None);
-            } else if !server.output.contains(NO_SERVER) {
-                self.say_left(&format!(
+            match claude.server(SERVER) {
+                Server::There(_) => {
+                    self.undo_claude_code(SERVER, None);
+                }
+                Server::Gone => {}
+                Server::Unclear(output) => self.say_left(&format!(
                     "Claude Code: `claude mcp get {SERVER}` failed, so uninstall cannot tell \
                      whether there is a server `{SERVER}`. If there is, remove it with: claude mcp \
                      remove --scope user {SERVER}\nWhat it printed:\n{}",
-                    printed(&server.output)
-                ));
+                    printed(&output)
+                )),
             }
             let plugins = claude.run(&["plugin", "list"]);
             if plugins.ok && has_name(&plugins.output, PLUGIN) {
@@ -1379,6 +1411,8 @@ pub fn setup(
         out,
         record,
         has_left: false,
+        is_stuck: false,
+        has_declined: false,
     };
     if session.nobody() {
         session.say(
@@ -1391,6 +1425,12 @@ pub fn setup(
     if let Some(claude) = ctx.claude() {
         clients += 1;
         session.claude_code(&claude)?;
+    } else if session.has_step(|s| matches!(s, Step::Plugin { .. } | Step::ClaudeCode { .. })) {
+        clients += 1;
+        session.say_left(
+            "Claude Code: `claude` is not on the PATH, so setup cannot look at what it added \
+             there before. Run `chaos setup` again where `claude` is found.\n",
+        );
     }
     for (name, file) in [
         ("Claude Desktop", ctx.desktop_config()),
@@ -1441,6 +1481,8 @@ pub fn uninstall(
             created_folders: vec![],
         }),
         has_left: false,
+        is_stuck: false,
+        has_declined: false,
     };
     if session.nobody() {
         session.say(

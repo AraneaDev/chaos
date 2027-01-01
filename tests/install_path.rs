@@ -47,7 +47,7 @@ case "$1 $2" in
     shift 2; printf '%s\n' "$*" > "$s/mcp-chaos"; echo "Added stdio MCP server chaos" ;;
   "mcp get")
     if [ -f "$s/mcp-chaos" ]; then echo "chaos:"; echo "  Command: $(cat "$s/mcp-chaos")"
-    else echo "No MCP server found with name: $3" >&2; exit 1; fi ;;
+    else echo "No MCP server named \"$3\". Run \`claude mcp add\` to add one." >&2; exit 1; fi ;;
   "mcp remove") rm -f "$s/mcp-chaos"; echo "Removed MCP server chaos" ;;
   "plugin marketplace")
     case "$3" in

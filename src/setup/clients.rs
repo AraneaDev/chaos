@@ -36,6 +36,19 @@ pub struct Ran {
     pub output: String,
 }
 
+/// What `claude mcp get` tells about a server.
+pub enum Server {
+    /// With what it printed.
+    There(String),
+    Gone,
+    /// It failed in another way, with what it printed.
+    Unclear(String),
+}
+
+/// How `claude` says that it has no such server: `No MCP server named "chaos".` in 2.1.358, and
+/// `No MCP server found with name: chaos` before.
+const NO_SERVER: &str = "No MCP server";
+
 /// The `claude` command, run with the `PATH` and `HOME` that setup looks at.
 pub struct Claude {
     pub program: PathBuf,
@@ -44,11 +57,36 @@ pub struct Claude {
 }
 
 impl Claude {
+    /// Looks for the server `name` of the user.
+    pub fn server(&self, name: &str) -> Server {
+        let ran = self.run(&["mcp", "get", name]);
+        if ran.ok {
+            Server::There(ran.output)
+        } else if ran.output.contains(NO_SERVER) || self.says_it_of_any(name, &ran.output) {
+            Server::Gone
+        } else {
+            Server::Unclear(ran.output)
+        }
+    }
+
+    /// Whether `said` about `name` is also what it says about a server that nobody has, in case a
+    /// later `claude` has other words for that. A failure of another kind does not tell the name.
+    fn says_it_of_any(&self, name: &str, said: &str) -> bool {
+        if !said.contains(name) {
+            return false;
+        }
+        let nobody = format!("{name}-that-nobody-has");
+        let ran = self.run(&["mcp", "get", &nobody]);
+        !ran.ok && ran.output.contains(&nobody) && ran.output.replace(&nobody, name) == said
+    }
+
+    /// Runs it in `/`, since in a project it also tells about the servers and plugins of that.
     pub fn run(&self, args: &[&str]) -> Ran {
         let mut command = Command::new(&self.program);
         command
             .args(args)
             .env("HOME", &self.home)
+            .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
