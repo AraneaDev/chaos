@@ -819,14 +819,15 @@ fn list_of(built: &Path) -> Option<PathBuf> {
 }
 
 /// Whether cargo can have copied this file, with or without a hash in its name, to the plain name.
+/// That keeps the hyphens of the package, which the compiler writes as underscores.
 fn is_copy(plain: &Path, file: &Path) -> bool {
-    let stem = |path: &Path| path.file_stem()?.to_str().map(String::from);
+    let stem = |path: &Path| Some(path.file_stem()?.to_str()?.replace('-', "_"));
     let (Some(name), Some(of)) = (stem(plain), stem(file)) else {
         return false;
     };
     let rest = of.strip_prefix(&name);
     let length = |path: &Path| fs::metadata(path).ok().map(|meta| meta.len());
-    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
         && plain.extension() == file.extension()
         && length(plain) == length(file)
         && matches!((fs::read(plain), fs::read(file)), (Ok(one), Ok(other)) if one == other)
@@ -1120,6 +1121,12 @@ mod tests {
         fs::remove_file(debug.join("liba.rlib")).unwrap();
         fs::write(debug.join("liba.rlib"), "").unwrap();
         assert_eq!(list("liba.rlib").as_deref(), Some("deps/a-01.d"));
+        fs::write(debug.join("deps/my_tool-02"), "three").unwrap();
+        fs::write(debug.join("deps/my_tool-02.d"), "").unwrap();
+        for list in ["my-tool.d", "my-tool"] {
+            fs::write(debug.join(list), "three").unwrap();
+        }
+        assert_eq!(list("my-tool").as_deref(), Some("deps/my_tool-02.d"));
         // Of another build.
         fs::write(debug.join("a"), "two").unwrap();
         assert_eq!(list("a").as_deref(), Some("a.d"));
