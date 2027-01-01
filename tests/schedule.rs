@@ -2403,7 +2403,8 @@ fn shares_a_server() -> Sample {
          answer = client.recv(20).decode()\n    \
          time.sleep(0.5)\n    \
          if server:\n        \
-         server.shutdown(socket.SHUT_RDWR)\n        \
+         try:\n            server.shutdown(socket.SHUT_RDWR)\n        \
+         except OSError:\n            pass  # macOS refuses it, and ends `accept` at the close.\n        \
          server.close()\n    \
          return answer\n\n\n\
          def test_total():\n    price.total(1, 1)\n    assert ask('total') == '8'\n\n\n\
@@ -2603,7 +2604,12 @@ fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
     );
     move || {
         let files = fs::read_dir(&taken).unwrap().map(|file| file.unwrap());
-        let running = files.filter(|file| Path::new("/proc").join(file.file_name()).exists());
+        let is_there = |name: &str| {
+            let pid: i32 = name.parse().unwrap();
+            // SAFETY: signal 0 only asks whether the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        let running = files.filter(|file| is_there(file.file_name().to_str().unwrap()));
         let megabytes = running.map(|file| -> u64 {
             let text = fs::read_to_string(file.path()).unwrap_or_default();
             text.parse().unwrap_or(0)
