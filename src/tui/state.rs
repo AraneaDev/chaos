@@ -1402,7 +1402,24 @@ impl State {
         }
     }
 
+    /// Whether the open file has a run that is read at this moment, as after something else has
+    /// changed what is ignored.
+    fn is_being_read(&self) -> bool {
+        let run = self.open_run();
+        run.is_some_and(|run| self.detail(&run).is_none())
+    }
+
     fn file_key(&mut self, key: KeyEvent) {
+        // There is nothing to move in or to choose from, and the cursor has to stay where it was.
+        let needs_places = moved(key.code).is_some()
+            || matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ' | 'i' | 'u')
+            );
+        if needs_places && self.is_being_read() {
+            self.say(STILL_READING);
+            return;
+        }
         let places = self.open_detail().map_or(0, |detail| detail.places.len());
         let changes = self.place().map_or(0, |place| place.changes.len());
         let panel = self.panel();
@@ -1535,6 +1552,7 @@ fn moved(code: KeyCode) -> Option<isize> {
 const FAR: isize = 1 << 40;
 /// How many runs are kept as they were read.
 const KEPT: usize = 16;
+const STILL_READING: &str = "This audit is still being read. Press it again in a moment.";
 const READING: &str = "Reading the files and their runs again.";
 
 #[cfg(test)]

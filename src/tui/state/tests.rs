@@ -164,6 +164,34 @@ fn an_open_file_moves_by_its_panels() {
     assert_eq!(selected(&state), "src/Cart/Discount.php");
 }
 
+/// As right after something else has changed what is ignored.
+#[test]
+fn a_key_that_comes_while_the_audit_is_read_again_says_so_and_moves_nothing() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Down);
+    let at = |state: &State| state.open.as_ref().unwrap().place;
+    assert_eq!(at(&state), 1);
+    let details = std::mem::take(&mut state.details);
+    for key in [
+        KeyCode::Char('i'),
+        KeyCode::Char('u'),
+        KeyCode::Home,
+        KeyCode::Down,
+    ] {
+        press(&mut state, key);
+        assert_eq!(said(&state), STILL_READING, "{key:?}");
+        assert!(state.dialog.is_none(), "{key:?}");
+        assert_eq!(at(&state), 1, "{key:?}");
+    }
+    state.details = details;
+    press(&mut state, KeyCode::Char('i'));
+    assert!(matches!(state.dialog, Some(Dialog::Ignore(_))));
+    press(&mut state, KeyCode::Esc);
+    state.details.clear();
+    press(&mut state, KeyCode::Esc);
+    assert!(state.open.is_none(), "it can always be left");
+}
+
 #[test]
 fn a_key_without_a_use_says_so() {
     let mut state = with_files();
