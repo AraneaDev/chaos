@@ -886,6 +886,11 @@ pub(crate) mod reason {
     pub const NO_TIME_TO_CONFIRM: &str =
         "there was no time to see whether the test that noticed it still passes without it";
     pub const NO_SESSION: &str = "pytest could not be started";
+
+    /// Whether a change has no result because nothing could be started for it.
+    pub fn is_no_start(reason: &str) -> bool {
+        [NO_JOB, NO_SESSION].contains(&reason)
+    }
     pub const LOST_PROCESS: &str =
         "the tests start a process in which Chaos cannot switch mutants on";
     pub const OTHER_TESTS: &str = "it changes which tests there are";

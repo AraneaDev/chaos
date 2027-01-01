@@ -623,6 +623,7 @@ pub fn detail_of(again: &Reopened) -> Detail {
             possible: report.possible,
             ignored: report.not_scored.ignored,
             no_result: report.not_scored.total - report.not_scored.ignored,
+            not_started: report.not_started(),
         },
         score: report.score,
         places,

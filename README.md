@@ -200,7 +200,7 @@ This is what each outcome means:
 | could not be switched | Chaos cannot put the change in the file, see below for such places | not counted |
 | ignored | Set aside with `chaos ignore`, with a reason | not counted |
 
-The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry, but not the ones that [another change covers](#changes-that-another-one-covers). Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
+The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry, but not the ones that [another change covers](#changes-that-another-one-covers). Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score, and neither has one of which no change could be tried because its tests could not be started. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
 
 #### Possible weak spots
 
