@@ -151,7 +151,12 @@ fn least_ceiling(peak: u64) -> u64 {
     if peak == 0 {
         256 * MB
     } else {
-        peak.saturating_mul(2).max(LEAST_CEILING)
+        let twice = peak.saturating_mul(2);
+        if cfg!(target_os = "macos") {
+            twice.max(LEAST_CEILING_ON_A_MAC)
+        } else {
+            twice
+        }
     }
 }
 
@@ -159,11 +164,7 @@ fn least_ceiling(peak: u64) -> u64 {
 /// pages of the libraries that all share count there as memory of each process. Then twice the peak
 /// can be less than any test uses, and when the machine is short each one would be stopped. To stop
 /// one that uses less than this does not help a machine anyway.
-const LEAST_CEILING: u64 = if cfg!(target_os = "macos") {
-    32 * MB
-} else {
-    0
-};
+const LEAST_CEILING_ON_A_MAC: u64 = 32 * MB;
 
 #[cfg(target_os = "linux")]
 mod memory {
