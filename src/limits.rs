@@ -15,14 +15,13 @@ use tokio::process::Command;
 
 const MB: u64 = 1024 * 1024;
 
-/// The most bytes of a dump that a process which runs tests may leave when it crashes, since a
-/// mutant can crash one each time. Linux can give a dump to a program instead of writing a file,
-/// as WSL and systemd do, and then 0 does not count. The kernel makes one exception: with
-/// exactly 1 it gives nothing to that program either.
-const DUMP_LIMIT: libc::rlim_t = if cfg!(target_os = "linux") { 1 } else { 0 };
-
 /// Keeps this process, and all that it starts, from writing a dump of its memory when it
-/// crashes. Only the soft limit changes, so a test that wants a dump can still raise it.
+/// crashes, since a mutant can crash a process that runs tests each time. Only the soft limit
+/// changes, so a test that wants a dump can still raise it.
+///
+/// Linux can give a dump to a program instead of writing a file, as WSL and systemd do, and then
+/// 0 does not count. The kernel makes one exception: with exactly 1 it gives nothing to that
+/// program either.
 pub(crate) fn without_dumps(command: &mut Command) {
     // SAFETY: between fork and exec the closure only makes the two async-signal-safe calls, and
     // allocates nothing.
@@ -35,7 +34,11 @@ pub(crate) fn without_dumps(command: &mut Command) {
             if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            limit.rlim_cur = DUMP_LIMIT.min(limit.rlim_max);
+            limit.rlim_cur = if cfg!(target_os = "linux") {
+                limit.rlim_max.min(1)
+            } else {
+                0
+            };
             if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
                 return Err(io::Error::last_os_error());
             }

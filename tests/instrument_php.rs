@@ -29,6 +29,14 @@ struct Snippet {
     lines: bool,
 }
 
+/// Names of snippets that PHP 8.6 does not run. It refuses a null-safe chain and a yield where a
+/// reference is wanted, which were no error or only a notice before.
+const BEFORE_8_6: &[&str] = &[
+    "null-safe calls that give back a reference",
+    "places that want a reference",
+    "a yield where a reference is wanted",
+];
+
 /// Snippets where an error can have another line with every switch off. These do need to have one,
 /// and no others can.
 const OTHER_LINES: &[&str] = &[
@@ -161,6 +169,7 @@ fn compare(with: With, snippets: &[Snippet]) -> u64 {
                 "throws": s.throws,
                 "lines": s.lines,
                 "other_lines": OTHER_LINES.contains(&s.name),
+                "before_8_6": BEFORE_8_6.contains(&s.name),
                 "mutants": mutants,
             })
         })

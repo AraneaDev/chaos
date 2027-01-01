@@ -33,6 +33,9 @@ $tell = function (string $what) use (&$wrong): void {
     echo $what, "\n";
 };
 foreach (json_decode(file_get_contents(__DIR__ . '/cases.json'), true) as $case) {
+    if ($case['before_8_6'] && PHP_VERSION_ID >= 80600) {
+        continue;
+    }
     $with_lines = fn (array $run): string => implode("\n    ", [$run['end'], $run['out'], ...$run['log']]);
     $without = fn (array $run): string => preg_replace('/ @\d+/', '', $with_lines($run));
     $text = $case['lines'] ? $with_lines : $without;
