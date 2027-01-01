@@ -1566,8 +1566,8 @@ async fn an_extra_file_that_is_stopped_from_outside_runs_again() {
     assert!(notes.contains("stopped by signal 9 (SIGKILL)"), "{notes}");
 }
 
-/// The text in the command of a worker of vitest, and in that of a session.
-/// The file that Chaos starts it with, which then loads that of vitest.
+/// The text in the command of a worker of vitest, and in that of a session: the file that Chaos
+/// starts it with, which then loads that of vitest.
 const WORKER: &str = "/worker-";
 const SESSION: &str = "vitest_driver.mjs";
 
@@ -1739,28 +1739,112 @@ test("guard", async () => {
     }
 }
 
-/// With a global setup each mutant has sessions of its own.
-#[tokio::test]
-async fn a_session_that_is_killed_while_it_starts_starts_again() {
+/// A project in which a session stops itself with a signal at this moment of its start, as a
+/// program that guards the memory would. `when` tells in JavaScript which ones do, by their
+/// `number` from 1. They count themselves, in files `OUTSIDE/start-<number>`: from outside a
+/// worker that has just been made looks like one. With a global setup each mutant has sessions of
+/// its own.
+async fn stops_at(moment: &str, signal: &str, when: &str) -> World {
+    let stop = format!(
+        "import {{ closeSync, openSync }} from 'node:fs';\n\
+         const isSession = process.argv[1]?.endsWith('{SESSION}');\n\
+         const count = () => {{\n\
+           for (let number = 1; ; number += 1) {{\n\
+             try {{\n\
+               closeSync(openSync(`OUTSIDE/start-${{number}}`, 'wx'));\n\
+               return number;\n\
+             }} catch (error) {{ if (error.code !== 'EEXIST') throw error; }}\n\
+           }}\n\
+         }};\n\
+         const number = isSession ? count() : 0;\n\
+         globalThis.stopAt = async (moment) => {{\n\
+           if (!isSession || moment !== '{moment}' || !({when})) return;\n\
+           process.kill(process.pid, '{signal}');\n\
+           await new Promise((ok) => setTimeout(ok, 60000));\n\
+         }};\n\
+         await globalThis.stopAt('node');\n"
+    );
     let files = [
         ("tests/price.test.ts", TESTS),
-        ("setup.mjs", "export default function () {}\n"),
+        (
+            "package.json",
+            r#"{"type": "module", "scripts": {"test": "node --import ./stop.mjs node_modules/vitest/vitest.mjs run"}}"#,
+        ),
+        ("stop.mjs", &stop),
+        (
+            "setup.mjs",
+            "export default () => globalThis.stopAt('setup');\n",
+        ),
         (
             "vitest.config.mjs",
-            "export default { test: { globalSetup: ['./setup.mjs'] } };\n",
+            "await globalThis.stopAt('config');\n\
+             export default { test: { globalSetup: ['./setup.mjs'] } };\n",
         ),
     ];
-    for signal in [libc::SIGKILL, libc::SIGTERM] {
-        let world = World::new(5, &files).await;
-        let mut world = world.only(&TWO);
-        let hit = move |number: usize| number.is_multiple_of(2).then_some(signal);
-        let guard = stop_what_starts(&world, SESSION, hit);
-        let results = world.audit().await.unwrap();
-        fs::write(world.base().join("over"), "").unwrap();
-        guard.await.unwrap();
-        for ((from, to), expected) in TWO.into_iter().zip(['S', 'K']) {
-            let outcome = world.outcome(&results, from, to);
-            assert_eq!(letter(outcome), expected, "{signal}: {outcome:?}");
+    World::new(5, &files).await.only(&TWO)
+}
+
+/// How many sessions of `stops_at` have started.
+fn starts(world: &World) -> usize {
+    (1..)
+        .take_while(|number| world.base().join(format!("start-{number}")).exists())
+        .count()
+}
+
+/// Before Node has loaded anything, while the config loads, and in the global setup.
+const MOMENTS: [&str; 3] = ["node", "config", "setup"];
+const SIGNALS: [(&str, &str); 2] = [("SIGKILL", "9 (SIGKILL)"), ("SIGTERM", "15 (SIGTERM)")];
+
+#[tokio::test]
+async fn a_session_that_is_killed_while_it_starts_starts_again() {
+    for moment in MOMENTS {
+        for (signal, name) in SIGNALS {
+            for when in ["number === 1", "number % 2 === 0"] {
+                let what = format!("{signal} at {moment}, {when}");
+                let mut world = stops_at(moment, signal, when).await;
+                let results = world.audit().await.unwrap();
+                for ((from, to), expected) in TWO.into_iter().zip(['S', 'K']) {
+                    let outcome = world.outcome(&results, from, to);
+                    assert_eq!(letter(outcome), expected, "{what}: {outcome:?}");
+                }
+                let notes = world.notes.join("\n");
+                assert!(
+                    notes.contains(&format!("stopped by signal {name}")),
+                    "{what}: {notes}"
+                );
+                assert!(starts(&world) > 2, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_is_stopped_at_every_start_is_given_up() {
+    for moment in MOMENTS {
+        for (signal, name) in SIGNALS {
+            let what = format!("{signal} at {moment}");
+            let mut world = stops_at(moment, signal, "true").await;
+            let Err(failure) = world.audit().await else {
+                panic!("{what}: no session starts");
+            };
+            let text = failure.to_string();
+            assert!(text.contains(&format!("signal: {name}")), "{what}: {text}");
+            assert!(text.contains("short of memory"), "{what}: {text}");
+            // Two tries with the switches, and two without them.
+            assert_eq!(starts(&world), 4, "{what}");
+
+            // A project at a time, and the next one waits for this.
+            drop(world);
+
+            // The same when only the first run gets its session.
+            let mut world = stops_at(moment, signal, "number > 1").await;
+            let results = world.audit().await.unwrap();
+            for (from, to) in TWO {
+                let outcome = world.outcome(&results, from, to);
+                assert_eq!(letter(outcome), '?', "{what}: {outcome:?}");
+                assert!(reason(outcome).contains(name), "{what}: {outcome:?}");
+            }
+            assert!(starts(&world) <= 1 + 2 * 8, "{what}: {}", starts(&world));
         }
     }
 }
