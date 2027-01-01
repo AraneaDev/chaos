@@ -317,6 +317,31 @@ impl Known {
         self.groups[number].name.as_ref()
     }
 
+    /// What the report calls the tests of a group.
+    pub fn names_in(&self, number: usize) -> BTreeSet<String> {
+        let group = &self.groups[number];
+        match &group.name {
+            Some(name) => BTreeSet::from([name.clone()]),
+            None => group.tests.iter().map(|did| did.id.clone()).collect(),
+        }
+    }
+
+    pub fn count_of_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// The same for all of `tests`.
+    pub fn names_of(&self, tests: &Tests) -> BTreeSet<String> {
+        let numbers = self.numbers(tests).into_iter();
+        numbers.flat_map(|number| self.names_in(number)).collect()
+    }
+
+    /// The tests that can notice a mutant.
+    pub fn who_can_notice(&self, mutant: u32) -> BTreeSet<String> {
+        let numbers = (0..self.groups.len()).filter(|&n| self.noticed_by(n).contains(&mutant));
+        numbers.flat_map(|number| self.names_in(number)).collect()
+    }
+
     /// The tests of a group in another run, in the order that they have here. `None` when it does
     /// not have as many.
     pub fn in_run(&self, number: usize, shown: &Shown) -> Option<Vec<Did>> {

@@ -248,7 +248,7 @@ async fn a_test_that_changes_its_mind_measures_nothing() {
     let tests = format!("{COUNT}\n    #[test] fn a() {{ if count() % 2 == 0 {{ add(1, 2); }} }}");
     let mut world = World::with(ADD, &tests).await;
     let audit = world.audit(&[MINUS]).await;
-    audit.is_not_measured(MINUS, "does not do the same in every run");
+    audit.is_possible(MINUS, Reach::Only, &["tests::a"]);
 }
 
 #[tokio::test]
@@ -276,14 +276,14 @@ async fn the_tests_of_a_survivor_run_once_more() {
     let tests = format!("{COUNT}\n    #[test] fn a() {{ add(1, 2); assert!(count() != 2); }}");
     let mut world = World::with(ADD, &tests).await;
     let audit = world.audit(&[MINUS]).await;
-    audit.is_not_measured(MINUS, "does not do the same in every run");
+    audit.is_possible(MINUS, Reach::Only, &["tests::a"]);
     assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
 }
 
 /// Three tests fail once with the change and never again. The fourth is the slowest, and would
 /// notice it.
 #[tokio::test]
-async fn after_three_doubtful_tests_a_change_is_not_measured() {
+async fn after_three_doubtful_tests_a_change_is_a_possible_weak_spot() {
     let doubtful = |name: &str| {
         let count = COUNT.replace("count()", &format!("count_{name}()"));
         let count = count.replace("/count\"", &format!("/count_{name}\""));
@@ -303,7 +303,8 @@ async fn after_three_doubtful_tests_a_change_is_not_measured() {
     let three = two + &doubtful("c");
     let mut world = World::with(ADD, &format!("{three}{slow}")).await;
     let audit = world.audit(&[MINUS]).await;
-    audit.is_not_measured(MINUS, "failed once with it and passed the next time");
+    let doubtful = ["tests::a", "tests::b", "tests::c"];
+    audit.is_possible(MINUS, Reach::Also, &doubtful);
 }
 
 /// Such as a lock that is gone the next time. `cargo test` would have shown it.
@@ -321,7 +322,7 @@ async fn a_hang_that_does_not_come_back_is_a_doubt() {
         .workers(2);
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.has_survived(MINUS);
-    audit.is_not_measured(DIVIDED, "failed once with it and passed the next time");
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::holds"]);
 }
 
 #[tokio::test]
@@ -820,7 +821,7 @@ async fn a_failure_of_the_likely_killer_is_not_forgotten() {
         .workers(4);
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(MINUS, "tests::both");
-    audit.is_not_measured(DIVIDED, "failed once with it and passed the next time");
+    audit.is_possible(DIVIDED, Reach::Also, &["tests::both"]);
 }
 
 #[tokio::test]
@@ -851,11 +852,11 @@ async fn two_doubts_about_one_change_count_once() {
     let audit = world.audit(&[MINUS, DIVIDED, more]).await;
     audit.is_killed_by(MINUS, "tests::all");
     for change in [DIVIDED, more] {
-        audit.is_not_measured(change, "failed once with it and passed the next time");
+        audit.is_possible(change, Reach::Only, &["tests::all"]);
     }
     assert!(audit.results.unreliable_tests.is_empty());
-    let note = "This test does not always do the same with a change, so 2 changes are not \
-                measured: tests::all. It did not fail without a change.";
+    let note = "This test does not always do the same with a change, so nothing tells whether it \
+                notices 2 changes: tests::all. It did not fail without a change.";
     assert_eq!(world.notes, [note]);
 }
 
@@ -886,11 +887,15 @@ async fn a_failure_before_a_lack_of_memory_is_not_forgotten() {
             std::thread::sleep(std::time::Duration::from_secs(20));
         }
     }";
-    for tests in [one, two] {
+    let cases = [
+        (one, Reach::Only, "tests::sum"),
+        (two, Reach::Also, "tests::once"),
+    ];
+    for (tests, by, test) in cases {
         let mut world = World::with(ADD, tests).await;
         let audit = world.audit(&[MINUS]).await;
         assert!(world.outside("short").exists());
-        audit.is_not_measured(MINUS, "failed once with it and passed the next time");
+        audit.is_possible(MINUS, by, &[test]);
     }
 }
 
@@ -927,7 +932,7 @@ async fn a_test_that_goes_on_failing_proves_nothing() {
         format!("{COUNT}\n    #[test] fn a() {{ add(1, 2); times(4, 2); assert!(count() == 0); }}");
     let mut world = World::with(&format!("{ADD}\n{TIMES}"), &tests).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
-    audit.is_not_measured(MINUS, "now also fails without it");
+    audit.is_possible(MINUS, Reach::Only, &["tests::a"]);
     audit.is_possible(DIVIDED, Reach::Only, &["tests::a"]);
     assert_eq!(audit.results.unreliable_tests, ["tests::a"]);
 }
@@ -958,16 +963,12 @@ async fn a_whole_program_needs_the_same_proof() {
 pub fn fill(a: i32, b: i32) { KEPT.get_or_init(|| a + b); }
 pub fn is_filled() -> bool { KEPT.get().is_some() }";
     let cases = [
-        ("assert!(count() != 1);", "", "passed the next time"),
-        ("assert!(count() == 0);", "", "now also fails without it"),
+        ("assert!(count() != 1);", ""),
+        ("assert!(count() == 0);", ""),
         // First `b` fails and then `c`.
-        (
-            "assert!(count() != 1);",
-            "assert!(count_c() != 2);",
-            "not do the same in every run",
-        ),
+        ("assert!(count() != 1);", "assert!(count_c() != 2);"),
     ];
-    for (b, c, why) in cases {
+    for (b, c) in cases {
         let count_c = COUNT.replace("count", "count_c");
         let tests = format!(
             "{COUNT}{count_c}
@@ -977,7 +978,7 @@ pub fn is_filled() -> bool { KEPT.get().is_some() }";
         );
         let mut world = World::with(code, &tests).await;
         let audit = world.audit(&[MINUS]).await;
-        audit.is_not_measured(MINUS, why);
+        audit.is_possible(MINUS, Reach::Only, &["tests::a"]);
     }
 }
 

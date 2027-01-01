@@ -283,6 +283,15 @@ pub fn score(outcomes: &[Outcome]) -> Option<u8> {
     score_of(caught, missed)
 }
 
+/// What the score is when all possible weak spots are missed.
+fn lowest_score(outcomes: &[Outcome]) -> Option<u8> {
+    let missed = |outcome: &Outcome| match outcome {
+        Outcome::Possible { .. } => Outcome::NotReached,
+        other => other.clone(),
+    };
+    score(&outcomes.iter().map(missed).collect::<Vec<_>>())
+}
+
 pub(crate) fn score_of(caught: u64, missed: u64) -> Option<u8> {
     let scored = caught + missed;
     (scored > 0).then(|| u8::try_from(caught * 100 / scored).unwrap_or(100))
@@ -733,7 +742,7 @@ impl Report {
             run: None,
             file: facts.file.clone(),
             score: score(&all),
-            score_note: beside_score(possible.len()),
+            score_note: beside_score(possible.len(), score(&all), lowest_score(&all)),
             possible: possible.len(),
             mutants: outcomes.len() + facts.skipped.len() + facts.ignored.len(),
             covered: facts.covered,
@@ -1222,10 +1231,50 @@ pub(crate) fn unreliable(tests: &[String]) -> String {
     format!("Left out {n} unreliable {word}: {names}")
 }
 
+/// How the lines start that `unreliable` and `failing` give, with what comes before a number.
+const OF_LEFT_OUT: [(&str, &str); 5] = [
+    ("Left out ", " unreliable test"),
+    ("Warning: ", " without any change to the code"),
+    (SAID_BY_FAILING, ""),
+    ("This doc test fails without any change", ""),
+    ("These doc tests fail without any change", ""),
+];
+
+/// How a note starts with what the test runner says about tests that fail without any change.
+pub(crate) const SAID_BY_FAILING: &str = "The tests that fail without any change say: ";
+
+/// Whether a note names tests that an audit left out.
+pub(crate) fn is_of_left_out(note: &str) -> bool {
+    let is_one = |(start, then): &(&str, &str)| {
+        let rest = note.strip_prefix(start);
+        rest.is_some_and(|rest| rest.contains(then))
+    };
+    OF_LEFT_OUT.iter().any(is_one)
+}
+
 /// How many failing tests a line names. The structured output has them all.
 const FAILING_NAMED: usize = 10;
 
-pub(crate) fn failing(tests: &[String]) -> String {
+/// What stands behind the name of a test file when its tests are used and a hook around them fails.
+pub(crate) const OF_A_HOOK: &str = " (a hook)";
+
+/// Tests that fail, in one line.
+pub(crate) fn failing(all: &[String]) -> String {
+    let (hooks, tests): (Vec<String>, Vec<String>) =
+        (all.iter().cloned()).partition(|name| name.ends_with(OF_A_HOOK));
+    let hooks = (!hooks.is_empty()).then(|| {
+        format!(
+            "Warning: outside of the tests something fails without any change to the code, so only \
+             what the tests notice counts here. Repair it: {}.",
+            hooks.join(", ")
+        )
+    });
+    let tests = (!tests.is_empty()).then(|| failing_tests(&tests));
+    let lines: Vec<String> = tests.into_iter().chain(hooks).collect();
+    lines.join(" ")
+}
+
+fn failing_tests(tests: &[String]) -> String {
     let names = tests[..tests.len().min(FAILING_NAMED)].join(", ");
     let more = match tests.len().saturating_sub(FAILING_NAMED) {
         0 => String::new(),
@@ -2365,6 +2414,9 @@ Survived, worst first (10 of 10 places):
         assert!(first.contains(&beside), "{text}");
         let note = report.score_note.as_ref().unwrap();
         assert!(note.starts_with("Not finished: "), "{note}");
+        let killed = report.killed;
+        let lowest = format!("it is {}, not 100.", killed * 100 / (killed + count));
+        assert!(note.contains(&lowest), "{note}");
         assert!(text.contains(note), "{text}");
         for wanted in [
             "this test fails without any change to the code, so it was left out. Repair it: test_f",
@@ -2406,6 +2458,16 @@ Survived, worst first (10 of 10 places):
             assert!(json.get(key).is_none(), "{key}");
         }
         assert!(!report.text().contains("ossible weak"), "{}", report.text());
+    }
+
+    #[test]
+    fn the_tests_of_a_file_with_a_failing_hook_are_not_left_out() {
+        let hook = format!("a.test.ts{OF_A_HOOK}");
+        let line = failing(std::slice::from_ref(&hook));
+        assert!(!line.contains("left out"), "{line}");
+        assert!(is_of_left_out(&line) && line.contains("a.test.ts (a hook)"));
+        let both = failing(&[hook, "b.test.ts".into()]);
+        assert!(both.contains("so it was left out. Repair it: b.test.ts."));
     }
 
     #[test]

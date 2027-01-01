@@ -2736,6 +2736,44 @@ fn runs_everything_again(
     assert_eq!(again["killed"], first["killed"], "{again}");
 }
 
+/// What makes a test fail can be outside of the project, where nothing shows that it is repaired.
+#[test]
+fn what_was_missed_beside_a_failing_test_is_measured_again() {
+    let project = Project::priced();
+    let ready = project.repo.parent().unwrap().join("ready");
+    let needs = AT_THE_LIMIT.replacen(
+        "():\n",
+        &format!("():\n    assert __import__('os').path.exists({ready:?})\n"),
+        1,
+    );
+    assert!(needs.contains("exists"));
+    project.write("tests/test_price.py", &format!("{PRICE_TESTS}{needs}"));
+    let warnings = |report: &serde_json::Value| {
+        let notes = report["notes"].as_array().unwrap().iter();
+        let notes = notes.filter(|note| note.as_str().unwrap().contains("without any change"));
+        notes.count()
+    };
+    let first = reusing(&project, &["price.py"], &[]);
+    assert_eq!(first["failing_tests"][0], "tests/test_price.py::test_limit");
+    // However often: the warning is told once, by the audit itself.
+    for _ in 0..2 {
+        let again = reusing(&project, &["price.py"], &[]);
+        assert_eq!(reused(&again), again["killed"], "{again}");
+        assert_eq!(warnings(&again), warnings(&first), "{again}");
+        assert_eq!(again["failing_tests"], first["failing_tests"]);
+    }
+    fs::write(&ready, "").unwrap();
+    let repaired = reusing(&project, &["price.py"], &[]);
+    assert!(repaired.get("possible").is_none(), "{repaired}");
+    assert!(repaired.get("failing_tests").is_none(), "{repaired}");
+    assert_eq!(warnings(&repaired), 0, "{repaired}");
+    let killed = |report: &serde_json::Value| report["killed"].as_u64().unwrap();
+    assert!(killed(&repaired) > killed(&first), "{repaired}");
+    // Now that all of them work, everything is used again.
+    let last = reusing(&project, &["price.py"], &[]);
+    assert!(reused(&last) > killed(&last), "{last}");
+}
+
 #[test]
 fn a_changed_test_runs_everything_again() {
     let project = counted();

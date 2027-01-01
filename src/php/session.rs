@@ -227,6 +227,19 @@ impl JobEnd {
         self.accept(&given);
     }
 
+    /// Takes away what is wrong with these places, such as a data provider that always fails. PHPUnit
+    /// tells of it in every run of the class, and the other tests in there can judge.
+    fn without(&mut self, places: &BTreeSet<String>) {
+        let before = self.problems.len();
+        self.problems
+            .retain(|problem| problem.is_given || !places.contains(&problem.place));
+        let is_left = self.tests.iter().any(|test| !test.passed) || !self.problems.is_empty();
+        let has_ended = matches!(self.end, End::Finished { .. });
+        if self.problems.len() < before && !is_left && has_ended {
+            self.end = End::Finished { code: 0 };
+        }
+    }
+
     /// Takes away what is only there because of deprecations and notices that the project always
     /// has.
     fn accept(&mut self, given: &BTreeSet<String>) {
@@ -320,6 +333,8 @@ pub struct Session {
     fails_on: Vec<String>,
     /// The deprecations and notices that the project has without a mutant too.
     given: BTreeSet<String>,
+    /// What does not work without a mutant either and is no test, such as a data provider.
+    broken: BTreeSet<String>,
     known: Known,
     /// opcache is there.
     can_compile: bool,
@@ -351,6 +366,7 @@ impl Session {
             folder: None,
             fails_on: Vec::new(),
             given: BTreeSet::new(),
+            broken: BTreeSet::new(),
             known: Known::default(),
             can_compile: runner.has_extension(compiled::EXTENSION),
             compiled: None,
@@ -471,6 +487,9 @@ impl Session {
     /// that run do not count any more, in no test.
     pub fn know(&mut self, end: &JobEnd) {
         self.given.extend(end.gives().into_iter().map(String::from));
+        let broken = end.problems.iter().filter(|problem| !problem.is_given);
+        self.broken
+            .extend(broken.map(|problem| problem.place.clone()));
         self.fails_on.clone_from(&end.fails_on);
         self.known.learn(end);
     }
@@ -750,6 +769,7 @@ impl Session {
             starved,
             ..JobEnd::of(end)
         };
+        end.without(&self.broken);
         end.accept(&self.given);
         end
     }

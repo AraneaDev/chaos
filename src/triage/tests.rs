@@ -73,6 +73,7 @@ fn row(file: &str, score: Option<u8>, survived: usize, not_reached: usize) -> Tr
         score_note: None,
         worst_possible: None,
         score,
+        lowest_score: score,
         mutants: survived + not_reached + 4,
         survived,
         not_reached,
@@ -279,6 +280,16 @@ fn the_unused_values_of_the_worst_pattern_are_named() {
     );
 }
 
+/// What only the broken test noticed leaves the score, which goes up by that.
+#[test]
+fn a_file_does_not_move_down_when_one_of_its_tests_breaks() {
+    let mut broken = row("broken.py", Some(62), 3, 0);
+    (broken.possible, broken.lowest_score) = (Some(9), Some(28));
+    let mut rows = vec![row("half.py", Some(50), 4, 0), broken];
+    weakest_first(&mut rows);
+    assert_eq!(rows[0].file, "broken.py");
+}
+
 /// An agent that works until nothing is left looks at the first row.
 #[test]
 fn a_full_score_with_possible_weak_spots_is_not_the_end() {
@@ -294,6 +305,7 @@ fn a_full_score_with_possible_weak_spots_is_not_the_end() {
     let mut unscored = open.clone();
     unscored.file = "unscored.py".into();
     (open.score, unscored.score) = (Some(100), None);
+    open.lowest_score = Some(90);
     let mut rows = vec![
         row("none.py", None, 0, 0),
         row("done.py", Some(100), 0, 0),

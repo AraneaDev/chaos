@@ -8,36 +8,36 @@ use crate::mutant::Outcome;
 use crate::php::session::End;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, reason, trial};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the last look at the tests that noticed nothing has shown.
 #[derive(Default)]
 pub struct Doubts {
-    /// Tests that do not do the same in every run without a mutant.
-    pub unsteady: BTreeSet<String>,
-    /// The mutants that these can notice.
-    reached: BTreeSet<u32>,
-    /// Those that a test can notice which was skipped or incomplete, and did not run again.
-    skipped_once: BTreeSet<u32>,
+    /// Tests that do not do the same in every run without a mutant, with the mutants that each can
+    /// notice.
+    pub unsteady: BTreeMap<String, BTreeSet<u32>>,
+    /// The same of those that were skipped or incomplete, and did not run again.
+    skipped_once: BTreeMap<String, BTreeSet<u32>>,
 }
 
 impl Doubts {
-    /// Why a mutant with this outcome is not measured after all.
-    pub fn about(&self, id: u32, outcome: &Outcome) -> Option<&'static str> {
-        let is_reached = self.reached.contains(&id);
-        match outcome {
-            Outcome::Survived { .. } | Outcome::NotReached if is_reached => Some(reason::UNSTEADY),
-            // That it does less then is not because fewer tests run.
-            outcome if does_less(outcome) && is_reached => Some(reason::UNSTEADY),
-            Outcome::Survived { .. } if self.skipped_once.contains(&id) => {
-                Some(reason::SKIPPED_ONCE)
-            }
-            _ => None,
-        }
+    /// The tests that give no answer about a mutant with this outcome after all.
+    pub fn about(&self, id: u32, outcome: &Outcome) -> BTreeSet<String> {
+        let (is_unsteady, is_skipped) = match outcome {
+            Outcome::Survived { .. } => (true, true),
+            Outcome::NotReached => (true, false),
+            Outcome::NotMeasured { reason } => (reason::is_of_a_test(reason), false),
+            _ => (false, false),
+        };
+        let unsteady = self.unsteady.iter().filter(|_| is_unsteady);
+        let skipped = self.skipped_once.iter().filter(|_| is_skipped);
+        let all = unsteady.chain(skipped);
+        let reaching = all.filter(|(_, reached)| reached.contains(&id));
+        reaching.map(|(name, _)| name.clone()).collect()
     }
 
     pub fn note(&self) -> Option<String> {
-        let names: Vec<&str> = self.unsteady.iter().map(String::as_str).collect();
+        let names: Vec<&str> = self.unsteady.keys().map(String::as_str).collect();
         let (n, names) = (names.len(), names.join(", "));
         let (word, does) = match n {
             0 => return None,
@@ -101,11 +101,15 @@ impl<'a, P: Listen> Round<'a, P> {
             Err(Halt::Failed(failure)) => return Err(failure),
             looked => is_done &= looked.is_ok(),
         }
-        let (unsteady, reached) = self.steady.lock().unwrap().unsteady(&self.known, &open);
-        doubts.unsteady.extend(unsteady);
-        doubts.reached.extend(reached);
+        let unsteady = self.steady.lock().unwrap().unsteady(&self.known, &open);
+        for (name, reached) in unsteady {
+            doubts.unsteady.entry(name).or_default().extend(reached);
+        }
         for group in self.known.skipped_in(&not_repeated) {
-            doubts.skipped_once.extend(self.known.noticed_by(group));
+            for name in self.known.names_in(group) {
+                let reached = doubts.skipped_once.entry(name).or_default();
+                reached.extend(self.known.noticed_by(group));
+            }
         }
         Ok(is_done)
     }

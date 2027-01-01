@@ -43,6 +43,7 @@ mod first_run;
 mod known;
 mod lane;
 mod steady;
+mod unsure;
 mod whole;
 
 use crate::config::Settings;
@@ -58,7 +59,9 @@ use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::queue::Task;
-use crate::schedule::{Failure, Results, Tally, reason, stopped_later_note, why_one_worker};
+use crate::schedule::{
+    Failure, Results, Tally, reason, said_by_failing, stopped_later_note, why_one_worker,
+};
 use crate::select::Selection;
 use answers::{NoAnswer, Sum, Taken};
 use doubts::Doubts;
@@ -71,6 +74,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use steady::Steady;
 use tokio_util::sync::CancellationToken;
+use unsure::{Found as FoundUnsure, Unsure};
 
 /// Everything that is known before the first test runs.
 pub struct Context<'a> {
@@ -277,14 +281,32 @@ async fn audit<'a, P: Listen>(
     }
     // After the files that are tried last, which need the time more.
     let mut doubts = Doubts::default();
-    let rounds: Vec<_> = [Some(round), last].into_iter().flatten().collect();
+    let mut rounds: Vec<_> = [Some(round), last].into_iter().flatten().collect();
     for round in &rounds {
         checked &= round.look_again(lane, &mut doubts).await?;
+    }
+    let mut unsure = FoundUnsure::default();
+    for round in &rounds {
+        round.look_at_kills(lane, &mut doubts, &mut unsure).await?;
+    }
+    if !unsure.again.is_empty() {
+        let unusable = seen.unusable().into_iter().chain(unsure.tests.clone());
+        let known = Known::new(&seen.runs, &unusable.collect());
+        let others = Round::new(work, known, tally);
+        let reached = others.known.reached();
+        let tasks = unsure.again.intersection(&reached).map(|&id| Task::new(id));
+        checked &= others.test_all(lane, tasks.collect()).await?;
+        for &id in unsure.again.difference(&reached) {
+            let reason = reason::UNRELIABLE;
+            set(id, Outcome::NotMeasured { reason });
+        }
+        rounds.push(others);
     }
     // This can take the longest, and only looks for more than is known already.
     let known = Known::new(&seen.runs, &seen.unusable());
     let whole = Round::after(rounds, known);
-    let mut left = whole.try_whole_files(lane, &doubts.unsteady).await?;
+    unsure.tests.extend(doubts.unsteady.keys().cloned());
+    let mut left = whole.try_whole_files(lane, &unsure.tests).await?;
     checked &= !left.is_late;
     tally.lock().unwrap().settle_all();
     for &id in &seen.no_answer {
@@ -297,12 +319,7 @@ async fn audit<'a, P: Listen>(
             set(id, Outcome::NotMeasured { reason });
         }
     }
-    for &id in &written {
-        let outcome = tally.lock().unwrap().get(id).cloned();
-        if let Some(reason) = outcome.and_then(|outcome| doubts.about(id, &outcome)) {
-            set(id, Outcome::NotMeasured { reason });
-        }
-    }
+    whole.name_those_without_answer(&doubts, &written);
     notes.extend(doubts.note());
     let has_left = !left.notes(&ctx.project.root).is_empty();
     // Those that PHPUnit stopped have a note of their own.
@@ -312,6 +329,7 @@ async fn audit<'a, P: Listen>(
     }
     notes.extend(std::mem::take(&mut seen.stopped));
     let mut notes_of_file = left.notes(&ctx.project.root);
+    notes_of_file.extend(said_by_failing(&seen.why_broken));
     notes_of_file.extend(stopped_later_note(&work.stops.lock().unwrap()));
     let cut_short = seen.is_cut_short() && unreached.difference(&reached).next().is_some();
     Ok(finish(Results {
@@ -319,7 +337,7 @@ async fn audit<'a, P: Listen>(
         files_used: seen.files_used,
         files_left_out: selection.total().saturating_sub(seen.files_used),
         other_files_not_tried: seen.files_not_tried,
-        no_test_loads_file: !seen.loaded && seen.knows_all(),
+        no_test_loads_file: !seen.loaded && seen.knows_all() && seen.why_broken.is_empty(),
         still_running: seen.still_running,
         unreliable_tests: seen.unreliable.into_iter().collect(),
         failing_tests: seen.broken.into_iter().collect(),
@@ -396,6 +414,7 @@ struct Round<'a, P> {
     unreliable: Mutex<BTreeSet<String>>,
     /// The tests of each run that PHPUnit has accepted, for the mutants that have survived.
     survived: Mutex<BTreeMap<u32, Vec<Tests>>>,
+    unsure: Unsure,
 }
 
 impl<'a, P: Listen> Round<'a, P> {
@@ -409,6 +428,7 @@ impl<'a, P: Listen> Round<'a, P> {
             kills: Mutex::default(),
             unreliable: Mutex::default(),
             survived: Mutex::default(),
+            unsure: Unsure::default(),
         }
     }
 
@@ -424,6 +444,7 @@ impl<'a, P: Listen> Round<'a, P> {
             for (id, ran) in round.survived.into_inner().unwrap() {
                 survived.entry(id).or_default().extend(ran);
             }
+            all.unsure.add(round.unsure);
         }
         all
     }
@@ -440,6 +461,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
                 Ok(Tested::Killed { outcome, by }) => {
                     self.set(task.id, outcome);
+                    self.unsure.is_caught(task.id, &by);
                     self.keep_time_for(lane, &by);
                     self.kills.lock().unwrap().push((by, task));
                 }
@@ -463,7 +485,11 @@ impl<'a, P: Listen> Round<'a, P> {
     /// The outcome of one that is tested again, with nothing that ran before trusted.
     async fn last_try(&self, lane: &mut Lane<'a>, task: &Task) -> Result<Outcome, Failure> {
         Ok(match self.test(lane, task, true).await {
-            Ok(Tested::Outcome(outcome) | Tested::Killed { outcome, .. }) => outcome,
+            Ok(Tested::Outcome(outcome)) => outcome,
+            Ok(Tested::Killed { outcome, by }) => {
+                self.unsure.is_caught(task.id, &by);
+                outcome
+            }
             Ok(Tested::Unsure(reason)) => Outcome::NotMeasured { reason },
             Err(Halt::Memory) => Outcome::NotRun {
                 reason: reason::NO_MEMORY,
@@ -529,6 +555,8 @@ impl<'a, P: Listen> Round<'a, P> {
         let mut in_doubt = false;
         // Tests that fail alone without the mutant too.
         let mut dependent: BTreeSet<String> = BTreeSet::new();
+        // Tests that something went wrong in with the mutant.
+        let mut failed: BTreeSet<String> = BTreeSet::new();
         // One with the tests in `left` that has a defect.
         let mut had: Option<Box<Run>> = None;
         while let Some(tests) = left.take() {
@@ -563,6 +591,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 Said::Nothing => return Ok(Some(Tested::Unsure(reason::NO_JOB))),
             };
             let suspects = self.known.suspects(&tests, &defect);
+            failed.extend(self.known.names_of(&suspects));
             let mut found = Some((defect.clone(), run.reached));
             if suspects != tests {
                 let alone = match self.run(lane, task, &suspects).await? {
@@ -582,6 +611,7 @@ impl<'a, P: Listen> Round<'a, P> {
             if let Some((found, reached)) = found {
                 match self.without(lane, &suspects, fresh).await? {
                     Without::Pass(_) if !reached => {
+                        self.unsure.has_failed(task.id, failed);
                         return Ok(Some(Tested::Unsure(reason::OTHER_CAUSE)));
                     }
                     Without::Pass(_) => {
@@ -606,6 +636,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 Together::Clean(_) => {
                     // They failed with it before, and nothing explains that.
                     sum.why_not.get_or_insert(reason::FAILED_ONCE);
+                    self.unsure.has_failed(task.id, failed);
                     return Ok(None);
                 }
                 Together::Open(reason) => {
@@ -637,6 +668,8 @@ impl<'a, P: Listen> Round<'a, P> {
             unreliable.extend(failing.into_iter().cloned());
         } else if !sum.open.is_empty() {
             sum.no_answer.get_or_insert(NoAnswer::DoesLess);
+            let open = sum.open.iter().flat_map(|&n| self.known.names_in(n));
+            self.unsure.does_less(task.id, open.collect());
         }
         Ok(None)
     }
@@ -716,8 +749,23 @@ impl<'a, P: Listen> Round<'a, P> {
         Ok(match ran.stopped_by {
             Some(signal) => Without::Stopped(signal),
             None if ran.end.is_clean() => Without::Pass(self.learn(tests, &ran)),
-            None => Without::Fail,
+            None => {
+                let shown = Arc::new(Shown::of(&ran.end));
+                (self.steady.lock().unwrap()).add_failed(&self.known, tests, &shown);
+                let failed = ran.end.tests.iter().filter(|test| !test.passed);
+                let names = failed.map(|test| test.method.as_ref().unwrap_or(&test.id).clone());
+                self.unsure.fails_now(names.collect());
+                Without::Fail
+            }
         })
+    }
+
+    /// Whether tests that passed without a mutant do so now. Keeps the names of those that do not.
+    fn passes_still(&self, without: &Without) -> bool {
+        if matches!(without, Without::Fail) {
+            self.unsure.failed_since();
+        }
+        matches!(without, Without::Pass(_))
     }
 
     /// Compares a run without a mutant with the ones before.
@@ -752,7 +800,7 @@ impl<'a, P: Listen> Round<'a, P> {
         for tests in joined(kills.iter().map(|(tests, _)| tests)) {
             for tests in self.known.split(tests, &|tests| lane.fits(tests)) {
                 all_pass &= match self.run_without(lane, &tests).await {
-                    Ok(without) => matches!(without, Without::Pass(_)),
+                    Ok(without) => self.passes_still(&without),
                     Err(Halt::Failed(failure)) => return Err(failure),
                     Err(Halt::Memory | Halt::Deadline) => false,
                 };
@@ -767,7 +815,7 @@ impl<'a, P: Listen> Round<'a, P> {
             let passes = match results.get(&by) {
                 Some(passes) => *passes,
                 None => match self.run_without(lane, &by).await {
-                    Ok(without) => matches!(without, Without::Pass(_)),
+                    Ok(without) => self.passes_still(&without),
                     Err(Halt::Memory) => false,
                     Err(Halt::Failed(failure)) => return Err(failure),
                     Err(Halt::Deadline) => {

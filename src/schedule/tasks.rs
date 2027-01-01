@@ -8,6 +8,7 @@ use super::trial::Trial;
 use super::{Board, Failure, reason};
 use crate::listen::Listen;
 use crate::mutant::Outcome;
+use std::collections::BTreeSet;
 
 /// A mutant that has to be tested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,7 +54,7 @@ pub async fn test_all<P: Listen>(
 }
 
 /// The outcome of a mutant for which there was no memory or no time.
-fn not_run(halt: Halt) -> Result<Tested, Failure> {
+pub fn not_run(halt: Halt) -> Result<Tested, Failure> {
     let reason = match halt {
         Halt::Memory => reason::NO_MEMORY,
         Halt::Deadline => reason::TIME_UP,
@@ -62,6 +63,7 @@ fn not_run(halt: Halt) -> Result<Tested, Failure> {
     Ok(Tested {
         outcome: Outcome::NotRun { reason },
         noticed: None,
+        silent: BTreeSet::new(),
     })
 }
 

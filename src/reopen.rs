@@ -282,6 +282,12 @@ impl Count {
         score_of((self.caught + self.timed_out) as u64, self.missed() as u64)
     }
 
+    /// When all possible weak spots are missed.
+    pub fn lowest_score(&self) -> Option<u8> {
+        let caught = self.caught + self.timed_out;
+        score_of(caught as u64, self.open() as u64)
+    }
+
     pub fn add(&mut self, other: &Count) {
         self.caught += other.caught;
         self.timed_out += other.timed_out;

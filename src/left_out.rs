@@ -76,14 +76,27 @@ pub(crate) fn why(reach: Reach, tests: &Named) -> String {
 }
 
 /// What stands beside a score, so that it never looks finished while there are any of these.
-pub(crate) fn beside_score(possible: usize) -> Option<String> {
+/// `score`, and `lowest` for when all of them are missed as well.
+pub(crate) fn beside_score(
+    possible: usize,
+    score: Option<u8>,
+    lowest: Option<u8>,
+) -> Option<String> {
     let (spots, are, do_, them) = match possible {
         0 => return None,
         1 => ("possible weak spot", "is", "does", "it"),
         _ => ("possible weak spots", "are", "do", "them"),
     };
+    // Changes that nothing notices any more leave the score, so it goes up when a test breaks.
+    let lower = match (score, lowest) {
+        (Some(score), Some(lowest)) if lowest < score => format!(
+            ", so a test that breaks can make it higher: with {them} as missed it is {lowest}, not \
+             {score}"
+        ),
+        _ => String::new(),
+    };
     Some(format!(
-        "Not finished: {possible} {spots} {are} open and {do_} not count in the score. No test that \
+        "Not finished: {possible} {spots} {are} open and {do_} not count in the score{lower}. No test that \
          works notices {them}, and a test that Chaos left out could. Repair the tests that were \
          left out, and then check {them} with verify."
     ))

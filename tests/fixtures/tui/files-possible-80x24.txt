@@ -1,7 +1,7 @@
 
    乱 chaos  ›  shop                             1 of 1 file audited · 2h ago
 
-   ? 100  Your tests notice 34 of 34 small mistakes in this project
+   ? 100  Your tests notice 34 of 34, or of 36 with the possible ones
           34 caught    0 missed    0 not run    2 possible weak spots
 
    ▌  NEXT  src/Cart/Coupon.php

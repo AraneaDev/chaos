@@ -101,6 +101,7 @@ fn possible_weak_spots_show_on_every_screen() {
         for wanted in ["is not finished: 2 possible weak spots open", "2 possible"] {
             assert!(text.contains(wanted), "no {wanted:?} in {text}");
         }
+        assert!(text.contains(", or of 36 with the possible ones"), "{text}");
         assert!(!text.contains("catch every mistake"), "{text}");
         same_as_saved("files-possible", &state, size);
         let mut state = with_possible();

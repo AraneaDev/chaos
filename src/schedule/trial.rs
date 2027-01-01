@@ -6,7 +6,7 @@ use super::signals::{Judge, MOST_RERUNS, Verdict};
 use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::session::{JobResult, TestResult, Unfinished};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 /// A test that has passed alone with nothing active.
@@ -146,6 +146,19 @@ impl Trial {
 
     pub fn is_while_loading(&self) -> bool {
         self.while_loading
+    }
+
+    /// The tests that reached the mutant in the first run.
+    pub fn reaching(&self) -> impl Iterator<Item = &str> {
+        let reaching = self.tests.iter().filter(|test| test.reached);
+        reaching.map(|test| &*test.test.id)
+    }
+
+    /// Those of them that did not pass with it.
+    pub fn silent(&self) -> BTreeSet<String> {
+        let all = self.tests.iter().zip(&self.passed);
+        let silent = all.filter(|(test, passed)| test.reached && !**passed);
+        silent.map(|(test, _)| test.test.id.clone()).collect()
     }
 
     /// How long the slowest of its tests took with nothing active.

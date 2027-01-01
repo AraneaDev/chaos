@@ -718,7 +718,7 @@ async fn test_that_fails_ever_after_by_something_outside_the_project_kills_nothi
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert!(audit.all_are("not measured"), "{:#?}", audit.words());
+    assert!(audit.all_are("possible"), "{:#?}", audit.words());
 }
 
 #[tokio::test]
@@ -736,8 +736,8 @@ async fn files_that_fail_to_load_ever_after_kill_nothing() {
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert_eq!(word(audit.of("1 > 2", "True")), "not measured");
-    assert_eq!(word(audit.of("5 + 6", "5 - 6")), "not measured");
+    assert_eq!(word(audit.of("1 > 2", "True")), "possible");
+    assert_eq!(word(audit.of("5 + 6", "5 - 6")), "possible");
 }
 
 #[tokio::test]
@@ -827,7 +827,7 @@ async fn mutants_with_their_own_session_share_the_other_starts() {
 }
 
 #[tokio::test]
-async fn mutant_that_its_own_jobs_do_not_reach_again_is_not_measured() {
+async fn mutant_that_its_own_jobs_do_not_reach_again_is_a_possible_weak_spot() {
     let sample = Sample::with(
         TWO_CHECKED,
         &format!(
@@ -838,7 +838,7 @@ async fn mutant_that_its_own_jobs_do_not_reach_again_is_not_measured() {
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert_eq!(word(audit.of("a + b", "a - b")), "not measured");
+    assert_eq!(word(audit.of("a + b", "a - b")), "possible");
     assert_eq!(word(audit.of("a > 100", "a >= 100")), "not reached");
 }
 
@@ -855,8 +855,8 @@ async fn test_that_only_calls_the_code_does_not_vouch_for_one_that_no_longer_doe
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert_eq!(word(audit.of("a + b", "a - b")), "not measured");
-    assert_eq!(word(audit.of("a + b", "None")), "not measured");
+    assert_eq!(word(audit.of("a + b", "a - b")), "possible");
+    assert_eq!(word(audit.of("a + b", "None")), "possible");
 }
 
 #[tokio::test]
@@ -1461,6 +1461,60 @@ async fn signal_to_pytest_during_a_job_is_not_the_end_of_it() {
     }
 }
 
+/// It fails from its fourth run on. What it noticed before that proves nothing, and the tests after
+/// it never had their turn with those changes.
+#[tokio::test]
+async fn a_test_that_starts_to_fail_hides_no_weak_spot_and_no_kill() {
+    let sample = Sample::with(
+        TWO_CHECKED,
+        &format!(
+            "{OUTSIDE}from price import large, total\n\n\
+             def test_now():\n    total(1, 2), large(500)\n    \
+             runs = OUTSIDE / 'runs'\n    runs.open('a').write('.')\n    \
+             assert runs.stat().st_size < 4\n\n\
+             def test_total():\n    assert total(1, 2) == 3\n\n\
+             def test_large():\n    large(500)\n"
+        ),
+    );
+    let audit = sample.audit("price.py").await;
+    assert_eq!(
+        audit.of("a + b", "a - b"),
+        &killed(&names(&["test_total"])[0])
+    );
+    let large = audit.of("a > 100", "a >= 100");
+    let Outcome::Possible { reach, tests } = large else {
+        panic!("{large:?}");
+    };
+    assert_eq!((*reach, &tests.names), (Reach::Also, &names(&["test_now"])));
+}
+
+/// Beside the others `test_need` works, and then the whole file runs with each change. What another
+/// test does there every second time, or from some moment on, is not the work of a change.
+#[tokio::test]
+async fn a_test_that_is_unsteady_beside_the_others_catches_nothing() {
+    for fails in ["runs.stat().st_size % 2", "True"] {
+        let sample = Sample::with(
+            TWO_CHECKED,
+            &format!(
+                "{OUTSIDE}from price import large, total\n\nseen = []\n\n\
+                 def test_total():\n    seen.append(1)\n    assert total(1, 2) == 3\n\n\
+                 def test_need():\n    assert seen\n    large(500)\n\n\
+                 def test_now():\n    runs = OUTSIDE / 'runs'\n    \
+                 if seen and (runs.exists() or large(100)):\n        \
+                 runs.open('a').write('.')\n        assert not ({fails})\n"
+            ),
+        );
+        let audit = sample.audit("price.py").await;
+        assert_eq!(audit.results().unreliable_tests, names(&["test_need"]));
+        let now = killed(&names(&["test_now"])[0]);
+        for outcome in audit.results().outcomes.values() {
+            assert_ne!(*outcome, now, "{fails}");
+        }
+        let large = audit.of("a > 100", "a >= 100");
+        assert_eq!(word(large), "possible", "{fails} {large:?}");
+    }
+}
+
 // --- The first run --------------------------------------------------------------------
 
 fn names(tests: &[&str]) -> Vec<String> {
@@ -1725,14 +1779,52 @@ async fn a_project_with_an_empty_test_file_reports_not_reached() {
 }
 
 #[tokio::test]
-async fn after_a_fallback_files_that_cannot_be_loaded_are_skipped() {
+async fn after_a_fallback_files_that_cannot_be_loaded_are_left_out() {
     let sample = Sample::copy_of("untested");
     sample.write("tests/test_broken.py", "import does_not_exist\n");
     let audit = sample.audit("price.py").await;
     let results = audit.results();
-    assert!(results.no_test_loads_file);
-    assert_eq!((results.files_used, results.other_files_not_tried), (1, 1));
-    assert!(audit.all_are("not reached"));
+    // It could have been the one that does.
+    assert!(!results.no_test_loads_file);
+    assert_eq!(results.failing_tests, ["tests/test_broken.py"]);
+    assert_eq!((results.files_used, results.other_files_not_tried), (1, 0));
+    assert!(audit.all_are("possible"));
+}
+
+/// Each such file is named with the reason, and what no other test gets to can be a weak spot.
+#[tokio::test]
+async fn a_test_file_that_cannot_be_loaded_is_left_out() {
+    for (broken, why) in [
+        (
+            "import price, does_not_exist\n",
+            "No module named 'does_not_exist'",
+        ),
+        ("import price\ndef test_(:\n", "SyntaxError"),
+        ("import price, os\nos._exit(3)\n", "pytest ended before"),
+    ] {
+        let sample = Sample::with(
+            TWO_CHECKED,
+            "from price import total\n\ndef test_total():\n    assert total(1, 2) == 3\n",
+        );
+        sample.write("tests/test_broken.py", broken);
+        sample.write(
+            "tests/test_more.py",
+            "import price\n\ndef test_more():\n    pass\n",
+        );
+        let audit = sample.audit("price.py").await;
+        let results = audit.results();
+        assert_eq!(results.failing_tests, ["tests/test_broken.py"], "{why}");
+        let notes = results.notes_of_file.join("\n");
+        assert!(notes.contains("tests/test_broken.py ("), "{notes}");
+        assert!(notes.contains(why), "{notes}");
+        assert_eq!(word(audit.of("a + b", "a - b")), "killed", "{why}");
+        let large = audit.of("a > 100", "a >= 100");
+        let Outcome::Possible { reach, tests } = large else {
+            panic!("{large:?}");
+        };
+        let broken = vec!["tests/test_broken.py".to_string()];
+        assert_eq!((*reach, &tests.names), (Reach::Maybe, &broken));
+    }
 }
 
 #[tokio::test]
@@ -1885,7 +1977,7 @@ async fn a_test_that_fails_in_a_later_ring_is_left_out_too() {
     assert_eq!(*failing, ["tests/test_service.py::test_run"]);
     sample.write("tests/test_service.py", "import service, does_not_exist\n");
     let audit = sample.audit("extra.py").await;
-    assert!(matches!(audit.failure(), Failure::CannotCollect { .. }));
+    assert_eq!(audit.results().failing_tests, ["tests/test_service.py"]);
 }
 
 const TWO: &str = "def total(a, b):\n    return a + b\n\ndef half(a):\n    return a / 2\n";
@@ -1965,7 +2057,7 @@ async fn other_test_file_that_reaches_a_constant_gets_its_own_session() {
 }
 
 #[tokio::test]
-async fn broken_other_test_files_change_nothing() {
+async fn broken_other_test_files_hide_nothing() {
     let sample = Sample::with(TWO, TOTAL);
     sample.write("tests/a/conftest.py", "raise RuntimeError('broken')\n");
     sample.write("tests/a/test_conftest.py", "def test_c():\n    pass\n");
@@ -1984,11 +2076,19 @@ async fn broken_other_test_files_change_nothing() {
     // Files before and after the one that helps are broken. It stops once nothing is left to
     // reach, so the last one has not been tried either.
     assert!(audit.all_are("killed"), "{:#?}", audit.words());
-    assert_eq!(audit.results().other_files_not_tried, 5);
+    assert_eq!(audit.results().other_files_not_tried, 3);
+    let broken = ["tests/a/test_conftest.py", "tests/test_imports.py"];
+    assert_eq!(audit.results().failing_tests, broken);
     fs::remove_file(sample.repo.join("tests/test_hidden.py")).unwrap();
     let audit = audit_rest(&sample, PLENTY).await;
-    assert_eq!(audit.of("a / 2", "a * 2"), &Outcome::NotReached);
-    assert_eq!(audit.results().other_files_not_tried, 5);
+    let Outcome::Possible { reach, tests } = audit.of("a / 2", "a * 2") else {
+        panic!("{:#?}", audit.words());
+    };
+    assert_eq!(
+        (*reach, &tests.names[..]),
+        (Reach::Maybe, &broken.map(String::from)[..])
+    );
+    assert_eq!(audit.results().other_files_not_tried, 3);
     assert!(!audit.results().partial);
 }
 
@@ -2921,7 +3021,7 @@ async fn test_that_fails_alone_costs_only_its_own_kills() {
     );
     let audit = sample.audit("price.py").await;
     assert_eq!(word(audit.of("a + b", "a - b")), "killed");
-    assert_eq!(word(audit.of("a > 100", "a >= 100")), "not measured");
+    assert_eq!(word(audit.of("a > 100", "a >= 100")), "possible");
     assert_eq!(audit.results().confirm_jobs, 3);
 }
 

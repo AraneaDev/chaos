@@ -2,8 +2,9 @@
 //! for the mutants that nothing has reached. Nothing that goes wrong here is an error.
 
 use super::confirm::confirm;
-use super::first_run::{Alone, Measured, Seen, plain_job, reaching, run_alone};
-use super::lane::{Env, Halt, Lane, Open};
+use super::first_run::{Alone, Measured, Seen, leave_out_broken, plain_job, reaching, run_alone};
+use super::flaky::{Used, settle_flaky};
+use super::lane::{Env, Halt, Lane, Open, why_broken};
 use super::mutants::{Tested, in_own_session, in_shared_session};
 use super::trial::{Ended, Trial};
 use super::{Board, Failure, reason};
@@ -64,7 +65,12 @@ pub async fn try_rest<P: Listen>(
         }
         // Half of the time, so that one file that hangs leaves some for the others.
         match lane.open(&group, env.left() / 2, true).await {
-            Ok(Open::Ready { skipped }) => rest.files_not_tried += skipped.len(),
+            Ok(Open::Ready { skipped }) => {
+                // Nothing says that these would have something to do with the audited file, so
+                // those that only work without the switches are no reason to stop.
+                let by_chaos = leave_out_broken(env, lane, seen, skipped).await?;
+                rest.files_not_tried += by_chaos.len();
+            }
             Err(Halt::Failed(failure)) => return Err(failure),
             opened @ (Ok(Open::Broken { .. } | Open::Stopped(_) | Open::TimedOut)
             | Err(Halt::Deadline | Halt::Memory)) => {
@@ -76,6 +82,13 @@ pub async fn try_rest<P: Listen>(
                             rest.files_stopped = Some(reason::others_stopped(signal));
                         }
                         Err(_) => rest.files_stopped = Some(reason::OTHERS_NO_MEMORY),
+                        Ok(Open::Broken { text, places, .. }) => {
+                            let why = why_broken(&text, places.first().map(String::as_str));
+                            let file = vec![(group[0].clone(), why)];
+                            let by_chaos = leave_out_broken(env, lane, seen, file).await?;
+                            rest.files_not_tried += by_chaos.len();
+                            continue;
+                        }
                         Ok(_) => {}
                     }
                     rest.files_not_tried += 1;
@@ -90,6 +103,7 @@ pub async fn try_rest<P: Listen>(
         for file in lane.skipped_files() {
             seen.skips.add_other_group(file.clone());
         }
+        let (mut group_tests, mut group_loading) = (Vec::new(), BTreeSet::new());
         for file in lane.files().to_vec() {
             if rest.unreached.is_empty() || env.left().is_zero() {
                 rest.files_cut_short |= !rest.unreached.is_empty();
@@ -144,7 +158,9 @@ pub async fn try_rest<P: Listen>(
                     in_shared_session(lane, id, &mut trial).await
                 };
                 let Tested {
-                    outcome, noticed, ..
+                    outcome,
+                    noticed,
+                    silent,
                 } = match tested {
                     Ok(tested) => tested,
                     Err(Halt::Failed(failure)) => return Err(failure),
@@ -155,6 +171,7 @@ pub async fn try_rest<P: Listen>(
                         Tested {
                             outcome,
                             noticed: None,
+                            silent: BTreeSet::new(),
                         }
                     }
                     Err(Halt::Memory) => Tested {
@@ -162,6 +179,7 @@ pub async fn try_rest<P: Listen>(
                             reason: reason::NO_MEMORY,
                         },
                         noticed: None,
+                        silent: BTreeSet::new(),
                     },
                 };
                 rest.unreached.remove(&id);
@@ -171,10 +189,23 @@ pub async fn try_rest<P: Listen>(
                 } else {
                     survived.remove(&id);
                 }
-                board.take(id, Tested { outcome, noticed });
+                let tested = Tested {
+                    outcome,
+                    noticed,
+                    silent,
+                };
+                board.take(id, tested);
             }
+            group_tests.extend(tried.tests);
+            group_loading.extend(tried.loading);
         }
         rest.out_of_time |= !confirm(env, lane, board).await?;
+        let used = Used {
+            tests: &group_tests,
+            loading: &group_loading,
+            lost: seen.lost,
+        };
+        rest.out_of_time |= !settle_flaky(env, lane, board, &used).await?;
     }
     Ok(rest)
 }

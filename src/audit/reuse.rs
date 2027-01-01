@@ -93,8 +93,15 @@ pub(crate) const FROM_RUN: &str = "From run ";
 
 /// What the runs that results were read from said about the tests, marked as theirs: a test file
 /// that is broken or left out is still named when no test ran this time. Notes that this audit
-/// has itself are left out, and so are those that are already marked.
-pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Vec<String>) {
+/// has itself are left out, and so are those that are already marked. Each test that was left out is
+/// named once, and not at all when this audit `has_run` the tests and so tells itself which fail now.
+pub(super) fn repeat_notes<'a>(
+    runs: &'a [SavedRun],
+    carriers: &[RunId],
+    notes: &mut Vec<String>,
+    has_run: bool,
+) {
+    let mut named: BTreeSet<&'a String> = BTreeSet::new();
     for run in runs.iter().filter(|run| carriers.contains(&run.id)) {
         let id = &run.id;
         let mut theirs: Vec<String> = Vec::new();
@@ -102,6 +109,11 @@ pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Ve
             // The one about skipped tests is made again, from the outcomes that are used.
             let is_of_skipped = |skipped: &SkippedTests| skipped.note == *note;
             if notes.contains(note) || run.skipped.as_ref().is_some_and(is_of_skipped) {
+                continue;
+            }
+            let text = note.strip_prefix(FROM_RUN);
+            let text = text.and_then(|rest| Some(rest.split_once(": ")?.1));
+            if has_run && crate::report::is_of_left_out(text.unwrap_or(note)) {
                 continue;
             }
             if note.starts_with(FROM_RUN) {
@@ -123,12 +135,17 @@ pub(super) fn repeat_notes(runs: &[SavedRun], carriers: &[RunId], notes: &mut Ve
                 "From run {id}: No time for the other test files: {test} was still running."
             ));
         }
-        if !run.unreliable_tests.is_empty() {
-            let tests = crate::report::unreliable(&run.unreliable_tests);
+        let mut new = |tests: &'a [String]| -> Vec<String> {
+            let new = tests.iter().filter(|test| !has_run && named.insert(test));
+            new.cloned().collect()
+        };
+        let (unreliable, failing) = (new(&run.unreliable_tests), new(&run.failing_tests));
+        if !unreliable.is_empty() {
+            let tests = crate::report::unreliable(&unreliable);
             theirs.push(format!("From run {id}: {tests}"));
         }
-        if !run.failing_tests.is_empty() {
-            let tests = crate::report::failing(&run.failing_tests);
+        if !failing.is_empty() {
+            let tests = crate::report::failing(&failing);
             theirs.push(format!("From run {id}: {tests}"));
         }
         if run.test_files_not_tried > 0 {

@@ -67,8 +67,10 @@ impl<'a, P: Listen> Round<'a, P> {
                 } else if starved {
                     not_measured(reason::BUSY)
                 } else if !checked.confirms(&by) {
+                    (self.odd.lock().unwrap()).is_not_confirmed(task.id, &by);
                     not_measured(reason::NOT_CONFIRMED)
                 } else {
+                    (self.odd.lock().unwrap()).is_caught(task.id, &tests, &by);
                     killed(&by)
                 }
             }

@@ -12,6 +12,7 @@
 mod above;
 mod alone;
 mod first_run;
+mod flaky;
 mod lane;
 mod plan;
 
@@ -30,9 +31,10 @@ use crate::typescript::instrument::Instrumented;
 use crate::typescript::runner::Runner;
 use crate::typescript::session::{FirstRun, JobEnd, Plan, State, TestId};
 use first_run::{Seen, first_run};
+use flaky::Odd;
 use lane::{Job, Lane, Where};
 use plan::{By, Checked, Known, Said, Selection, can_be_load, limit};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -238,15 +240,21 @@ async fn audit<'a, P: Listen>(
         tally,
         checks: Mutex::default(),
         kills: Mutex::default(),
+        odd: Mutex::default(),
     };
     // Those with a session of their own come last, because each closes the one that is open.
     tasks.sort_by_key(|task| task.plan.from_start);
-    let checked = round.test_all(lane, tasks).await?;
+    let tested: BTreeSet<u32> = tasks.iter().map(|task| task.id).collect();
+    let mut checked = round.test_all(lane, tasks).await?;
+    let (settled, odd) = round.settle_odd(lane, &tested).await?;
+    checked &= settled;
+    let mut unreliable = seen.unreliable.clone();
+    unreliable.extend(odd);
     let usable = seen.first.tests.iter().filter(|t| t.state == State::Passed);
     Ok(finish(Results {
         tests_used: usable.count(),
         files_used: seen.first.files.len(),
-        unreliable_tests: seen.unreliable.clone(),
+        unreliable_tests: unreliable,
         failing_tests: seen.failing.clone(),
         skips: skips(&seen.first),
         no_test_loads_file: !seen.loaded && !seen.is_incomplete,
@@ -300,6 +308,7 @@ struct Round<'a, P> {
     checks: Mutex<HashMap<Selection, Checked>>,
     /// How many mutants each test file has noticed.
     kills: Mutex<BTreeMap<(String, PathBuf), usize>>,
+    odd: Mutex<Odd>,
 }
 
 /// What came of a mutant.
@@ -331,6 +340,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
                 Ok(Tested::Killed { by, tests }) => {
                     self.set(task.id, killed(&by));
+                    (self.odd.lock().unwrap()).is_caught(task.id, &tests, &by);
                     noticed.entry(tests).or_default().push(task);
                 }
                 Ok(Tested::Unsure) | Err(Halt::Memory) => again.push(task),
@@ -444,7 +454,10 @@ impl<'a, P: Listen> Round<'a, P> {
                 Said::Passed { reached: false } => not_measured(reason::NOT_REACHED_AGAIN),
                 Said::OtherCause => not_measured(reason::OTHER_CAUSE),
                 Said::Nothing => Tested::Unsure,
-                Said::Noticed(by) if !checked.confirms(&by) => not_measured(reason::NOT_CONFIRMED),
+                Said::Noticed(by) if !checked.confirms(&by) => {
+                    self.odd.lock().unwrap().is_not_confirmed(task.id, &by);
+                    not_measured(reason::NOT_CONFIRMED)
+                }
                 Said::Noticed(by) if self.can_be_load(&by, &ran.end) => Tested::Unsure,
                 Said::Noticed(by) => {
                     self.count_kill(&by);
@@ -521,6 +534,7 @@ impl<'a, P: Listen> Round<'a, P> {
         place: Where,
     ) -> Result<Checked, Halt> {
         let ran = lane.run(off(self.work, tests, place)).await?;
+        self.odd.lock().unwrap().ran_off(tests, &ran.end);
         let mut checked = Checked::of(&ran.end, ran.took);
         checked.stopped_by = ran.stopped_by;
         Ok(checked)

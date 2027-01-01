@@ -154,6 +154,10 @@ impl Checked {
         }
     }
 
+    pub fn has_passed(&self, test: &TestId) -> bool {
+        self.passed.contains(test)
+    }
+
     /// How long the same tests may take with a mutant.
     pub fn limit(&self) -> Duration {
         limit(self.took)

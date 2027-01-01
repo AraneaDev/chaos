@@ -1,7 +1,8 @@
 //! Runs the tests with nothing active: which of them can be used, and which mutants does
 //! each of them reach.
 
-use super::lane::{Env, Halt, Lane, Open};
+use super::flaky::Used;
+use super::lane::{Env, Halt, Lane, Open, why_broken};
 use super::signals::sent_by_machines;
 use super::trial::{self, Candidate, Ended, KnownTest};
 use super::{Failure, reason};
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// A test that passes alone with nothing active, and what it reaches then.
+#[derive(Clone)]
 pub struct Measured {
     pub test: KnownTest,
     pub reached: Vec<u32>,
@@ -59,14 +61,23 @@ pub struct Seen {
     /// A test of a later ring that was running when its time was up.
     pub still_running: Option<String>,
     pub files_used: usize,
-    /// Files that pytest cannot load, after a fallback.
+    /// Files that pytest cannot load.
     pub files_skipped: usize,
+    /// Why, with the name of each.
+    pub why_broken: Vec<String>,
     /// Tests whose process, or pytest, was stopped by a signal twice, and which one.
     stopped: BTreeMap<String, Signal>,
     all_rings_ran: bool,
 }
 
 impl Seen {
+    /// A test file that cannot be loaded. Nobody knows what its tests would notice.
+    fn cannot_load(&mut self, name: String, why: &str) {
+        self.left_out.add(&name, [], true);
+        self.why_broken.push(format!("{name} ({why})"));
+        self.failing.push(name);
+    }
+
     /// Takes what a result says about the file and not about a test.
     pub fn note(&mut self, result: &JobResult, token: &str) {
         self.lost |= result.lost_process;
@@ -80,6 +91,15 @@ impl Seen {
                     self.other_copy.get_or_insert_with(|| file.path.clone());
                 }
             }
+        }
+    }
+
+    /// What `flaky.rs` goes by.
+    pub fn used(&self) -> Used<'_> {
+        Used {
+            tests: &self.tests,
+            loading: &self.loading,
+            lost: self.lost,
         }
     }
 
@@ -233,7 +253,7 @@ pub async fn first_run(
             return Ok(seen);
         }
         let files = [lane.files(), ring].concat();
-        let open = lane.open(&files, left(), selection.fallback).await;
+        let open = lane.open(&files, left(), true).await;
         let skipped = match or_at_limit(open, Open::TimedOut)? {
             Open::Ready { skipped } => skipped,
             Open::Broken {
@@ -246,7 +266,18 @@ pub async fn first_run(
                 } else {
                     places
                 };
-                return Err(blame_loading(env, lane, &files, names, text, signal).await);
+                let failure = blame_loading(env, lane, &files, names, text, signal).await;
+                let Failure::CannotCollect { text } = &failure else {
+                    return Err(failure);
+                };
+                // Another ring can have tests that work.
+                for name in names_of(env, ring) {
+                    let why = why_broken(text, Some(&name));
+                    seen.cannot_load(name, &why);
+                }
+                seen.failure.get_or_insert(failure);
+                seen.files_skipped += ring.len();
+                continue;
             }
             Open::Stopped(signal) => return Err(Failure::Stopped { signal, test: None }),
             // A later ring that takes too long is one there was no time for.
@@ -259,11 +290,10 @@ pub async fn first_run(
                 });
             }
         };
-        if !skipped.is_empty() {
-            let names = load_unchanged(env, lane, &skipped).await?;
-            if !names.is_empty() {
-                return Err(Failure::BrokenByChaos { names });
-            }
+        let count = skipped.len();
+        let names = leave_out_broken(env, lane, &mut seen, skipped).await?;
+        if !names.is_empty() {
+            return Err(Failure::BrokenByChaos { names });
         }
 
         for file in lane.skipped_files() {
@@ -273,8 +303,8 @@ pub async fn first_run(
         if !complete {
             return Ok(seen);
         }
-        seen.files_used += ring.len() - skipped.len();
-        seen.files_skipped += skipped.len();
+        seen.files_used += ring.len() - count;
+        seen.files_skipped += count;
     }
     seen.all_rings_ran = true;
     Ok(seen)
@@ -451,6 +481,32 @@ async fn blame_loading(
         Err(Halt::Memory) => Failure::NotEnoughMemory { running: None },
         Err(Halt::Failed(failure)) => failure,
     }
+}
+
+/// Leaves test files out that cannot be loaded, also not with the audited file as it was. What is in
+/// them nobody knows, so a change that nothing reaches is a possible weak spot. Gives the names of
+/// those that can be loaded that way.
+pub async fn leave_out_broken(
+    env: &Env<'_>,
+    lane: &mut Lane<'_>,
+    seen: &mut Seen,
+    skipped: Vec<(PathBuf, String)>,
+) -> Result<Vec<String>, Failure> {
+    if skipped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let files: Vec<PathBuf> = skipped.iter().map(|(file, _)| file.clone()).collect();
+    let loaded = load_unchanged(env, lane, &files).await?;
+    for (name, (_, why)) in names_of(env, &files).into_iter().zip(skipped) {
+        if loaded.contains(&name) || seen.failing.contains(&name) {
+            continue;
+        }
+        seen.failure.get_or_insert_with(|| Failure::CannotCollect {
+            text: format!("{name}: {why}"),
+        });
+        seen.cannot_load(name, &why);
+    }
+    Ok(loaded)
 }
 
 /// Those of `files` that pytest can load when the audited file is as it was.

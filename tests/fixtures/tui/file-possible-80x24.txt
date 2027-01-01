@@ -1,7 +1,7 @@
 
    乱 chaos  ›  shop  ›  src/Cart/Coupon.php                   audited 2h ago
 
-   ? 100  The tests of this file notice 34 of 34 small mistakes
+   ? 100  The tests of this file notice 34 of 34, or of 36 with the possible…
           34 caught    0 missed    0 not run    2 possible weak spots
 
       WHAT THE TESTS MAY MISS

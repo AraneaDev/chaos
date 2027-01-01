@@ -763,6 +763,8 @@ async fn audit_located(
         saved.insert(change.number, SavedResult::Ignored { reason });
     }
     let of_rust = results.as_ref().and_then(|r| r.of_rust.as_ref());
+    let has_possible = |saved: &SavedResult| matches!(saved, SavedResult::Possible { .. });
+    let has_possible = saved.values().any(has_possible);
     let run = NewRun {
         strings: settings.strings,
         mutations_off: settings.mutations_off,
@@ -772,6 +774,10 @@ async fn audit_located(
             || report.test_files_not_tried > 0
             || report.still_running.is_some()
             || !report.unreliable_tests.is_empty()
+            // What makes a test fail can be outside of the project, where no fingerprint sees that
+            // it is repaired. After that the test can notice what was missed without it.
+            || !report.failing_tests.is_empty()
+            || has_possible
             || results.as_ref().is_some_and(|r| r.config_above_unused)
             || of_rust.is_some_and(|of| of.do_doc_tests_fail),
         notes: report.notes.clone(),
@@ -1008,7 +1014,7 @@ impl Job<'_> {
             let skipped =
                 SkippedTests::told(skipped_in(&earlier_runs, &earlier, &carried.outcomes), true);
             notes.extend(skipped.iter().map(|skipped| skipped.note.clone()));
-            repeat_notes(&earlier_runs, &carriers, notes);
+            repeat_notes(&earlier_runs, &carriers, notes, false);
             // With no test run, what those runs found out about the tests is all there is.
             let results = Results {
                 no_test_loads_file: no_test_loads_in(&earlier_runs, &carriers),
@@ -1083,7 +1089,7 @@ impl Job<'_> {
                 notes.extend(notes_of_file.iter().cloned());
                 results.outcomes.extend(carried.outcomes);
                 let before = notes.len();
-                repeat_notes(&earlier_runs, &carriers, notes);
+                repeat_notes(&earlier_runs, &carriers, notes, true);
                 notes_of_file.extend_from_slice(&notes[before..]);
                 // Saved with the results only when nothing changed while the tests ran.
                 let not_seen = (results.of_rust.as_mut()).and_then(|of| of.not_seen.take());
@@ -1761,7 +1767,7 @@ mod tests {
             run("cccccc", &["Not used."], 0, 0),
         ];
         let mut notes = vec!["Copied a.".to_string()];
-        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes);
+        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes, false);
         assert_eq!(
             notes,
             [
@@ -1776,7 +1782,7 @@ mod tests {
         );
         // Said once, also when more results come from the same run.
         let before = notes.clone();
-        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes);
+        repeat_notes(&runs, &["bbbbbb".parse().unwrap()], &mut notes, false);
         assert_eq!(notes, before);
         // Only when each run that results come from found it.
         let (b, c) = ("bbbbbb".parse().unwrap(), "cccccc".parse().unwrap());

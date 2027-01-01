@@ -4,8 +4,9 @@ use super::Work;
 use super::lane::Lane;
 use crate::left_out::LeftOutTests;
 use crate::process::Signal;
+use crate::report::OF_A_HOOK;
 use crate::schedule::bounds::Halt;
-use crate::schedule::{Failure, stopped_note};
+use crate::schedule::{Failure, said_by_failing, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
     Failure as Problem, FileId, FirstRun, JobEnd, SessionError, State, TestFile, TestFiles, TestId,
@@ -159,15 +160,30 @@ async fn judge(
         let names: Vec<String> = (failed.names().into_iter())
             .filter(|name| !unreliable.contains(name))
             .collect();
-        if !names.is_empty() {
+        // An error that nothing caught is of no test.
+        let (errors, tests): (Vec<String>, Vec<String>) =
+            (names.into_iter()).partition(|name| failed.unhandled.contains(name));
+        if !errors.is_empty() {
             notes.push(format!(
                 "These fail without any change to the code, so their results are not used: {}.",
-                listed(&failed.described(&names))
+                listed(&failed.described(&errors))
             ));
         }
-        // An error that nothing caught is of no test.
-        failing = names;
-        failing.retain(|name| !failed.unhandled.contains(name));
+        // The report names them all, and not why they fail.
+        let described = failed.described(&tests);
+        if described != tests {
+            notes.extend(said_by_failing(&described));
+        }
+        let of_hook = |file: &PathBuf| has_passed_in(&first, file);
+        let hooks = failed.files.iter().filter(|file| of_hook(file));
+        let hooks: HashSet<String> = hooks.map(|file| file.display().to_string()).collect();
+        let tests = tests.into_iter();
+        failing = tests
+            .map(|name| match hooks.contains(&name) {
+                true => name + OF_A_HOOK,
+                false => name,
+            })
+            .collect();
         needy = fail_without_these(lane, &mut first, end).await?;
         unreliable.extend(needy.iter().map(ToString::to_string));
         if !needy.is_empty() && !first.tests.iter().any(|test| test.state == State::Passed) {
@@ -272,7 +288,15 @@ fn left_out(first: &FirstRun, needy: &[TestId], loaded: bool) -> LeftOutTests {
         }
     }
     let of_errors = first.errors.iter().filter_map(|error| error.file.as_ref());
-    for file in of_errors.chain(first.lost.iter().map(|id| &id.file)) {
+    for file in of_errors {
+        let name = file.display().to_string();
+        let name = match has_passed_in(first, file) {
+            true => name + OF_A_HOOK,
+            false => name,
+        };
+        left_out.add(&name, loading(None, file), true);
+    }
+    for file in first.lost.iter().map(|id| &id.file) {
         left_out.add(&file.display().to_string(), loading(None, file), true);
     }
     // One of the files that failed may be the one that uses it.
@@ -281,6 +305,12 @@ fn left_out(first: &FirstRun, needy: &[TestId], loaded: bool) -> LeftOutTests {
         left_out.add(&file.display().to_string(), [], true);
     }
     left_out
+}
+
+/// When a test in a file works, what fails outside of a test is a hook, and its tests can judge.
+fn has_passed_in(first: &FirstRun, file: &Path) -> bool {
+    let passed = (first.tests.iter()).filter(|test| test.state == State::Passed);
+    passed.map(|test| &test.id.file).any(|of| of == file)
 }
 
 /// Whether a test file failed before it could load the audited file, while another one works and

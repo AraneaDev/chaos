@@ -151,6 +151,17 @@ async fn a_doc_test_that_fails_without_a_change() {
 }
 
 #[tokio::test]
+async fn a_doc_test_judges_when_every_other_test_fails() {
+    let code = shown("```\nassert_eq!(a::add(5, 2), 7);\n```", ADD) + &shown("", TIMES);
+    let fails = "    #[test] fn fails() { times(1, 2); assert_eq!(add(1, 2), 4); }";
+    let mut world = World::with(&code, fails).await;
+    let audit = world.audit(&[MINUS, DIVIDED]).await;
+    audit.is_killed_by(MINUS, "src/lib.rs - add (line 1)");
+    audit.is_possible(DIVIDED, Reach::Only, &["tests::fails"]);
+    assert_eq!(audit.results.failing_tests, ["tests::fails"]);
+}
+
+#[tokio::test]
 async fn what_a_doc_test_that_does_not_build_would_reach_nobody_knows() {
     let code = shown("```\na::nothing();\n```", ADD) + TIMES;
     let mut world = World::with(&code, QUIET).await;
@@ -294,7 +305,7 @@ async fn doc_tests_that_have_to_panic() {
         audit.is_killed_by(small, "src/lib.rs - checked (line 1)");
         audit.is_killed_by(other, "src/lib.rs - checked (line 4)");
         // Not the end of a panic, and no pass either.
-        audit.is_not_measured(MINUS, "no result");
+        audit.is_possible(MINUS, Reach::Also, &["src/lib.rs - checked (line 7)"]);
         assert!(world.notes.is_empty(), "{:?}", world.notes);
     }
 }
@@ -311,7 +322,7 @@ async fn a_doc_test_with_a_constant() {
     let mut world = World::with(&code, QUIET).await;
     let audit = world.audit(&[MINUS, DIVIDED]).await;
     audit.is_killed_by(DIVIDED, "src/lib.rs - add (line 1)");
-    audit.is_not_measured(MINUS, "in a constant");
+    audit.is_possible(MINUS, Reach::Also, &["a doc test"]);
     assert!(world.notes.is_empty(), "{:?}", world.notes);
 }
 
@@ -342,7 +353,7 @@ async fn a_doc_test_that_fails_once_proves_nothing() {
         ```";
     let mut world = World::with(&shown(example, ADD), QUIET).await;
     let audit = world.audit(&[MINUS]).await;
-    audit.is_not_measured(MINUS, "once");
+    audit.is_possible(MINUS, Reach::Also, &["src/lib.rs - add (line 1)"]);
 }
 
 /// A function in a constant runs while the doc test compiles, and Chaos takes that `const` away.
@@ -355,7 +366,7 @@ async fn what_only_compiles_can_notice_a_change_in_a_const_function() {
     ] {
         let mut world = World::with(&code(example), QUIET).await;
         let audit = world.audit(&[MINUS, DIVIDED]).await;
-        audit.is_not_measured(MINUS, "in a constant");
+        audit.is_possible(MINUS, Reach::Also, &["a doc test"]);
         assert_eq!(audit.of(DIVIDED), &Outcome::NotReached);
         assert!(world.notes.is_empty(), "{:?}", world.notes);
     }
@@ -504,9 +515,8 @@ async fn a_program_that_does_not_list_its_doc_tests() {
         world.repo.write("repo/.cargo/config.toml", &config);
         world.repo.write("repo/Cargo.toml", &of_2024());
         let audit = world.audit(&[MINUS, DIVIDED]).await;
-        for change in [MINUS, DIVIDED] {
-            audit.is_not_measured(change, "the doc tests could not be built");
-        }
+        audit.is_possible(MINUS, Reach::Also, &["a doc test"]);
+        audit.is_possible(DIVIDED, Reach::Maybe, &["a doc test"]);
         assert!(audit.results.partial);
         assert_eq!(world.notes.len(), 1, "{:?}", world.notes);
         let why = "because Chaos could not build them:\nThe program with the doc tests in it does \

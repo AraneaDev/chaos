@@ -30,14 +30,9 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-pub(super) const SEES_SWITCHES: &str =
-    "a doc test can notice it, and does not work with the changes of Chaos in the file";
-pub(super) const IN_A_CONSTANT: &str = "a doc test can use its function in a constant";
 pub(super) const NOT_KNOWN: &str = "there was no time to find out whether a doc test can notice it";
-pub(super) const ONE_NAME: &str =
-    "a doc test can notice it that has the same name as another one, and only one of them works";
-pub(super) const NOT_BUILT: &str =
-    "the doc tests could not be built, and one of them can notice it";
+/// For those that have no name, or of which nobody knows which one it is.
+const A_DOC_TEST: &str = "a doc test";
 
 /// What the report needs of them.
 #[derive(Debug, Default)]
@@ -159,10 +154,13 @@ pub async fn try_doc_tests<P: Listen>(
         }
         Err(error) => {
             if does_run_without(work).await? {
-                not_measured(tally, &open, NOT_BUILT);
+                can_notice(tally, &open, [A_DOC_TEST]);
                 done.without(&format!("Chaos could not build them:\n{error}"));
             } else {
                 done.do_some_fail = true;
+                let mut left_out = LeftOutTests::default();
+                left_out.add(A_DOC_TEST, [], true);
+                tally.lock().unwrap().leave_out(&left_out);
                 done.notes.push(format!(
                     "The doc tests of this package cannot be built, also without a change:\n{error}"
                 ));
@@ -276,26 +274,24 @@ pub async fn try_doc_tests<P: Listen>(
     }
     let ids = open.intersection(&reached).copied().collect();
     let (round, left, _) = judge(work, &seen, &own, &mut lanes, ids, false).await?;
+    let doubt_note = round.doubt_note();
     say_less(work, &seen, &round);
 
     left_out.extend(&round.unreliable_tests());
+    left_out.extend(own.lock().unwrap().left_out());
     tally.lock().unwrap().leave_out(&left_out);
-    let doubt_note = round.doubt_note();
     let mut late = 0;
     for (id, outcome) in own.lock().unwrap().take_raw() {
         late += usize::from(join(&mut tally.lock().unwrap(), id, outcome));
     }
     if sees_constants {
         let inside = open.intersection(&made.in_constants).copied().collect();
-        not_measured(tally, &inside, IN_A_CONSTANT);
+        can_notice(tally, &inside, [A_DOC_TEST]);
     }
     // What such a one would have reached nobody knows.
-    if made.not_ready.iter().any(|test| sees.contains(test)) {
-        not_measured(tally, &open, SEES_SWITCHES);
-    }
-    if made.not_ready.iter().any(|test| mixed.contains(test)) {
-        not_measured(tally, &open, ONE_NAME);
-    }
+    let unknown = made.not_ready.iter();
+    let unknown = unknown.filter(|test| sees.contains(test) || mixed.contains(test));
+    can_notice(tally, &open, unknown.map(|(_, name)| &**name));
     // As when they cannot be built with the changes.
     done.is_partial |= !sees.is_empty() || !mixed.is_empty();
 
@@ -384,6 +380,27 @@ impl DocTestsRun {
         self.is_partial = true;
         self.notes
             .push(format!("The doc tests have not run, because {why}"));
+    }
+}
+
+/// These doc tests can notice each of `ids`, and cannot be asked. So what would have survived or
+/// was not reached is a possible weak spot.
+fn can_notice<'t, P: Listen>(
+    tally: &Mutex<Tally<P>>,
+    ids: &BTreeSet<u32>,
+    tests: impl IntoIterator<Item = &'t str>,
+) {
+    let tests: BTreeSet<String> = tests.into_iter().map(str::to_string).collect();
+    if tests.is_empty() {
+        return;
+    }
+    let mut tally = tally.lock().unwrap();
+    for &id in ids {
+        match tally.get(id) {
+            Some(Outcome::Survived { .. }) => tally.no_answer(id, &tests, true),
+            Some(Outcome::NotReached) => tally.may_be_reached_by(id, &tests),
+            _ => {}
+        }
     }
 }
 

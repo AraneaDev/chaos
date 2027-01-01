@@ -79,17 +79,9 @@ const USUAL_PEAK: u64 = 64 * 1024 * 1024;
 const NOT_ALL_RAN: &str =
     "there was no time to run every test, and one of the others can notice it";
 
-/// The reasons that only this module gives. Time, memory or another try can change each of them:
-/// also what is said about a constant or a name, when there was no time to look at the original file.
+/// The reasons that only this module gives. Time, memory or another try can change each of them.
 #[cfg(test)]
-pub(crate) const OF_THIS_RUN: [&str; 6] = [
-    NOT_ALL_RAN,
-    doc_tests::SEES_SWITCHES,
-    doc_tests::IN_A_CONSTANT,
-    doc_tests::NOT_BUILT,
-    doc_tests::NOT_KNOWN,
-    doc_tests::ONE_NAME,
-];
+pub(crate) const OF_THIS_RUN: [&str; 2] = [NOT_ALL_RAN, doc_tests::NOT_KNOWN];
 
 /// Everything that is known before the build.
 pub struct Context<'a> {
@@ -391,7 +383,8 @@ async fn audit<'a, P: Listen>(
     let count = worker_count(&before, USUAL_PEAK, ctx.settings);
     let mut lanes: Vec<Lane> = (0..count).map(|number| Lane::new(work, number)).collect();
     let tests = list(work, &lanes[0]).await?;
-    let seen = first_run(work, &mut lanes, tests, notes).await?;
+    let mut seen = first_run(work, &mut lanes, tests, notes).await?;
+    let failure = seen.failure.take();
     rust.first_run = began.elapsed();
     rust.tests_run = seen.known.len() + seen.left_out.len();
 
@@ -420,6 +413,11 @@ async fn audit<'a, P: Listen>(
     let ids: Vec<u32> = open.intersection(&reached).copied().collect();
     let has_statics = built.instrumented.has_statics;
     let there = look_for_doc_tests(work, &built.instrumented).await?;
+    if there == doc_tests::Known::None
+        && let Some(failure) = failure
+    {
+        return Err(failure);
+    }
     let (round, left, why) = judge(work, &seen, tally, &mut lanes, ids, has_statics).await?;
     if let Some(why) = why {
         one_lane = Some(why);
@@ -427,8 +425,14 @@ async fn audit<'a, P: Listen>(
     }
     let later = round.unreliable_tests();
     tally.lock().unwrap().leave_out(&later);
+    let doubt_note = round.doubt_note();
     say_less(work, &seen, &round);
     let doc_tests = try_doc_tests(work, &built.instrumented, tally, fitting, there).await?;
+    if doc_tests.used == 0
+        && let Some(failure) = failure
+    {
+        return Err(failure);
+    }
     tally.lock().unwrap().settle_all();
     rust.changes = began.elapsed();
     rust.doc_tests = doc_tests.run;
@@ -443,7 +447,7 @@ async fn audit<'a, P: Listen>(
     let is_late = left.is_late || doc_tests.is_late || is_cut_short;
     notes.extend(doc_tests.notes);
     notes_of_file.extend(doc_tests.notes_of_file);
-    notes_of_file.extend(round.doubt_note());
+    notes_of_file.extend(doubt_note);
     if !has_statics {
         notes_of_file.extend(kept_elsewhere(work, round.with_neighbours()).await?);
     }
@@ -548,34 +552,47 @@ async fn kept_elsewhere(work: &Work<'_>, survivors: usize) -> Result<Option<Stri
 }
 
 /// Takes back what the tests cannot prove: a survivor, or a change that no test seems to reach.
+/// When that is because of a test, the change is a possible weak spot, with the names of these tests.
 fn say_less<P: Listen>(work: &Work<'_>, seen: &Seen, round: &Judge<'_, P>) {
     let lost = work.lost.lock().unwrap().clone();
-    let unsteady = round.unsteady.lock().unwrap().clone();
-    let unreliable = round.unreliable.lock().unwrap().clone();
-    let reaches = |tests: &BTreeSet<usize>, id: u32| {
-        let mut known = tests.iter().filter_map(|test| seen.known.get(test));
-        known.any(|known| known.reached.contains(&id))
-    };
+    let odd = round.odd_tests();
     for id in work.to_test() {
         let (outcome, is_open) = {
             let tally = round.tally.lock().unwrap();
             (tally.get(id).cloned(), tally.is_reached_by_left_out(id))
         };
-        let has_survived = matches!(outcome, Some(Outcome::Survived { .. }));
-        if !has_survived && outcome != Some(Outcome::NotReached) {
+        let why = match outcome {
+            Some(Outcome::NotMeasured { reason }) if reason::is_of_a_test(reason) => Some(reason),
+            Some(Outcome::Survived { .. } | Outcome::NotReached) => None,
+            _ => continue,
+        };
+        if why.is_none() && lost.contains(&id) {
+            let reason = reason::LOST_PROCESS;
+            round.set(id, Outcome::NotMeasured { reason });
             continue;
         }
-        let reason = if lost.contains(&id) {
-            reason::LOST_PROCESS
-        } else if has_survived && reaches(&unsteady, id) {
-            reason::UNSTEADY
-        } else if has_survived && (reaches(&unreliable, id) || is_open) {
-            reason::ALSO_UNRELIABLE
-        } else if has_survived && !seen.not_run.is_empty() {
-            NOT_ALL_RAN
-        } else {
-            continue;
+        let has_survived = matches!(outcome, Some(Outcome::Survived { .. }));
+        let reaching: BTreeSet<usize> = seen.reaching(id).into_iter().collect();
+        let mut tests: BTreeSet<usize> = odd.get(&id).cloned().unwrap_or_default();
+        let has_others = match why {
+            Some(reason::UNRELIABLE) => false,
+            Some(reason::ALSO_UNRELIABLE) => true,
+            Some(_) if tests.is_empty() => {
+                tests.extend(&reaching);
+                false
+            }
+            _ => !reaching.is_subset(&tests),
         };
-        round.set(id, Outcome::NotMeasured { reason });
+        if !tests.is_empty() {
+            let names = seen.names(tests.into_iter()).into_iter().collect();
+            let mut tally = round.tally.lock().unwrap();
+            tally.no_answer(id, &names, has_others);
+        } else if has_survived && is_open {
+            let reason = reason::ALSO_UNRELIABLE;
+            round.set(id, Outcome::NotMeasured { reason });
+        } else if has_survived && !seen.not_run.is_empty() {
+            let reason = NOT_ALL_RAN;
+            round.set(id, Outcome::NotMeasured { reason });
+        }
     }
 }

@@ -16,6 +16,8 @@ pub struct Steady {
     first: BTreeMap<Tests, Arc<Shown>>,
     /// Those of which there was one more.
     repeated: BTreeSet<Tests>,
+    /// Runs in which a test failed, when none of the same tests had passed before.
+    failed: BTreeMap<Tests, Arc<Shown>>,
     /// Tests that did something else in one run than in another, with what they reached themselves
     /// in these.
     unsteady: BTreeMap<Key, BTreeSet<u32>>,
@@ -42,6 +44,9 @@ impl Steady {
     pub fn add(&mut self, known: &Known, tests: &Tests, shown: &Arc<Shown>) {
         let tests = known.same(tests);
         let Some(first) = self.first.get(&tests).cloned() else {
+            if let Some(failed) = self.failed.remove(&tests) {
+                self.compare_failed(known, &tests, [shown, &failed]);
+            }
             self.first.insert(tests, Arc::clone(shown));
             return;
         };
@@ -50,6 +55,26 @@ impl Steady {
             self.compare(known, &tests, key, [&first, shown]);
         }
         self.repeated.insert(tests);
+    }
+
+    /// Takes in a run of `tests` without a mutant in which something failed. That can have kept the
+    /// tests after it from running, so it tells only about those that failed.
+    pub fn add_failed(&mut self, known: &Known, tests: &Tests, shown: &Arc<Shown>) {
+        let tests = known.same(tests);
+        match self.first.get(&tests).cloned() {
+            Some(first) => self.compare_failed(known, &tests, [&first, shown]),
+            None => {
+                self.failed.insert(tests, Arc::clone(shown));
+            }
+        }
+    }
+
+    fn compare_failed(&mut self, known: &Known, tests: &Tests, runs: [&Arc<Shown>; 2]) {
+        let failed = runs[1].tests.iter();
+        let failed = failed.filter(|(_, all)| all.iter().any(|did| did.failed));
+        for (key, _) in failed {
+            self.compare(known, tests, key, runs);
+        }
     }
 
     fn compare(&mut self, known: &Known, tests: &Tests, key: &Key, runs: [&Arc<Shown>; 2]) {
@@ -125,19 +150,19 @@ impl Steady {
         other.map(|(number, _)| *number).collect()
     }
 
-    /// The names of the tests that do not do the same in every run, and the mutants that they can
-    /// notice. Nobody has looked at the number of assertions of those that can notice none in `open`.
-    pub fn unsteady(
-        &self,
-        known: &Known,
-        open: &BTreeSet<u32>,
-    ) -> (BTreeSet<String>, BTreeSet<u32>) {
-        let (mut found, mut mutants) = (BTreeSet::new(), BTreeSet::new());
+    /// The names of the tests that do not do the same in every run, each with the mutants that it
+    /// can notice. Nobody has looked at the number of assertions of those that can notice none in `open`.
+    pub fn unsteady(&self, known: &Known, open: &BTreeSet<u32>) -> BTreeMap<String, BTreeSet<u32>> {
+        let mut found: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut add = |key: &Key, mutants: &BTreeSet<u32>| {
+            for name in names(key, self.first.values()) {
+                found.entry(name).or_default().extend(mutants);
+            }
+        };
         for (key, own) in &self.unsteady {
-            found.extend(names(key, self.first.values()));
-            mutants.extend(own);
+            add(key, own);
             if let Some(number) = known.number(key) {
-                mutants.extend(known.noticed_by(number));
+                add(key, &known.noticed_by(number));
             }
         }
         for (&number, all) in &self.other_number {
@@ -148,12 +173,10 @@ impl Steady {
             let is_new = self.is_new(number);
             let mut tests = all.iter().enumerate();
             if tests.any(|(at, is_other)| *is_other && !is_new.is_some_and(|all| all[at])) {
-                let key = known.key(number);
-                found.extend(names(key, self.first.values()));
-                mutants.extend(known.noticed_by(number));
+                add(known.key(number), &known.noticed_by(number));
             }
         }
-        (found, mutants)
+        found
     }
 }
 
@@ -205,11 +228,7 @@ mod tests {
             steady.add(&known, tests, &shown);
         }
         let doubt = steady.in_doubt(&known, &OPEN.into()).len();
-        let names = steady
-            .unsteady(&known, &OPEN.into())
-            .0
-            .into_iter()
-            .collect();
+        let names = steady.unsteady(&known, &OPEN.into()).into_keys().collect();
         (names, doubt, steady, known)
     }
 
@@ -227,9 +246,9 @@ mod tests {
         for same in [&all, &named] {
             let (names, _, steady, known) = look(&tests, &[(same, &skips)]);
             assert_eq!(names, ["B::two"]);
-            let mutants = steady.unsteady(&known, &OPEN.into()).1;
+            let unsteady = steady.unsteady(&known, &OPEN.into());
             assert_eq!(
-                mutants,
+                unsteady["B::two"],
                 BTreeSet::from([2, 9]),
                 "9 is reached while loading"
             );
@@ -268,7 +287,7 @@ mod tests {
                 assert!(steady.is_repeated(&known, &all));
                 if in_doubt == 1 {
                     steady.set_is_new(1, vec![true]);
-                    assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
+                    assert!(steady.unsteady(&known, &OPEN.into()).is_empty());
                     assert!(steady.in_doubt(&known, &OPEN.into()).is_empty());
                 }
             }
@@ -285,7 +304,8 @@ mod tests {
         let all = Tests::all_in(&FILES.map(Into::into));
         let (names, _, steady, known) = look(&waits, &[(&all, &tests)]);
         assert_eq!(names, ["B::two"]);
-        assert_eq!(steady.unsteady(&known, &OPEN.into()).1, BTreeSet::from([2]));
+        let unsteady = steady.unsteady(&known, &OPEN.into());
+        assert_eq!(unsteady["B::two"], BTreeSet::from([2]));
 
         let run = Usable {
             files: all.files.clone(),
@@ -297,6 +317,6 @@ mod tests {
         let mut steady = Steady::new(&known);
         let shown = Arc::new(Shown::of(&end(tests.to_vec(), &[])));
         steady.add(&known, &all, &shown);
-        assert!(steady.unsteady(&known, &OPEN.into()).0.is_empty());
+        assert!(steady.unsteady(&known, &OPEN.into()).is_empty());
     }
 }

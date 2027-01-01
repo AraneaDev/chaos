@@ -391,7 +391,7 @@ pub fn weakest_first(rows: &mut [Row]) {
         (
             row.is_bare,
             row.score().is_none() && count.possible == 0,
-            row.score(),
+            row.whole().and(count.lowest_score()),
             Reverse(count.missed()),
             Reverse(count.possible),
             row.name.as_str().to_string(),

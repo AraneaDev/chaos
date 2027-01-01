@@ -649,7 +649,7 @@ async fn a_failure_that_does_not_come_back_is_no_answer() {
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
     let first = results.outcomes.values().next().unwrap();
-    not_measured(first, "failed once");
+    is_possible(first, Reach::Also, "Tests\\ATest::testB");
 }
 
 #[tokio::test]
@@ -835,7 +835,7 @@ async fn a_test_that_does_less_when_fewer_run_has_not_answered() {
 
 /// What `BTest` needs is in another file, so its whole file does not help.
 #[tokio::test]
-async fn a_mutant_is_not_measured_when_a_test_does_less_in_every_run() {
+async fn a_mutant_is_a_possible_weak_spot_when_a_test_does_less_in_every_run() {
     let state =
         "<?php\nnamespace Tests;\nfinal class State { public static bool $ready = false; }\n";
     let first = class(
@@ -862,7 +862,8 @@ async fn a_mutant_is_not_measured_when_a_test_does_less_in_every_run() {
         ];
         let mut world = World::new(&files).await.on(&[NET]);
         let results = world.audit().await;
-        not_measured(world.outcome(&results, NET, PLUS), "when fewer tests run");
+        let net = world.outcome(&results, NET, PLUS);
+        is_possible(net, Reach::Also, "Tests\\BTest::testNet");
         assert_eq!(results.unreliable_tests, [] as [&str; 0]);
     }
 }
@@ -1076,8 +1077,6 @@ const IS_LESS: &str = "
         return filesize('OUTSIDE/clean') === 1;
     }";
 
-const UNSTEADY: &str = "does not do the same in every run";
-
 fn unsteady_note(name: &str) -> String {
     format!("1 test does not do the same in every run without a change: Tests\\ATest::{name}")
 }
@@ -1132,11 +1131,16 @@ async fn what_a_test_does_less_in_the_first_run_only_is_no_answer() {
         let clean = fs::read(world.base().join("clean")).unwrap().len();
         worlds.push((why, name, results, world.notes, clean));
     }
-    let expected = ways.map(|(why, _, _)| (why, "?".to_string()));
+    let expected = ways.map(|(why, _, _)| (why, "P".to_string()));
     assert_eq!(letters, expected);
     for (why, name, results, notes, clean) in worlds {
         for outcome in results.outcomes.values() {
-            not_measured(outcome, UNSTEADY);
+            // The last one has another test that gets to them.
+            let reach = match name {
+                "testC" => Reach::Also,
+                _ => Reach::Only,
+            };
+            is_possible(outcome, reach, &format!("Tests\\ATest::{name}"));
         }
         assert_eq!(notes, [unsteady_note(name)], "{why}");
         assert_eq!(results.unreliable_tests, [] as [&str; 0], "{why}");
@@ -1159,7 +1163,8 @@ async fn a_number_of_assertions_that_is_less_now_and_then_is_not_new_each_time()
     }";
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
-    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Only, "Tests\\ATest::testB");
     assert_eq!(world.notes, [unsteady_note("testB")]);
 }
 
@@ -1174,7 +1179,8 @@ async fn a_test_that_reaches_a_mutant_in_the_first_run_only_does_not_do_the_same
     }";
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
-    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Also, "Tests\\ATest::testC");
     assert_eq!(world.notes, [unsteady_note("testC")]);
 }
 
@@ -1191,7 +1197,8 @@ async fn a_test_that_waited_for_a_skipped_one_in_the_first_run_can_still_notice_
     public function testB(): void { self::assertSame(2, Price::net(3)); }";
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
-    not_measured(world.outcome(&results, NET, PLUS), UNSTEADY);
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Also, "Tests\\ATest::testB");
 }
 
 #[tokio::test]
@@ -1277,7 +1284,7 @@ async fn another_number_of_assertions_each_time_with_the_mutant_is_not_the_same_
     }";
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
-    assert_eq!(world.letters(&results, NET), "?", "{results:#?}");
+    assert_eq!(world.letters(&results, NET), "P", "{results:#?}");
 }
 
 /// The process ends in the last look, so nothing tells whether the test always skips itself.
@@ -1292,7 +1299,8 @@ async fn a_skip_that_could_not_be_looked_at_again_is_no_answer() {
     }";
     let mut world = World::with(body, &[]).await.on(&[NET]);
     let results = world.audit().await;
-    not_measured(world.outcome(&results, NET, PLUS), "skipped or incomplete");
+    let net = world.outcome(&results, NET, PLUS);
+    is_possible(net, Reach::Only, "Tests\\ATest::testB");
 }
 
 /// Another program had the lock in the first run, and has it again whenever a mutant is on.
@@ -1308,7 +1316,7 @@ async fn a_test_that_did_less_in_the_first_run_is_found_after_two_mutants() {
     let mut world = World::with(body, &[]).await.on(&[TOTAL, NET]);
     let results = world.audit().await;
     for line in [TOTAL, NET] {
-        assert_eq!(world.letters(&results, line), "?", "{results:#?}");
+        assert_eq!(world.letters(&results, line), "P", "{results:#?}");
     }
     assert_eq!(world.notes, [unsteady_note("testBoth")]);
 }
@@ -1898,23 +1906,6 @@ async fn a_test_that_fails_anyway_is_left_out() {
     assert!(!results.partial, "{:?}", world.notes);
 }
 
-/// The data of `testRows` cannot be made, so PHPUnit never comes to that test.
-#[tokio::test]
-async fn a_data_provider_that_fails_anyway_leaves_out_its_test() {
-    let body = "
-    public static function rows(): array { throw new \\Exception('no rows'); }
-    #[DataProvider('rows')]
-    public function testRows(int $a): void { self::assertSame(2, Price::net($a)); }
-    public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); }";
-    let mut world = World::with(body, &[]).await;
-    let results = world.audit().await;
-    // PHPUnit tells the error again in every run of the class, also when only the other test runs.
-    assert_eq!(world.letters(&results, TOTAL), "P");
-    assert_eq!(world.letters(&results, NET), "P");
-    let bad = &results.failing_tests;
-    assert!(bad.len() == 1 && bad[0].contains("testRows"), "{bad:?}");
-}
-
 #[tokio::test]
 async fn the_audit_stops_when_every_test_fails_anyway() {
     let body = "public function testNet(): void { self::assertSame(7, Price::net(3)); }";
@@ -2284,12 +2275,11 @@ async fn a_test_that_fails_by_another_file_is_not_named() {
     }
 }
 
-/// It fails with a change and passes when it runs again. That it did fail again with an earlier
-/// change says nothing about this one.
+/// It fails with a change and passes when it runs again. That it did fail again with one of them
+/// proves nothing either, and that one is looked at once more.
 #[tokio::test]
 async fn a_test_that_fails_now_and_then_is_asked_again_each_time() {
-    // How often the test has failed again alone, before it stops doing that.
-    for (failing, caught) in [("[1, 4]", 0), ("[1, 2, 3]", 1)] {
+    for failing in ["[1, 4]", "[1, 2, 3]"] {
         let body = "
     public function testB(): void {
         $net = Price::net(3);
@@ -2306,7 +2296,7 @@ async fn a_test_that_fails_now_and_then_is_asked_again_each_time() {
         let results = world.audit().await;
         assert!(results.outcomes.len() > 2);
         let killed = results.outcomes.values().filter(|o| letter(o) == 'K');
-        assert_eq!(killed.count(), caught, "{failing}: {results:#?}");
+        assert_eq!(killed.count(), 0, "{failing}: {results:#?}");
     }
 }
 
@@ -2551,4 +2541,146 @@ async fn nothing_of_the_compiled_code_stays_after_a_stop() {
     });
     assert_eq!(world.try_audit(&stop).await, Err(Failure::Cancelled));
     assert_eq!(world.runs().last().unwrap().1, has_opcache());
+}
+
+/// Fails in every second run, whatever is on, and reaches `net` and `unused`.
+const EVERY_SECOND: &str = "
+    public function testNow(): void {
+        Price::net(3);
+        Price::unused(4);
+        $toggle = 'OUTSIDE/toggle';
+        if (file_exists($toggle)) { unlink($toggle); self::fail('now and then'); }
+        touch($toggle);
+        self::assertTrue(true);
+    }";
+
+/// Not one of the changes that it reaches is only a number in the report.
+#[tokio::test]
+async fn a_test_that_fails_now_and_then_hides_no_weak_spot_and_catches_nothing() {
+    let sometimes = class("NowTest", EVERY_SECOND);
+    let body = "
+    public function testTotal(): void { self::assertIsInt(Price::total(1, 2)); }
+    public function testNet(): void { self::assertIsInt(Price::net(3)); }";
+    // An odd and an even number of changes, so that the runs come out at another moment.
+    for lines in [
+        &[TOTAL, NET, UNUSED][..],
+        &[NET],
+        &[UNUSED],
+        &[TOTAL, UNUSED],
+    ] {
+        let more = [("tests/NowTest.php", &*sometimes)];
+        let mut world = World::with(body, &more).await.on(lines);
+        let results = world.audit().await;
+        let of = |line| -> Vec<&Outcome> {
+            let on = world.mutants.iter().filter(|m| m.line == line);
+            on.filter_map(|m| results.outcomes.get(&m.id)).collect()
+        };
+        for outcome in of(NET) {
+            is_possible(outcome, Reach::Also, "Tests\\NowTest::testNow");
+        }
+        for outcome in of(UNUSED) {
+            is_possible(outcome, Reach::Only, "Tests\\NowTest::testNow");
+        }
+        for outcome in of(TOTAL) {
+            assert_eq!(letter(outcome), 'S', "{lines:?} {outcome:?}");
+        }
+    }
+}
+
+/// What a good test notices is caught, also when one that fails now and then came first.
+#[tokio::test]
+async fn a_good_test_catches_what_an_unsteady_one_also_failed_with() {
+    let sometimes = class("ANowTest", EVERY_SECOND);
+    let good = class(
+        "BTest",
+        "public function testNet(): void { self::assertSame(2, Price::net(3)); }",
+    );
+    let files = [
+        ("tests/ANowTest.php", &*sometimes),
+        ("tests/BTest.php", &*good),
+    ];
+    let mut world = World::new(&files).await.on(&[NET]);
+    let results = world.audit().await;
+    for outcome in results.outcomes.values() {
+        killed_by(outcome, "Tests\\BTest::testNet");
+    }
+}
+
+/// What is in such a file nobody knows, so what no other test gets to can be a weak spot.
+#[tokio::test]
+async fn a_test_file_that_ends_the_process_is_left_out_with_the_reason() {
+    let fine = class("BrokenTest", "public function testIt(): void {}");
+    let in_a_test = class(
+        "BrokenTest",
+        "public function testIt(): void { Price::unused(1); exit(3); }",
+    );
+    for (broken, why) in [
+        (fine.replace("testIt()", "testIt("), "syntax error"),
+        (format!("{fine}\nexit(3);\n"), "3"),
+        (
+            fine.replace("extends TestCase", "extends Nothing"),
+            "Nothing\" not found",
+        ),
+        (in_a_test, "testIt"),
+    ] {
+        let more = [("tests/BrokenTest.php", &*broken)];
+        let mut world = World::with(USUAL, &more).await;
+        let results = world.audit().await;
+        assert_eq!(results.failing_tests, ["tests/BrokenTest.php"], "{why}");
+        let said = results.notes_of_file.join("\n");
+        assert!(said.contains("tests/BrokenTest.php ("), "{said}");
+        assert!(said.contains(why), "{said}");
+        let reach = if why == "testIt" {
+            Reach::Only
+        } else {
+            Reach::Maybe
+        };
+        for mutant in &world.mutants {
+            let outcome = &results.outcomes[&mutant.id];
+            match mutant.line {
+                TOTAL => assert_eq!(letter(outcome), 'K', "{why} {outcome:?}"),
+                NET => assert_eq!(letter(outcome), 'S', "{why} {outcome:?}"),
+                _ => is_possible(outcome, reach, "tests/BrokenTest.php"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_a_test_file_that_runs_the_error_names_one() {
+    let broken = class("ATest", "public function testIt(: void {}");
+    let files = [
+        ("tests/ATest.php", &*broken),
+        ("tests/PriceTest.php", "<?php\nnope();\n"),
+    ];
+    let mut world = World::new(&files).await;
+    let failure = world.try_audit(&CancellationToken::new()).await;
+    let failure = failure.unwrap_err().to_string();
+    assert!(
+        failure.contains("tests/ATest.php: syntax error"),
+        "{failure}"
+    );
+}
+
+/// The other tests of its class work, so they judge, and the one to repair is named.
+#[tokio::test]
+async fn a_data_provider_that_fails_takes_only_its_own_test_along() {
+    let body = "
+    public static function data(): array { throw new \\RuntimeException('no data'); }
+    #[DataProvider('data')]
+    public function testWith(int $a): void { self::assertSame(2, Price::net($a)); }
+    public function testOther(): void { self::assertSame(3, Price::total(1, 2)); Price::net(3); }";
+    let mut world = World::with(body, &[]).await;
+    let results = world.audit().await;
+    let with = "Tests\\ATest::testWith";
+    assert_eq!(results.failing_tests, [with]);
+    assert_eq!(results.unreliable_tests, [""; 0]);
+    for mutant in &world.mutants {
+        let outcome = &results.outcomes[&mutant.id];
+        match mutant.line {
+            TOTAL => killed_by(outcome, "Tests\\ATest::testOther"),
+            NET => assert_eq!(letter(outcome), 'S', "{outcome:?}"),
+            _ => is_possible(outcome, Reach::Maybe, with),
+        }
+    }
 }

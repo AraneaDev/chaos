@@ -142,10 +142,18 @@ pub fn numbers(c: &mut Canvas, x: u16, y: u16, count: &Count, more: &[(usize, &'
 /// `before 39 of 78 after`, for the row above the bar.
 pub fn sentence(before: &'static str, count: &Count, after: &'static str) -> Vec<(Shown, Ink)> {
     let caught = count.caught + count.timed_out;
+    // The possible ones are not in the score, which goes up by that when a test breaks.
+    let after: Shown = match count.possible {
+        0 => after.into(),
+        more => shown(format!(
+            ", or of {} with the possible ones",
+            count.scored() + more
+        )),
+    };
     vec![
         (before.into(), TEXT),
         (shown(format!("{caught} of {}", count.scored())), BOLD),
-        (after.into(), TEXT),
+        (after, TEXT),
     ]
 }
 

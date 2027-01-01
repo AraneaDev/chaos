@@ -97,14 +97,16 @@ async fn ask_file<P: Listen>(
             continue;
         };
         if let Some(test) = first_failing(&with, &tests) {
-            // It counts when the same test does so again, and the whole file passes in between.
-            let plain = lane.run_plain(plain_job(tests.clone()), usual).await?;
-            let again = match all_passed(plain, &tests) {
-                Some(_) => run_with(lane, job, usual, while_loading).await?,
-                None => continue,
-            };
+            // It counts when the same test does so again, right after that, and the whole file passes
+            // once more without the change. In this order a test that fails every second time, or
+            // that fails from some moment on, notices nothing.
+            let again = run_with(lane, job, usual, while_loading).await?;
             let fails_again = again.and_then(|again| first_failing(&again, &tests));
-            if fails_again.as_ref() == Some(&test) {
+            if fails_again.as_ref() != Some(&test) {
+                continue;
+            }
+            let plain = lane.run_plain(plain_job(tests.clone()), usual).await?;
+            if all_passed(plain, &tests).is_some() {
                 board.set(id, Outcome::Killed { test });
                 told.insert(id);
             }

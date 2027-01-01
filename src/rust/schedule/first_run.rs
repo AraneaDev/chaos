@@ -61,6 +61,8 @@ pub struct Seen {
     pub known: BTreeMap<usize, Known>,
     /// With what each was seen to reach before it failed.
     pub left_out: BTreeMap<usize, (LeftOut, BTreeSet<u32>)>,
+    /// What to say when no other test works than these, so without a doc test that does.
+    pub failure: Option<Failure>,
     /// The tests that got no turn, or had no time to end.
     pub not_run: BTreeSet<usize>,
     /// The one that was still running when the time for this was up.
@@ -476,18 +478,16 @@ async fn sort_out<'a>(
     if names.is_empty() {
         return Ok(());
     }
-    // The others can still judge.
-    if !seen.known.is_empty() {
-        seen.unfinished.extend(fails.keys());
-        seen.left_out.extend(fails);
-        return Ok(());
-    }
+    // The others can still judge, and else perhaps a doc test.
+    seen.unfinished.extend(fails.keys());
+    seen.left_out.extend(fails);
     let is_in_git = work.ctx.workspace.is_in_git();
-    Err(Failure::CargoTestsFail {
+    seen.failure = seen.known.is_empty().then_some(Failure::CargoTestsFail {
         names,
         output,
         is_in_git,
-    })
+    });
+    Ok(())
 }
 
 /// Whether a test passed in a run of its whole program.

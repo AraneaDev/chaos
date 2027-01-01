@@ -125,7 +125,11 @@ pub async fn confirm<P: Listen>(
     if !together {
         for (test, (millis, mutants)) in tests {
             board.count_confirm_job();
-            note(mutants, passes_alone(lane, test, millis).await)?;
+            let checked = passes_alone(lane, test.clone(), millis).await;
+            if matches!(checked, Ok(Checked::Fails)) {
+                board.is_flaky(&test);
+            }
+            note(mutants, checked)?;
         }
     }
     Ok(in_time)

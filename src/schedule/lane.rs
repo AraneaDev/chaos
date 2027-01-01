@@ -14,7 +14,7 @@ use crate::python::session::{
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::skips::SkippedGroup;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -100,9 +100,9 @@ pub enum Start {
 
 /// How opening a session for a group of files went.
 pub enum Open {
-    /// With the files that were skipped because they cannot be loaded.
+    /// With the files that were skipped because they cannot be loaded, and what was said of each.
     Ready {
-        skipped: Vec<PathBuf>,
+        skipped: Vec<(PathBuf, String)>,
     },
     /// `places` and `signal` as in `Start`.
     Broken {
@@ -348,7 +348,8 @@ impl<'a> Lane<'a> {
     }
 
     /// Starts a session with nothing active, all attempts together within `limit`. With
-    /// `skip_broken` it tries again without the files pytest names as broken. Unless it is
+    /// `skip_broken` it tries again without the files that are broken: those that pytest names, or
+    /// those that it cannot load alone when it ends before it says anything. Unless it is
     /// `Ready`, the lane keeps the files it had.
     pub async fn open(
         &mut self,
@@ -356,7 +357,7 @@ impl<'a> Lane<'a> {
         limit: Duration,
         skip_broken: bool,
     ) -> Result<Open, Halt> {
-        let began = Instant::now();
+        let (began, limit_of_all) = (Instant::now(), limit);
         let mut kept = files.to_vec();
         let mut skipped = Vec::new();
         loop {
@@ -392,7 +393,18 @@ impl<'a> Lane<'a> {
                 let path = self.in_sandbox(file);
                 places.iter().any(|at| path.starts_with(self.file_of(at)))
             };
-            let (broken, rest): (Vec<_>, Vec<_>) = kept.into_iter().partition(is_broken);
+            let (mut broken, mut rest): (Vec<_>, Vec<_>) =
+                kept.iter().cloned().partition(is_broken);
+            if skip_broken && places.is_empty() && signal.is_none() && kept.len() > 1 {
+                let halved = match folder_of_broken_conftest(&text) {
+                    Some(folder) => {
+                        let is_below = |file: &PathBuf| self.in_sandbox(file).starts_with(folder);
+                        Some(kept.iter().cloned().partition(is_below))
+                    }
+                    None => self.halve(&kept, began + limit_of_all).await?,
+                };
+                (broken, rest) = halved.unwrap_or_default();
+            }
             // Without any file pytest would choose for itself.
             if !skip_broken || broken.is_empty() || rest.is_empty() {
                 return Ok(Open::Broken {
@@ -401,9 +413,43 @@ impl<'a> Lane<'a> {
                     signal,
                 });
             }
-            skipped.extend(broken);
+            let why = |file: PathBuf| {
+                let shown = self.in_sandbox(&file);
+                let place = places.iter().find(|at| shown.starts_with(self.file_of(at)));
+                let why = why_broken(&text, place.map(String::as_str));
+                (file, why)
+            };
+            skipped.extend(broken.into_iter().map(why));
             kept = rest;
         }
+    }
+
+    /// Those of `files` that end pytest while it loads them, and the others. Both in the order that
+    /// they have here. `None` when there is no time until `end`, and when it looks like the project
+    /// itself cannot be loaded, because the first `MOST_BROKEN` are all broken.
+    async fn halve(
+        &mut self,
+        files: &[PathBuf],
+        end: Instant,
+    ) -> Result<Option<(Vec<PathBuf>, Vec<PathBuf>)>, Halt> {
+        let (one, other) = files.split_at(files.len() / 2);
+        let mut groups = VecDeque::from([one.to_vec(), other.to_vec()]);
+        let (mut broken, mut works) = (Vec::new(), Vec::new());
+        while let Some(group) = groups.pop_front() {
+            let left = end.saturating_duration_since(Instant::now());
+            if let (Start::Ready, _) = self.start(&group, 0, left, false, &mut 1).await? {
+                works.extend(group);
+            } else if left.is_zero() || (works.is_empty() && broken.len() == MOST_BROKEN) {
+                return Ok(None);
+            } else if group.len() == 1 {
+                broken.extend(group);
+            } else {
+                let (one, other) = group.split_at(group.len() / 2);
+                groups.push_front(other.to_vec());
+                groups.push_front(one.to_vec());
+            }
+        }
+        Ok(Some((broken, works)))
     }
 
     /// Runs a job in the session with nothing active from the start, which is started again
@@ -764,6 +810,34 @@ impl<'a> Lane<'a> {
             self.env.note_left(processes);
         }
     }
+}
+
+/// When this many files are broken and no other works, the project is.
+pub const MOST_BROKEN: usize = 20;
+
+/// The folder of the `conftest.py` that pytest could not load. It names no test file then, and none
+/// below that folder works.
+fn folder_of_broken_conftest(text: &str) -> Option<&Path> {
+    let (_, rest) = text.split_once("while loading conftest '")?;
+    Path::new(rest.split_once('\'')?.0).parent()
+}
+
+/// How many characters of why a file cannot be loaded are told.
+const MOST_OF_A_REASON: usize = 200;
+
+/// The line that tells why a file cannot be loaded, of what pytest said about all of them. The part
+/// about `place` starts with a line that is only that.
+pub fn why_broken(text: &str, place: Option<&str>) -> String {
+    let all = text.lines();
+    let mut of_file = all.clone().skip_while(|line| Some(*line) != place);
+    let lines: Vec<&str> = match of_file.next() {
+        Some(_) => of_file.take_while(|line| !line.is_empty()).collect(),
+        None => all.collect(),
+    };
+    let says = lines.iter().rev().find_map(|line| line.strip_prefix("E "));
+    let first = || lines.iter().find(|line| !line.trim().is_empty()).copied();
+    let why = says.or_else(first).unwrap_or("no reason was given");
+    why.trim().chars().take(MOST_OF_A_REASON).collect()
 }
 
 /// What earlier runs say about whether `tests` pass in this order.

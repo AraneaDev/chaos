@@ -6,7 +6,7 @@ use super::reason;
 use super::trial::{Step, Trial};
 use crate::mutant::Outcome;
 use crate::python::session::Job;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Instant;
 
 /// What a mutant is killed by when pytest does not say which file could not be loaded.
@@ -16,6 +16,8 @@ const LOADING: &str = "loading the test files";
 pub struct Tested {
     pub outcome: Outcome,
     pub noticed: Option<Noticed>,
+    /// The tests that reached the mutant and did not pass with it, or gave no result.
+    pub silent: BTreeSet<String>,
 }
 
 impl Tested {
@@ -23,6 +25,7 @@ impl Tested {
         Tested {
             outcome,
             noticed: trial.decided_by().cloned().map(Noticed::By),
+            silent: trial.silent(),
         }
     }
 
@@ -30,6 +33,7 @@ impl Tested {
         Tested {
             outcome: Outcome::NotMeasured { reason },
             noticed: None,
+            silent: BTreeSet::new(),
         }
     }
 }
@@ -85,6 +89,7 @@ pub async fn in_own_session(
         return Ok(Tested {
             outcome,
             noticed: Some(Noticed::WhileLoading),
+            silent: BTreeSet::new(),
         });
     }
 

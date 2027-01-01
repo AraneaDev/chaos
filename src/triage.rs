@@ -12,7 +12,7 @@ use crate::mutant::Outcome;
 use crate::project::{Language, Locator, SetupError, allowed_folder, git, language_off};
 use crate::report::{
     PossibleWeakSpot, ProgressText, Report, Shown, Survivor, copy_is_left, failing, name,
-    next_step, score_text,
+    next_step, score_of, score_text,
 };
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
@@ -52,8 +52,8 @@ pub struct TriageRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TriageReport {
-    /// One for each file that was audited, weakest first: lowest score, then most missed, then most
-    /// possible weak spots. Those without a score come last, unless they have such spots.
+    /// One for each file that was audited, weakest first: lowest score with the possible weak spots as
+    /// missed, then most missed, then most possible weak spots. Those without a score come last, unless they have such spots.
     pub files: Vec<TriageRow>,
     /// The files that could not be audited, each reason once with its files.
     pub failed: Vec<FailedFile>,
@@ -283,6 +283,9 @@ pub struct TriageRow {
     pub run: Option<String>,
     /// Absent when nothing could be scored.
     pub score: Option<u8>,
+    /// The score when all possible weak spots are missed, for the order.
+    #[serde(skip)]
+    pub lowest_score: Option<u8>,
     /// Only there with possible weak spots: the score says nothing about those, so the work on this
     /// file is not finished, whatever the score is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +661,10 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         file: name.to_string(),
         run: report.run.clone(),
         score: report.score,
+        lowest_score: score_of(
+            (report.killed + report.timed_out) as u64,
+            (report.survived + report.not_reached + report.possible) as u64,
+        ),
         score_note: report.score_note.clone(),
         possible: (report.possible > 0).then_some(report.possible),
         worst_possible: report.possible_weak_spots.first().cloned(),
@@ -1331,13 +1338,14 @@ fn is_left_out(file: &Path, root: &Path, copy_root: &Path, settings: &Settings) 
         .any(|tests| file.starts_with(tests))
 }
 
-/// Lowest score first, then most missed. A file where no test comes scores 0, so it is among the
+/// Lowest score first, then most missed. Possible weak spots count as missed here, or a file would
+/// move down when one of its tests breaks. A file where no test comes scores 0, so it is among the
 /// first. Files without a score come last.
 fn weakest_first(rows: &mut [TriageRow]) {
     rows.sort_by_key(|row| {
         (
             row.score.is_none() && row.possible.is_none(),
-            row.score,
+            row.lowest_score,
             Reverse(row.survived + row.not_reached),
             Reverse(row.possible),
             row.file.clone(),

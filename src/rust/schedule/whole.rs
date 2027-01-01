@@ -100,8 +100,6 @@ impl<'a, P: Listen> Judge<'a, P> {
         let tests: Vec<usize> = tests.filter(|test| !done.contains(test)).collect();
         let tests = by_program(&self.seen.tests, tests);
         let (late, again) = (Mutex::new(&mut *left), Mutex::new(Vec::new()));
-        // What unsteady tests reach now, and did not before.
-        let more: Mutex<BTreeSet<u32>> = Mutex::default();
         let look = |ran: Result<Ran, Halt>, test: usize, is_last: bool| {
             let ran = match ran {
                 Ok(ran) => ran,
@@ -127,7 +125,9 @@ impl<'a, P: Listen> Judge<'a, P> {
             let before = &self.seen.known[&test].reached;
             if said != Said::Passes || ran.end.reached != *before {
                 self.unsteady.lock().unwrap().insert(test);
-                (more.lock().unwrap()).extend(ran.end.reached.difference(before));
+                let more = ran.end.reached.difference(before).copied();
+                let mut later = self.reached_later.lock().unwrap();
+                later.entry(test).or_default().extend(more);
             }
             if matches!(said, Said::Fails | Said::Hangs) {
                 self.unreliable.lock().unwrap().insert(test);
@@ -149,17 +149,6 @@ impl<'a, P: Listen> Judge<'a, P> {
         for test in alone {
             let ran = self.run(&mut lanes[0], test, None).await;
             look(ran, test, true)?;
-        }
-        // No test seemed to come here, and one does now and then.
-        for id in more.into_inner().unwrap() {
-            let is_unreached = {
-                let tally = self.tally.lock().unwrap();
-                matches!(tally.get(id), Some(Outcome::NotReached))
-            };
-            if is_unreached {
-                let reason = reason::UNSTEADY;
-                self.set(id, Outcome::NotMeasured { reason });
-            }
         }
         Ok(())
     }

@@ -36,6 +36,8 @@ pub struct Seen {
     pub left_out: LeftOutTests,
     /// What to say of the first in `broken` when there is no test that can be used.
     pub failure: Option<Failure>,
+    /// Why test files cannot be used that end the process, with the name of each.
+    pub why_broken: Vec<String>,
     /// What only tests that cannot be used have reached.
     unusably_reached: BTreeSet<u32>,
     /// What such tests have reached, also when others did too. These cannot survive, since a test
@@ -208,8 +210,26 @@ pub async fn first_run(
         if wanted.is_subset(&seen.reached()) || (number > 0 && is_late()) {
             return Ok(seen);
         }
+        let mut ring = ring.clone();
+        let mut run = run(lane, &ring, Source::Changed(None), until, notes).await?;
+        while run.has_died() && !is_late() {
+            let broken = find_broken(lane, &ring, until, notes).await?;
+            if broken.is_empty() {
+                break;
+            }
+            for broken in broken {
+                ring.retain(|other| *other != broken.file);
+                leave_out_broken(work, lane, &mut seen, &broken, until).await?;
+            }
+            if ring.is_empty() {
+                break;
+            }
+            run = self::run(lane, &ring, Source::Changed(None), until, notes).await?;
+        }
+        if ring.is_empty() {
+            continue;
+        }
         let mut files = ring.clone();
-        let mut run = run(lane, &files, Source::Changed(None), until, notes).await?;
         // The next ring can have one.
         if run.end.is_empty {
             no_test = no_test.or(Some(run.end.output.clone()));
@@ -217,7 +237,7 @@ pub async fn first_run(
         if number > 0 && run.end.end != End::TimedOut && !failing(&run.end).is_empty() && !is_late()
         {
             // These can need a test of an earlier ring.
-            files = [before.as_slice(), ring].concat();
+            files = [before.as_slice(), &ring].concat();
             run = self::run(lane, &files, Source::Changed(None), until, notes).await?;
         }
         if run.end.end == End::TimedOut {
@@ -248,12 +268,125 @@ pub async fn first_run(
         seen.files_used += ring.len();
         before.extend(ring.iter().cloned());
     }
-    if let Some(output) = no_test.filter(|_| !has_test) {
+    if let Some(output) = no_test.filter(|_| !has_test && seen.failure.is_none()) {
         let text = format!("PHPUnit has run no test:\n{output}");
         return Err(Failure::Runner { text });
     }
     seen.all_rings_ran = true;
     Ok(seen)
+}
+
+impl Ran {
+    /// Whether the process ended before PHPUnit was done, and not by a signal: a test file cannot be
+    /// loaded, or a test ends the process.
+    fn has_died(&self) -> bool {
+        matches!(self.end.end, End::Died { .. }) && self.stopped_by.is_none()
+    }
+}
+
+/// When this many test files cannot be run and no other can, the project itself does not work.
+const MOST_BROKEN: usize = 20;
+
+/// A test file that ends the process.
+struct Broken {
+    file: PathBuf,
+    why: String,
+    output: String,
+}
+
+/// The test files that cannot be run on the file of the project either, alone, with the reason of
+/// each. None when the first `MOST_BROKEN` are all like that.
+async fn find_broken(
+    lane: &mut Lane<'_>,
+    files: &[PathBuf],
+    until: Instant,
+    notes: &mut Vec<String>,
+) -> Result<Vec<Broken>, Failure> {
+    let (mut broken, mut works) = (Vec::new(), false);
+    let mut groups = VecDeque::from([files.to_vec()]);
+    while let Some(group) = groups.pop_front() {
+        let is_hopeless = !works && broken.len() == MOST_BROKEN;
+        if is_hopeless || Instant::now() >= until {
+            return Ok(Vec::new());
+        }
+        let ran = run(lane, &group, Source::Original, until, notes).await?;
+        if !ran.has_died() {
+            works = true;
+        } else if let [file] = &group[..] {
+            broken.push(Broken {
+                file: file.clone(),
+                why: why_died(&ran.end),
+                output: ran.end.output.trim().to_string(),
+            });
+        } else {
+            let (one, other) = group.split_at(group.len() / 2);
+            groups.push_front(other.to_vec());
+            groups.push_front(one.to_vec());
+        }
+    }
+    Ok(broken)
+}
+
+/// Nothing for a run without enough time or memory, when that is no reason to stop.
+fn without_time<T>(ran: Result<T, Failure>) -> Result<Option<T>, Failure> {
+    match ran {
+        Ok(ran) => Ok(Some(ran)),
+        Err(Failure::TooSlowFor { .. } | Failure::NotEnoughMemory { .. }) => Ok(None),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// What PHPUnit says about a run that ended too early.
+fn why_died(end: &JobEnd) -> String {
+    let lines = || end.output.lines().map(str::trim);
+    // This is how it tells of an error that it does not catch itself.
+    let said = lines().find_map(|line| line.strip_prefix("Message:"));
+    let is_banner = |line: &&str| !line.starts_with(RUNNER) && !line.is_empty();
+    let said = said
+        .or_else(|| lines().find(is_banner))
+        .and_then(first_line);
+    let status = || match &end.end {
+        End::Died { status } => status.clone(),
+        _ => String::new(),
+    };
+    let why = said.unwrap_or_else(status);
+    let running = end.unfinished.as_ref().and_then(|test| test.id.as_ref());
+    match running {
+        Some(test) => format!("ends the process in {test}: {why}"),
+        None => why,
+    }
+}
+
+/// Leaves a test file out that ends the process. What it gets to until then is known.
+async fn leave_out_broken(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    seen: &mut Seen,
+    broken: &Broken,
+    until: Instant,
+) -> Result<(), Failure> {
+    let Broken { file, why, output } = broken;
+    let files = [file.clone()];
+    let ran = run(lane, &files, Source::Changed(None), until, &mut Vec::new()).await;
+    let end = without_time(ran)?.map(|ran| ran.end);
+    if let Some(end) = &end {
+        seen.note(work, end)?;
+    }
+    let name = file.strip_prefix(&work.ctx.project.root).unwrap_or(file);
+    let name = name.to_string_lossy().into_owned();
+    seen.failure.get_or_insert_with(|| Failure::Runner {
+        text: format!("{RUNNER} cannot run the tests:\n{name}: {why}\n{output}"),
+    });
+    let running = end.iter().flat_map(|end| &end.unfinished);
+    let reached: BTreeSet<u32> = (running.flat_map(|test| test.reached.iter().copied()))
+        .chain(end.iter().flat_map(JobEnd::reached))
+        .collect();
+    seen.unusably_reached.extend(&reached);
+    seen.no_answer.extend(&reached);
+    seen.left_out.add(&name, reached, true);
+    seen.why_broken.push(format!("{name} ({why})"));
+    seen.broken.insert(name);
+    Ok(())
 }
 
 /// What to tell of a run that PHPUnit has stopped, when a setting of the project did that.
@@ -359,13 +492,17 @@ fn failing(end: &JobEnd) -> Vec<(String, String)> {
     all
 }
 
+fn first_line(message: &str) -> Option<String> {
+    let line = message.lines().map(str::trim).find(|line| !line.is_empty());
+    line.map(|line| line.chars().take(MESSAGE).collect())
+}
+
 /// Each name once, with the first line of what PHPUnit says about it.
 fn described(failing: &[(String, String)]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for (name, message) in failing {
-        let line = message.lines().map(str::trim).find(|line| !line.is_empty());
-        let line = line.map(|line| line.chars().take(MESSAGE).collect::<String>());
-        let text = line.map_or_else(|| name.clone(), |line| format!("{name} ({line})"));
+        let text =
+            first_line(message).map_or_else(|| name.clone(), |line| format!("{name} ({line})"));
         if !all.contains(&text) {
             all.push(text);
         }
@@ -532,6 +669,16 @@ pub async fn try_rest(
             groups.push_front(other.to_vec());
             groups.push_front(one.to_vec());
             continue;
+        }
+        if matches!(why_not, WhyNot::Fails) {
+            let until = Instant::now() + limit;
+            let notes = &mut Vec::new();
+            let found = find_broken(lane, &files, until, notes).await;
+            let found = without_time(found)?.and_then(|mut found| found.pop());
+            if let Some(broken) = found {
+                leave_out_broken(work, lane, seen, &broken, until).await?;
+                continue;
+            }
         }
         seen.files_not_tried += 1;
         if let Some(file) = files.first().filter(|_| !reached.is_empty()) {

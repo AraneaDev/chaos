@@ -4,6 +4,7 @@ mod beside;
 pub(crate) mod bounds;
 mod confirm;
 mod first_run;
+mod flaky;
 mod lane;
 mod mutants;
 pub(crate) mod queue;
@@ -27,8 +28,9 @@ use crate::select::Selection;
 use crate::skips::Skips;
 use crate::switches::LeftOut;
 use beside::ask_beside_others;
-use confirm::{ToConfirm, confirm};
+use confirm::{Noticed, ToConfirm, confirm};
 use first_run::first_run;
+use flaky::settle_flaky;
 use lane::{Env, Lane};
 use mutants::Tested;
 use rest::try_rest;
@@ -81,7 +83,7 @@ pub struct Results {
     /// Test files in rings that were not run, or not completely.
     pub files_left_out: usize,
     /// Test files that do not seem to load the audited file and were not run completely:
-    /// from `Selection::rest`, or after a fallback the ones pytest cannot load.
+    /// from `Selection::rest`.
     pub other_files_not_tried: usize,
     /// Tests that fail alone and pass together with the others, so they depend on those.
     pub unreliable_tests: Vec<String>,
@@ -424,7 +426,8 @@ async fn audit<P: Listen>(
     // The check covered the files of this lane only, not those of `rest`.
     env.warm.turn_off(None);
     lane.close_warm().await;
-    let all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
+    let mut all_confirmed = confirm(env, lane, board).await? && shared_confirmed;
+    all_confirmed &= settle_flaky(env, lane, board, &seen.used()).await?;
 
     let mut unreached: BTreeSet<u32> = written.difference(&reached).copied().collect();
     let told = ask_beside_others(env, lane, &mut seen, board, &unreached).await?;
@@ -445,8 +448,15 @@ async fn audit<P: Listen>(
         board.set(id, outcome);
     }
     board.leave_out(&seen.left_out);
+    board.name_silent();
+    for test in std::mem::take(&mut board.state.lock().unwrap().all_flaky) {
+        if !seen.unreliable.contains(&test) {
+            seen.unreliable.push(test);
+        }
+    }
     let all_tried = !rest.files_cut_short && rest.files_stopped.is_none();
-    let no_test_loads_file = !seen.loaded && seen.knows_all() && all_tried;
+    let no_test_loads_file =
+        !seen.loaded && seen.knows_all() && all_tried && seen.why_broken.is_empty();
     let outcomes = board.take_outcomes();
     let partial = rest.out_of_time
         || (rest.files_cut_short && !rest.unreached.is_empty())
@@ -458,7 +468,7 @@ async fn audit<P: Listen>(
         files_used: seen.files_used,
         files_left_out: (env.ctx.selection.total())
             .saturating_sub(seen.files_used + seen.files_skipped),
-        other_files_not_tried: seen.files_skipped + rest.files_not_tried,
+        other_files_not_tried: rest.files_not_tried,
         unreliable_tests: seen.unreliable,
         failing_tests: seen.failing,
         skips: seen.skips,
@@ -469,7 +479,7 @@ async fn audit<P: Listen>(
         workers: 1,
         one_worker_reason: None,
         fewer_workers_reason: why_one_worker(env.ctx.settings),
-        notes_of_file: Vec::new(),
+        notes_of_file: said_by_failing(&seen.why_broken),
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_off: env.warm.off_reason(),
@@ -491,10 +501,27 @@ struct State<P> {
     confirm_jobs: usize,
     /// The slowest test of the mutant that is being tested.
     running: Option<u64>,
+    /// The test that noticed each mutant.
+    noticed: BTreeMap<u32, String>,
+    /// The tests that got to each mutant before it was active.
+    reaching: BTreeMap<u32, BTreeSet<String>>,
+    /// Those of them that gave no answer.
+    silent: BTreeMap<u32, BTreeSet<String>>,
+    /// Tests that passed alone and then failed without a mutant, until `take_flaky`.
+    flaky: BTreeSet<String>,
+    /// All of these.
+    all_flaky: BTreeSet<String>,
 }
 
 /// How a note starts that tells that PHPUnit did not run all tests, by a setting of the project.
 pub(crate) const STOPPED_BY_SETTING: &str = "PHPUnit stopped at";
+
+/// What is known of why test files or tests fail without any change: each with the reason.
+pub(crate) fn said_by_failing(described: &[String]) -> Vec<String> {
+    let all = described.join(", ");
+    let note = (!described.is_empty()).then(|| format!("{}{all}.", crate::report::SAID_BY_FAILING));
+    note.into_iter().collect()
+}
 
 /// The outcomes so far. Tells who listens each new one, and how far it is after it.
 pub(crate) struct Tally<P> {
@@ -530,6 +557,32 @@ impl<P: Listen> Tally<P> {
     pub fn leave_out(&mut self, tests: &LeftOutTests) {
         self.left_out.extend(tests);
         self.tell_again();
+    }
+
+    pub fn left_out(&self) -> &LeftOutTests {
+        &self.left_out
+    }
+
+    /// These tests got to a change and do not tell whether they notice it. `has_others` says
+    /// whether tests that do tell got to it too, and do not notice it.
+    pub fn no_answer(&mut self, id: u32, tests: &BTreeSet<String>, has_others: bool) {
+        for name in tests {
+            self.left_out.add(name, [id], false);
+        }
+        let reason = match has_others {
+            true => reason::ALSO_UNRELIABLE,
+            false => reason::UNRELIABLE,
+        };
+        self.set(id, Outcome::NotMeasured { reason });
+    }
+
+    /// No test got to this change, and nobody knows whether these would.
+    pub fn may_be_reached_by(&mut self, id: u32, tests: &BTreeSet<String>) {
+        for name in tests {
+            self.left_out.add(name, [id], false);
+        }
+        let reason = reason::UNFINISHED;
+        self.set(id, Outcome::NotMeasured { reason });
     }
 
     /// As in `LeftOutTests`.
@@ -650,6 +703,11 @@ impl<P: Listen> Board<P> {
                 to_confirm: ToConfirm::default(),
                 confirm_jobs: 0,
                 running: None,
+                noticed: BTreeMap::new(),
+                reaching: BTreeMap::new(),
+                silent: BTreeMap::new(),
+                flaky: BTreeSet::new(),
+                all_flaky: BTreeSet::new(),
             }),
         }
     }
@@ -699,10 +757,67 @@ impl<P: Listen> Board<P> {
     }
 
     fn take(&self, id: u32, tested: Tested) {
+        let mut state = self.state.lock().unwrap();
+        state.noticed.remove(&id);
+        state.silent.insert(id, tested.silent);
         if let Some(noticed) = tested.noticed {
-            self.state.lock().unwrap().to_confirm.add(id, noticed);
+            if let Noticed::By(test) = &noticed {
+                state.noticed.insert(id, test.id.clone());
+            }
+            state.to_confirm.add(id, noticed);
         }
-        self.set(id, tested.outcome);
+        state.tally.set(id, tested.outcome);
+    }
+
+    /// This test failed without a mutant, and it did not in the first run.
+    fn is_flaky(&self, test: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.flaky.insert(test.to_string());
+        state.all_flaky.insert(test.to_string());
+    }
+
+    fn take_flaky(&self) -> BTreeSet<String> {
+        std::mem::take(&mut self.state.lock().unwrap().flaky)
+    }
+
+    /// The mutants that one of these tests noticed, when that is not taken back.
+    fn noticed_by(&self, tests: &BTreeSet<String>) -> Vec<(u32, String)> {
+        let state = self.state.lock().unwrap();
+        let noticed = state.noticed.iter().filter(|(_, by)| tests.contains(*by));
+        noticed.map(|(&id, by)| (id, by.clone())).collect()
+    }
+
+    /// These tests got to a mutant and say nothing of it.
+    fn no_answer(&self, id: u32, tests: &BTreeSet<String>) {
+        let mut state = self.state.lock().unwrap();
+        let reaching = state.reaching.get(&id);
+        let has_others = reaching.is_some_and(|all| !all.is_subset(tests));
+        state.noticed.remove(&id);
+        state.tally.no_answer(id, tests, has_others);
+    }
+
+    /// Names the tests of each mutant that has no outcome because of them, so that it is a possible
+    /// weak spot and not only a number.
+    fn name_silent(&self) {
+        let named: Vec<(u32, BTreeSet<String>)> = {
+            let state = self.state.lock().unwrap();
+            let is_silent = |id: &&u32| {
+                let known = [reason::UNRELIABLE, reason::ALSO_UNRELIABLE];
+                let known = [&known[..], &[reason::UNFINISHED, reason::ALL_UNRELIABLE]].concat();
+                let outcome = state.tally.get(**id);
+                matches!(outcome, Some(Outcome::NotMeasured { reason })
+                    if reason::is_of_a_test(reason) && !known.contains(reason))
+            };
+            let ids = state.reaching.keys().filter(is_silent);
+            let names = ids.map(|id| {
+                let silent = state.silent.get(id).filter(|silent| !silent.is_empty());
+                (*id, silent.unwrap_or(&state.reaching[id]).clone())
+            });
+            names.collect()
+        };
+        for (id, tests) in named {
+            self.no_answer(id, &tests);
+        }
     }
 
     /// The lane starts on the mutant of `trial`. Keeps the time free that `confirm` needs when
@@ -710,6 +825,8 @@ impl<P: Listen> Board<P> {
     fn begin(&self, env: &Env<'_>, lane: &Lane<'_>, id: u32, trial: &Trial) {
         let mut state = self.state.lock().unwrap();
         state.running = Some(trial.slowest());
+        let reaching = state.reaching.entry(id).or_default();
+        reaching.extend(trial.reaching().map(str::to_string));
         state.tally.trying(id);
         let session_stays = !trial.is_while_loading() && lane.has_shared_open();
         let start = if session_stays && !state.to_confirm.needs_start() {
@@ -798,6 +915,27 @@ pub(crate) mod reason {
 
     pub const STOPPED_BY_UNKNOWN: &str = "its test process ended and it is not known how, which \
          can mean that the machine was short of memory";
+
+    /// Whether it is about a test that gave no answer, and so about what a test would say of the
+    /// change if it were better. Such a change is a possible weak spot.
+    pub fn is_of_a_test(reason: &str) -> bool {
+        [
+            UNRELIABLE,
+            ALSO_UNRELIABLE,
+            ALL_UNRELIABLE,
+            UNFINISHED,
+            UNSTEADY,
+            DOES_LESS,
+            SKIPPED_ONCE,
+            FAILED_ONCE,
+            NOT_CONFIRMED,
+            NOT_REACHED_AGAIN,
+            OTHER_CAUSE,
+            NO_RESULT,
+            NO_TEST,
+        ]
+        .contains(&reason)
+    }
 
     /// For a mutant that has no outcome because of this signal, see `signals.rs`.
     pub fn stopped(signal: Signal) -> &'static str {

@@ -32,6 +32,8 @@ pub struct Judge<'a, P> {
     pub unreliable: Mutex<BTreeSet<usize>>,
     /// Tests that did not do the same with nothing beside them, and did not fail.
     pub unsteady: Mutex<BTreeSet<usize>>,
+    /// What these reached in a later run, and not in the first one.
+    pub reached_later: Mutex<BTreeMap<usize, BTreeSet<u32>>>,
     /// Tests that failed once with a change and never without it, and with which changes.
     strikes: Mutex<BTreeMap<usize, BTreeSet<u32>>>,
     /// Each change that was noticed, and by which test.
@@ -104,6 +106,7 @@ impl<'a, P: Listen> Judge<'a, P> {
             tally,
             unreliable: Mutex::default(),
             unsteady: Mutex::default(),
+            reached_later: Mutex::default(),
             strikes: Mutex::default(),
             kills: Mutex::default(),
             last_killer: Mutex::default(),
@@ -467,6 +470,33 @@ impl<'a, P: Listen> Judge<'a, P> {
         Ok(Answer::Doubtful(reason))
     }
 
+    /// For each change the tests that do not tell whether they notice it: those that fail without a
+    /// change now and then, or do something else each time, and those that did so with this change.
+    pub fn odd_tests(&self) -> BTreeMap<u32, BTreeSet<usize>> {
+        let mut odd: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut add = |test: usize, ids: &BTreeSet<u32>| {
+            for &id in ids {
+                odd.entry(id).or_default().insert(test);
+            }
+        };
+        let unsteady = self.unsteady.lock().unwrap();
+        for &test in unsteady
+            .iter()
+            .chain(self.unreliable.lock().unwrap().iter())
+        {
+            if let Some(known) = self.seen.known.get(&test) {
+                add(test, &known.reached);
+            }
+        }
+        for (&test, ids) in self.reached_later.lock().unwrap().iter() {
+            add(test, ids);
+        }
+        for (&test, ids) in self.strikes.lock().unwrap().iter() {
+            add(test, ids);
+        }
+        odd
+    }
+
     /// Names the tests that failed with a change now and then, when that is why the change has no
     /// outcome. Those that are unreliable are told of already.
     pub fn doubt_note(&self) -> Option<String> {
@@ -499,12 +529,16 @@ impl<'a, P: Listen> Judge<'a, P> {
             _ => ("These tests do", "They"),
         };
         let count = match changes.len() {
-            1 => "1 change is".to_string(),
-            count => format!("{count} changes are"),
+            1 => "1 change".to_string(),
+            count => format!("{count} changes"),
+        };
+        let does = match tests.len() {
+            1 => "nothing tells whether it notices",
+            _ => "nothing tells whether they notice",
         };
         let names = self.seen.names(tests.into_iter()).join(", ");
         Some(format!(
-            "{these} not always do the same with a change, so {count} not measured: {names}. \
+            "{these} not always do the same with a change, so {does} {count}: {names}. \
              {they} did not fail without a change."
         ))
     }
