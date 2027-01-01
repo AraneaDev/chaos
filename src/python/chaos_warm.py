@@ -611,10 +611,26 @@ def _report_ended(waiting):
             waiting.send({"ended": {"pid": pid, "status": text}})
 
 
+# More than `_END_TIME` of the plugin, in which a session ends what it has started.
+_SESSION_END_TIME = 4
+
+
 def _stop(waiting):
     """Chaos is gone or done. Ends what is left of the sessions, then this process."""
     import signal
+    import time
 
+    # Linux ends this process together with Chaos. Elsewhere it gets here at the same moment as a
+    # session notices that Chaos is gone, and only the session can find what its jobs have started.
+    end = time.monotonic() + (0 if sys.platform.startswith("linux") else _SESSION_END_TIME)
+    while waiting.sessions and time.monotonic() < end:
+        for pid in list(waiting.sessions):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    waiting.sessions.discard(pid)
+            except ChildProcessError:
+                waiting.sessions.discard(pid)
+        time.sleep(0.01)
     for pid in waiting.sessions:
         try:
             os.killpg(pid, signal.SIGKILL)

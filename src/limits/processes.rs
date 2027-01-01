@@ -321,6 +321,12 @@ pub(crate) fn end_strays(
         }
     };
     let mut found: HashSet<Process> = processes.iter().copied().collect();
+    if !system::TELLS_ENVIRONMENT {
+        // While they still run, they lead to what they have started in another group.
+        for leader in leaders.iter().filter(|leader| leader.runs()) {
+            found.extend(end_tree(leader.pid));
+        }
+    }
     add(&mut found, &list());
     end_all(found, add)
 }
@@ -453,6 +459,8 @@ mod system {
         Some(kilobytes * 1024)
     }
 
+    pub const TELLS_ENVIRONMENT: bool = true;
+
     pub fn has_in_environment(pid: libc::pid_t, folder: &Path) -> bool {
         let mut inside = folder.as_os_str().as_bytes().to_vec();
         inside.push(b'/');
@@ -556,6 +564,8 @@ mod system {
     }
 
     /// macOS does not tell this in a way that is meant for programs.
+    pub const TELLS_ENVIRONMENT: bool = false;
+
     pub fn has_in_environment(_: libc::pid_t, _: &Path) -> bool {
         false
     }
