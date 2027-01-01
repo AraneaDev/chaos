@@ -14,7 +14,7 @@
 //! closing part that is whole, nobody can tell. Neither can anybody when stdout could not be read to
 //! its end, because something that a test has left behind still had it open.
 
-use crate::limits::{KEEPS_MEMORY_LIMIT, Process, Starved, usage, with_memory_limit};
+use crate::limits::{KEEPS_MEMORY_LIMIT, Process, Starved, most_ever, usage, with_memory_limit};
 use crate::process::{Signal, Started, Text};
 use crate::rust::cargo::Program;
 use crate::rust::helper::{ACTIVE, ANOTHER_BUILD, REACH, TOKEN, make_reach_file};
@@ -288,7 +288,7 @@ impl Session {
             Ended::ByItself(Err(error)) => {
                 return Err(failed(format!("{what} cannot name its tests: {error}")));
             }
-            Ended::TimedOut | Ended::Stopped | Ended::TookTooMuch => {
+            Ended::TimedOut | Ended::Stopped | Ended::TookTooMuch | Ended::OneBelowTookTooMuch => {
                 let seconds = LIST_LIMIT.as_secs();
                 let text = format!("{what} did not name its tests within {seconds} seconds");
                 return Err(failed(text));
@@ -407,7 +407,12 @@ impl Session {
                     let why = format!("The test program {file} is of another build");
                     End::NotDone { why }
                 } else {
-                    how(waited.ended, job, &output)
+                    let end = how(waited.ended, job, &output);
+                    if KEEPS_MEMORY_LIMIT {
+                        end
+                    } else {
+                        within_limit(end, job.memory, waited.own, aborted(job))
+                    }
                 }
             }
         };
@@ -514,9 +519,10 @@ enum Ended {
     ByItself(io::Result<ExitStatus>),
     TimedOut,
     Stopped,
-    /// One of its processes was seen with more memory than it may take, where the system does not
-    /// keep that limit.
+    /// It took more memory than it may, where the system does not keep that limit.
     TookTooMuch,
+    /// One that it has started was seen with more than that.
+    OneBelowTookTooMuch,
 }
 
 struct Waited {
@@ -525,6 +531,20 @@ struct Waited {
     starved: Duration,
     peak: u64,
     writable: u64,
+    /// The most that it has used itself at any moment, when the system tells.
+    own: Option<u64>,
+}
+
+/// Waits for the end, and asks before it is gone what the most memory was that it used.
+async fn end_and_memory(process: &mut Started) -> (io::Result<ExitStatus>, Option<u64>) {
+    let mut own = None;
+    if !KEEPS_MEMORY_LIMIT {
+        if let Err(error) = process.leave_until_ended().await {
+            return (Err(error), None);
+        }
+        own = most_ever(process.id());
+    }
+    (process.wait().await, own)
 }
 
 async fn wait(
@@ -537,12 +557,16 @@ async fn wait(
     // It has just started, so it has no others yet.
     let mut account = Starved::new(&[process.id()]);
     let (mut starved, mut peak, mut writable) = (Duration::ZERO, 0, 0);
+    let mut own = None;
     let mut pause = FIRST_LOOK;
     let ended = loop {
         let left = (limit + starved).saturating_sub(began.elapsed());
         tokio::select! {
             biased;
-            status = process.wait() => break Ended::ByItself(status),
+            (status, most) = end_and_memory(process) => {
+                own = most;
+                break Ended::ByItself(status);
+            }
             _ = stop.cancelled() => break Ended::Stopped,
             _ = tokio::time::sleep(pause.min(left)) => {}
         }
@@ -551,8 +575,14 @@ async fn wait(
         starved = account.so_far(&now.pids);
         peak = peak.max(now.memory);
         writable = writable.max(now.writable);
-        if !KEEPS_MEMORY_LIMIT && memory.is_some_and(|most| now.largest > most) {
-            break Ended::TookTooMuch;
+        if !KEEPS_MEMORY_LIMIT && let Some(most) = memory {
+            own = most_ever(process.id());
+            if own.is_some_and(|own| own > most) {
+                break Ended::TookTooMuch;
+            }
+            if now.largest_below > most {
+                break Ended::OneBelowTookTooMuch;
+            }
         }
         if began.elapsed() >= limit + starved {
             break Ended::TimedOut;
@@ -561,8 +591,21 @@ async fn wait(
     Waited {
         ended,
         starved,
-        peak,
+        peak: peak.max(own.unwrap_or(0)),
         writable,
+        own,
+    }
+}
+
+/// How tests that passed ended, where Chaos has to keep the memory limit itself. `own` is the most
+/// that the process has used at any moment, not only when Chaos looked. So a short peak above the
+/// limit counts in each run, and a test that always has one fails without a change too, as where the
+/// system keeps the limit. Without `own` nobody knows whether it would have passed there.
+fn within_limit(end: End, limit: Option<u64>, own: Option<u64>, over: End) -> End {
+    match (limit, own) {
+        (Some(limit), Some(own)) if own > limit && matches!(end, End::Passed { .. }) => over,
+        (Some(_), None) if matches!(end, End::Passed { .. }) => End::Unclear,
+        _ => end,
     }
 }
 
@@ -573,6 +616,9 @@ fn how(ended: Ended, job: &Job, output: &Text) -> End {
         Ended::Stopped => return End::Stopped(Signal::Number(libc::SIGKILL)),
         // As when the system gives it no more, which aborts it.
         Ended::TookTooMuch => return aborted(job),
+        // The system does not keep what was the most of that one, so without a change the same could
+        // go unseen. It says nothing.
+        Ended::OneBelowTookTooMuch => return End::Unclear,
         Ended::ByItself(Ok(status)) => status,
         Ended::ByItself(Err(error)) => {
             let why = format!("Cannot tell how the tests ended: {error}");

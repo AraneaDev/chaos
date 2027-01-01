@@ -2,6 +2,7 @@
 //! and ended, what they print, and the files that Chaos gives them.
 
 use crate::limits::{Process, end_strays, end_tree, tree, without_dumps};
+use crate::project::has_exited;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -141,6 +143,18 @@ impl Started {
 
     pub fn pids(&self) -> Vec<libc::pid_t> {
         tree(self.id)
+    }
+
+    /// Waits until it has ended by itself, and leaves it there, so that the system still tells of it.
+    /// `wait` comes after this, never before.
+    pub async fn leave_until_ended(&self) -> io::Result<()> {
+        let pid = self.id.unsigned_abs();
+        // Before the first look, so that no end comes in between.
+        let mut children = signal(SignalKind::child())?;
+        while !has_exited(pid)? {
+            children.recv().await;
+        }
+        Ok(())
     }
 
     /// Waits until it has ended by itself.

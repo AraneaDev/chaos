@@ -116,8 +116,8 @@ pub(crate) struct Usage {
     pub pids: Vec<libc::pid_t>,
     /// The memory of all of them.
     pub memory: u64,
-    /// The most memory that one of them uses.
-    pub largest: u64,
+    /// The most memory that one of its descendants uses, without itself.
+    pub largest_below: u64,
     /// The most that one of them could write to, used or not, which is what a memory limit counts.
     /// 0 when the system does not tell.
     pub writable: u64,
@@ -126,15 +126,23 @@ pub(crate) struct Usage {
 pub(crate) fn usage(root: libc::pid_t) -> Usage {
     let all = list();
     let pids: Vec<libc::pid_t> = below(&all, root).into_iter().chain([root]).collect();
-    let used = (pids.iter().filter_map(|pid| all.get(pid))).map(|info| info.resident);
-    let (memory, largest) = (used.clone().sum(), used.max().unwrap_or(0));
+    let used = |pid: &libc::pid_t| all.get(pid).map_or(0, |info| info.resident);
+    let memory = pids.iter().map(used).sum();
+    let descendants = pids.iter().filter(|pid| **pid != root);
+    let largest_below = descendants.map(used).max().unwrap_or(0);
     let writable = pids.iter().filter_map(|&pid| system::writable(pid)).max();
     Usage {
         memory,
-        largest,
+        largest_below,
         writable: writable.unwrap_or(0),
         pids,
     }
+}
+
+/// The most memory that the process has used at any moment, as the system has kept it, also after it
+/// has ended and until somebody asks for its exit code. Only macOS tells it.
+pub(crate) fn most_ever(pid: libc::pid_t) -> Option<u64> {
+    system::most_ever(pid).filter(|most| *most > 0)
 }
 
 /// All descendants of `root`, without itself.
@@ -478,6 +486,10 @@ mod system {
         Some(pages * page_size())
     }
 
+    pub fn most_ever(_: libc::pid_t) -> Option<u64> {
+        None
+    }
+
     /// Memory that others share counts for its part.
     pub fn own_share(pid: libc::pid_t) -> Option<u64> {
         let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
@@ -576,6 +588,17 @@ mod system {
 
     pub fn writable(_: libc::pid_t) -> Option<u64> {
         None
+    }
+
+    pub fn most_ever(pid: libc::pid_t) -> Option<u64> {
+        // SAFETY: zeroes are valid for this plain structure.
+        let mut used: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is the structure that this version of the call fills.
+        let status = unsafe {
+            let buffer = std::ptr::from_mut(&mut used).cast();
+            libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, buffer)
+        };
+        (status == 0).then_some(used.ri_lifetime_max_phys_footprint)
     }
 
     pub fn own_share(_: libc::pid_t) -> Option<u64> {
