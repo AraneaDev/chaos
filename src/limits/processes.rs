@@ -114,6 +114,8 @@ pub(crate) struct Usage {
     pub pids: Vec<libc::pid_t>,
     /// The memory of all of them.
     pub memory: u64,
+    /// The most memory that one of them uses.
+    pub largest: u64,
     /// The most that one of them could write to, used or not, which is what a memory limit counts.
     /// 0 when the system does not tell.
     pub writable: u64,
@@ -122,11 +124,12 @@ pub(crate) struct Usage {
 pub(crate) fn usage(root: libc::pid_t) -> Usage {
     let all = list();
     let pids: Vec<libc::pid_t> = below(&all, root).into_iter().chain([root]).collect();
-    let infos = pids.iter().filter_map(|pid| all.get(pid));
-    let memory = infos.map(|info| info.resident).sum();
+    let used = (pids.iter().filter_map(|pid| all.get(pid))).map(|info| info.resident);
+    let (memory, largest) = (used.clone().sum(), used.max().unwrap_or(0));
     let writable = pids.iter().filter_map(|&pid| system::writable(pid)).max();
     Usage {
         memory,
+        largest,
         writable: writable.unwrap_or(0),
         pids,
     }
@@ -508,20 +511,22 @@ mod system {
         ids
     }
 
-    fn ask<T>(pid: libc::pid_t, what: libc::c_int) -> Option<T> {
+    /// `also` is of `what`. For `PROC_PIDTBSDINFO` 1 asks for one that has ended as well.
+    fn ask<T>(pid: libc::pid_t, what: libc::c_int, also: u64) -> Option<T> {
         // SAFETY: only used for the plain structures below, for which zeroes are valid.
         let mut answer: T = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<T>() as libc::c_int;
         // SAFETY: the buffer has the size that is given.
         let got = unsafe {
-            libc::proc_pidinfo(pid, what, 0, std::ptr::from_mut(&mut answer).cast(), size)
+            libc::proc_pidinfo(pid, what, also, std::ptr::from_mut(&mut answer).cast(), size)
         };
         (got == size).then_some(answer)
     }
 
     pub fn info(pid: libc::pid_t) -> Option<Info> {
-        let basic: libc::proc_bsdinfo = ask(pid, libc::PROC_PIDTBSDINFO)?;
-        let memory: Option<libc::proc_taskinfo> = ask(pid, libc::PROC_PIDTASKINFO);
+        // One that has ended keeps its group together until somebody asks for its exit code.
+        let basic: libc::proc_bsdinfo = ask(pid, libc::PROC_PIDTBSDINFO, 1)?;
+        let memory: Option<libc::proc_taskinfo> = ask(pid, libc::PROC_PIDTASKINFO, 0);
         Some(Info {
             parent: basic.pbi_ppid as libc::pid_t,
             group: basic.pbi_pgid as libc::pid_t,

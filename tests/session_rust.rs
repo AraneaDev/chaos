@@ -439,9 +439,9 @@ async fn a_loop_that_takes_memory_ends_alone() {
         "{:?}",
         began.elapsed()
     );
-    assert!(greedy.peak < 700 * MB, "{}", greedy.peak);
-    // macOS does not keep the limit, and there `limits::Watch` has to stop it.
-    #[cfg(target_os = "linux")]
+    // macOS does not keep the limit, and there it goes on until the next look at it.
+    let most = if cfg!(target_os = "macos") { 2000 } else { 700 };
+    assert!(greedy.peak < most * MB, "{}", greedy.peak);
     assert_eq!(greedy.end, ended(None), "{}", greedy.output);
 }
 

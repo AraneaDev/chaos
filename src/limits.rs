@@ -47,6 +47,9 @@ pub(crate) fn without_dumps(command: &mut Command) {
     }
 }
 
+/// Whether the system itself keeps what `with_memory_limit` sets.
+pub(crate) const KEEPS_MEMORY_LIMIT: bool = !cfg!(target_os = "macos");
+
 /// Lets this process, and each one that it starts, take no more than this much memory. After that
 /// it gets none, which ends most programs.
 ///
@@ -56,7 +59,13 @@ pub(crate) fn without_dumps(command: &mut Command) {
 /// stacks that nobody touches, since a program can write there. So the limit for a program that has
 /// those must be above them, see `Usage::writable`.
 ///
-/// macOS takes the call and does not keep the limit. There `Watch` is the only guard.
+/// Not on macOS: it counts all addresses of a process here, also the many GB that the system itself
+/// sets aside in each one, and refuses a limit below that. Then the process would not start. So
+/// there the one that started it has to look, see `KEEPS_MEMORY_LIMIT`.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_memory_limit(_: &mut Command, _: u64) {}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn with_memory_limit(command: &mut Command, bytes: u64) {
     let bytes = libc::rlim_t::try_from(bytes).unwrap_or(libc::RLIM_INFINITY);
     // SAFETY: as in `without_dumps`.

@@ -14,7 +14,7 @@
 //! closing part that is whole, nobody can tell. Neither can anybody when stdout could not be read to
 //! its end, because something that a test has left behind still had it open.
 
-use crate::limits::{Process, Starved, usage, with_memory_limit};
+use crate::limits::{KEEPS_MEMORY_LIMIT, Process, Starved, usage, with_memory_limit};
 use crate::process::{Signal, Started, Text};
 use crate::rust::cargo::Program;
 use crate::rust::helper::{ACTIVE, ANOTHER_BUILD, REACH, TOKEN, make_reach_file};
@@ -267,7 +267,7 @@ impl Session {
         };
         let name = self.name();
         let mut process = self.start(program, start, &name).map_err(failed)?;
-        let waited = wait(&mut process, LIST_LIMIT, &CancellationToken::new()).await;
+        let waited = wait(&mut process, LIST_LIMIT, None, &CancellationToken::new()).await;
         let left = process.end().await;
         let (output, errors) = (process.output().await, process.errors().await);
         if let Ok(place) = &self.place {
@@ -288,7 +288,7 @@ impl Session {
             Ended::ByItself(Err(error)) => {
                 return Err(failed(format!("{what} cannot name its tests: {error}")));
             }
-            Ended::TimedOut | Ended::Stopped => {
+            Ended::TimedOut | Ended::Stopped | Ended::TookTooMuch => {
                 let seconds = LIST_LIMIT.as_secs();
                 let text = format!("{what} did not name its tests within {seconds} seconds");
                 return Err(failed(text));
@@ -377,7 +377,7 @@ impl Session {
             Err(why) => return JobEnd::not_done(why),
         };
         started(process.id());
-        let waited = wait(&mut process, limit, stop).await;
+        let waited = wait(&mut process, limit, job.memory, stop).await;
         let took = began.elapsed();
         // What a test has left running could change the next run, or still reach something.
         let left = process.end().await;
@@ -514,6 +514,9 @@ enum Ended {
     ByItself(io::Result<ExitStatus>),
     TimedOut,
     Stopped,
+    /// One of its processes was seen with more memory than it may take, where the system does not
+    /// keep that limit.
+    TookTooMuch,
 }
 
 struct Waited {
@@ -524,7 +527,12 @@ struct Waited {
     writable: u64,
 }
 
-async fn wait(process: &mut Started, limit: Duration, stop: &CancellationToken) -> Waited {
+async fn wait(
+    process: &mut Started,
+    limit: Duration,
+    memory: Option<u64>,
+    stop: &CancellationToken,
+) -> Waited {
     let began = Instant::now();
     // It has just started, so it has no others yet.
     let mut account = Starved::new(&[process.id()]);
@@ -543,6 +551,9 @@ async fn wait(process: &mut Started, limit: Duration, stop: &CancellationToken) 
         starved = account.so_far(&now.pids);
         peak = peak.max(now.memory);
         writable = writable.max(now.writable);
+        if !KEEPS_MEMORY_LIMIT && memory.is_some_and(|most| now.largest > most) {
+            break Ended::TookTooMuch;
+        }
         if began.elapsed() >= limit + starved {
             break Ended::TimedOut;
         }
@@ -560,6 +571,8 @@ fn how(ended: Ended, job: &Job, output: &Text) -> End {
         Ended::TimedOut => return End::TimedOut,
         // That is what Chaos sends.
         Ended::Stopped => return End::Stopped(Signal::Number(libc::SIGKILL)),
+        // As when the system gives it no more, which aborts it.
+        Ended::TookTooMuch => return aborted(job),
         Ended::ByItself(Ok(status)) => status,
         Ended::ByItself(Err(error)) => {
             let why = format!("Cannot tell how the tests ended: {error}");
@@ -572,10 +585,8 @@ fn how(ended: Ended, job: &Job, output: &Text) -> End {
         let outside = [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
         return if outside.contains(&number) {
             End::Stopped(Signal::Number(number))
-        } else if job.program.must_panic {
-            End::Unclear
         } else {
-            End::Ended { code: None }
+            aborted(job)
         };
     }
     let code = status.code();
@@ -583,6 +594,15 @@ fn how(ended: Ended, job: &Job, output: &Text) -> End {
         verdict(code, job.tests, output)
     } else {
         without_harness(code, job)
+    }
+}
+
+/// It ended by a signal that comes from the program.
+fn aborted(job: &Job) -> End {
+    if job.program.must_panic {
+        End::Unclear
+    } else {
+        End::Ended { code: None }
     }
 }
 
