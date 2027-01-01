@@ -34,6 +34,13 @@ case "$1 $2" in
 esac
 "#;
 
+/// Where Claude Desktop keeps its configuration on this system, in the home folder.
+const DESKTOP_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Library/Application Support/Claude"
+} else {
+    ".config/Claude"
+};
+
 const DESKTOP: &str = r#"{
   "mcpServers": {
     "other": {
@@ -57,8 +64,11 @@ impl Machine {
     fn new() -> Machine {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        for folder in ["home/.config/Claude", "home/.cursor", "fake", "bin", "code"] {
-            fs::create_dir_all(root.join(folder)).unwrap();
+        for folder in [".config", ".cursor", DESKTOP_FOLDER] {
+            fs::create_dir_all(root.join("home").join(folder)).unwrap();
+        }
+        for folder in ["fake", "bin", "code"] {
+            fs::create_dir(root.join(folder)).unwrap();
         }
         let claude = root.join("fake/claude");
         fs::write(&claude, FAKE_CLAUDE).unwrap();
@@ -134,7 +144,8 @@ impl Machine {
 
     fn desktop(&self) -> PathBuf {
         self.home()
-            .join(".config/Claude/claude_desktop_config.json")
+            .join(DESKTOP_FOLDER)
+            .join("claude_desktop_config.json")
     }
 
     fn cursor(&self) -> PathBuf {
