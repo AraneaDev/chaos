@@ -7,7 +7,7 @@ use super::super::state::{Only, State};
 use super::super::text::{Shown, ago, grouped, many, shown};
 use super::next::{self, Next};
 use super::score::{self, sign};
-use super::{Hints, is_big, top};
+use super::{Hints, file::preview, is_big, top};
 use crate::reopen::Count;
 use ratatui::layout::Rect;
 
@@ -81,21 +81,51 @@ fn show(state: &State, c: &mut Canvas) -> Option<Next> {
     let y = next::draw(c, y, has_air, &next) + if has_air { 2 } else { 1 };
     let last = c.bottom() - below.rows(has_air);
     let bottom = last - gap;
-    let form = Form {
+    let fits_twice = has_air && sum.listed * 2 <= usize::from(room) + 1;
+    let mut form = Form {
         longest: sum.longest,
         has_air,
-        step: match has_air && sum.listed * 2 <= usize::from(room) + 1 {
-            true => 2,
-            false => 1,
-        },
+        step: if fits_twice { 2 } else { 1 },
     };
-    let at = Rect::new(0, y, area.width, bottom.saturating_sub(y));
+    let mut at = Rect::new(0, y, area.width, bottom.saturating_sub(y));
+    // Where a panel below the list starts, with this many rows from one file to the next.
+    let rows = |step: usize| 2 + (sum.listed * step).saturating_sub(step - 1) as u16;
+    let under = |step: usize| y + rows(step) + 1 + below.rows(false) + gap;
+    let has_rows = |step: usize, least: u16| under(step) + least <= c.bottom();
+    // As long as there is no audit at all, there is nothing to tell of a file. Where the panel is
+    // goes by all files, so that it stays there while searching.
+    let mut is_low = false;
+    let about = if sum.with == 0 {
+        None
+    } else if has_air && has_rows(1, LEAST_BELOW) {
+        form.step = if has_rows(2, GOOD_BELOW) { 2 } else { 1 };
+        let y = under(form.step);
+        at.height = rows(form.step);
+        is_low = true;
+        Some(Rect::new(0, y, area.width, c.bottom() - y))
+    } else if area.width >= WIDE && is_big(area) {
+        let wide = (area.width * 21 / 50).clamp(78, 104);
+        at.width = area.width - wide - 2;
+        Some(Rect::new(at.width + 2, y, wide, c.bottom() - y))
+    } else {
+        None
+    };
     let end = table(state, c, at, form);
     // With air above it, when there is room.
+    let has_air = has_air && !is_low;
     let y = (end + if has_air { 2 } else { 1 }).min(last);
-    below.draw(c, y.max(end), has_air);
+    below.draw(c, y.max(end), at.width - 3, has_air);
+    if let Some(at) = about {
+        preview::draw(state, c, at, is_low);
+    }
     Some(next)
 }
+
+/// From this width of the page on, the selected file has a panel beside the list.
+const WIDE: u16 = 174;
+/// How many rows a panel below the list needs, and with how many the list gets more air first.
+const LEAST_BELOW: u16 = 13;
+const GOOD_BELOW: u16 = 24;
 
 /// `5 of 9 files audited · just now`
 fn about(state: &State, sum: &Sum) -> Shown {
@@ -259,8 +289,7 @@ impl Below {
         }
     }
 
-    fn draw(self, c: &mut Canvas, mut y: u16, is_big: bool) {
-        let end = c.area().width - 3;
+    fn draw(self, c: &mut Canvas, mut y: u16, end: u16, is_big: bool) {
         let mut x = 3;
         if let Some(bare) = self.bare {
             let after = c.put(x, y, end, bare, QUIET);

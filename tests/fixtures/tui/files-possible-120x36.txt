@@ -18,17 +18,17 @@
    ▌  src/Cart/Coupon.php  2 possible  ?    100  ━━━━━━━━━━━━━━         34       34         -         -     2h ago
 
 
+      src/Cart/Coupon.php                                                                           enter opens it
+      2 possible   34 caught   audited 2h ago
 
+      WHAT THE TESTS MAY MISS                            THE FIRST ONE               line 43, in Discount.refund()
 
-
-
-
-
-
-
-
-
-
+      POSSIBLE WEAK SPOTS                       2        41        public function refund(float $sum): float
+      ?   43  - can be +                                 42        {
+                                                         43  -         return $sum - 5;                  your code
+                                                             +         return $sum + 5;                the mistake
+                                                         44        }
+                                                         45    }
 
 
 

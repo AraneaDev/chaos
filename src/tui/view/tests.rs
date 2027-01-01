@@ -101,8 +101,85 @@ fn with_many(count: usize) -> State {
         let name = format!("src/part{:02}/file{at:04}.ts", at % 40);
         listing.rows.push(super::super::samples::row(&name, None));
     }
+    let first = listing.rows[0].known.clone().unwrap().run;
     state.update(Event::Listed(listing));
+    state.update(Event::Opened(first, Ok(detail())));
     state
+}
+
+#[test]
+fn the_selected_file_has_a_panel_where_there_is_room() {
+    let at = |state: &State, size: (u16, u16), what: &str| {
+        let text = rows(&drawn(state, size));
+        let y = text.iter().position(|row| row.contains(what))?;
+        let x = text[y].find(what)?;
+        Some((shown(&text[y][..x]).width(), y))
+    };
+    let parts = ["WHAT THE TESTS MISS", "THE FIRST ONE", "WRITE THIS TEST"];
+    // Beside a long list, from top to bottom.
+    let mut state = with_many(3214);
+    let list = at(&state, (200, 54), "WEAKEST").unwrap();
+    let places = parts.map(|part| at(&state, (200, 54), part).unwrap());
+    assert!(places.iter().all(|(x, _)| *x == places[0].0 && *x > 100));
+    assert!(places.is_sorted_by_key(|(_, y)| *y) && places[0].1 > list.1);
+    for part in parts {
+        assert_eq!(
+            at(&state, (170, 54), part),
+            None,
+            "the list needs the width"
+        );
+    }
+    // It does not move while searching, and goes when there is no file to tell about.
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "coupon");
+    assert_eq!(at(&state, (200, 54), parts[0]), Some(places[0]));
+    assert_eq!(at(&state, (200, 54), "opens it"), None);
+    super::super::samples::type_in(&mut state, "zzz");
+    assert_eq!(at(&state, (200, 54), parts[0]), None);
+    // Below a short list, with the code at the right.
+    let state = with_files();
+    for size in [(120, 60), (200, 54), (240, 60)] {
+        let last = at(&state, size, "label.py").unwrap();
+        let [list, code, test] = parts.map(|part| at(&state, size, part).unwrap());
+        assert!(
+            list.1 > last.1 && list.1 == code.1 && code.0 > list.0,
+            "{size:?}"
+        );
+        assert!(test.0 == code.0 && test.1 > code.1, "{size:?}");
+    }
+    // What is there to say of the other files.
+    for (name, text) in [
+        ("src/Mail/Send.php", "AN OLDER AUDIT"),
+        ("src/index.php", "NO AUDIT YET"),
+        ("tools/label.py", "IT CANNOT BE AUDITED"),
+    ] {
+        let mut state = with_files();
+        let row = state
+            .rows()
+            .iter()
+            .position(|row| row.name.as_str() == name);
+        state.files.row = row.unwrap();
+        assert!(at(&state, (200, 54), text).is_some(), "{name}");
+    }
+    // Only when there is nothing else is every mistake caught.
+    let run = listing().rows[0].known.clone().unwrap().run;
+    for (kind, is_all) in [(None, true), (Some(Kind::Ignored), false)] {
+        let mut state = with_files();
+        let mut done = detail();
+        done.places.retain(|place| Some(place.kind) == kind);
+        assert_eq!(done.places.is_empty(), is_all);
+        state.update(Event::Listed(listing()));
+        state.update(Event::Opened(run.clone(), Ok(done)));
+        assert!(at(&state, (200, 54), "NOTHING IS MISSED").is_some());
+        let says = at(&state, (200, 54), "Your tests catch every mistake");
+        assert_eq!(says.is_some(), is_all);
+    }
+    let mut state = with_files();
+    state.update(Event::Listed(listing()));
+    assert_eq!(at(&state, (200, 54), parts[0]), None, "it is being read");
+    assert!(at(&state, (200, 54), "opens it").is_some());
+    state.update(Event::Opened(run, Err("It is gone.".into())));
+    assert!(at(&state, (200, 54), "It is gone.").is_some());
 }
 
 #[test]
@@ -147,7 +224,8 @@ fn a_long_list_has_the_rows_and_says_where_it_is() {
         let title = { text.into_iter() }.find(|row| row.contains("WEAKEST"));
         let title = title.unwrap();
         let end = title.find(" of ").unwrap();
-        title[..end].split_whitespace().skip(3).collect::<String>()
+        let words: Vec<&str> = title[..end].split_whitespace().collect();
+        words[words.len() - 3..].concat()
     };
     press(&mut state, KeyCode::Home);
     let first = part(&state);

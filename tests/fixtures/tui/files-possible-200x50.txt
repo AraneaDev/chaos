@@ -18,31 +18,31 @@
    ▌  src/Cart/Coupon.php  2 possible                             ?    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              34            34              -              -          2h ago
 
 
+      src/Cart/Coupon.php                                                                                                                                                           enter opens it
+      2 possible   34 caught   audited 2h ago
 
+      WHAT THE TESTS MAY MISS                                                            THE FIRST ONE                                                               line 43, in Discount.refund()
 
+      POSSIBLE WEAK SPOTS                                                       2        32        {
+      ?   43  - can be +                                                                 33            return range(0, 100, 10);
+                                                                                         34        }
+                                                                                         35
+                                                                                         36        public function isMember(User $user): bool
+                                                                                         37        {
+                                                                                         38            return $user->since() && $user->active();
+                                                                                         39        }
+                                                                                         40
+                                                                                         41        public function refund(float $sum): float
+                                                                                         42        {
+                                                                                         43  -         return $sum - 5;                                                                  your code
+                                                                                             +         return $sum + 5;                                                                the mistake
+                                                                                         44        }
+                                                                                         45    }
 
+                                                                                         Only a test that was left out runs this code: DiscountTest::testRefund.
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+                                                                                         REPAIR THE TEST THAT WAS LEFT OUT
+                                                                                         Repair DiscountTest::testRefund first.
 
 
 

@@ -7,53 +7,53 @@
    ▌  NEXT       src/Cart/Coupon.php is the weakest file: none of its 14 mistakes is caught.
    ▌             Press enter to see what its tests miss, and what to test.
 
-      WEAKEST FILES FIRST   1 to 46 of 3,214                                               SCORE                                                                      MISTAKES        CAUGHT         MISSED        NOT RUN         AUDITED
-   ▌  src/Cart/Coupon.php                                                               ×      0  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              14             -              -             14          2h ago
-      src/Invoice/Round.php                                                             ×     44  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              38            17             17              4          2h ago
-      src/Cart/Discount.php                                                             ▲     79  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              43            34              6              3          2h ago
-      src/Stock/Reserve.php                                                             ▲     72  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              61            44             14              3          2h ago
-      web/table/sort.ts                                                                 ▲     78  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              57            45             12              -          1d ago
-      src/Invoice/Total.php  edited                                                     ●     80  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              52            42              9              1          1d ago
-      web/forms/address.ts                                                              ●     81  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              44            36              6              2          1d ago
-      src/Tax/Rates.php                                                                 ●     85  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              27            23              4              -          3d ago
-      src/Cart/Basket.php                                                               ●     89  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              73            65              8              -          3d ago
-      src/Stock/Level.php                                                               ●     90  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              33            30              3              -          3d ago
-      web/forms/check.ts                                                                ●    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              21            21              -              -          3d ago
-      src/Mail/Send.php                                                                           older audit
-      src/index.php                                                                               no audit yet
-      web/table/very/long/path/to/a/folder/that/goes/on/columns.ts                                no audit yet
-      tools/label.py                                                                              cannot be audited
-      src/part15/file0015.ts                                                                      no audit yet
-      src/part16/file0016.ts                                                                      no audit yet
-      src/part17/file0017.ts                                                                      no audit yet
-      src/part18/file0018.ts                                                                      no audit yet
-      src/part19/file0019.ts                                                                      no audit yet
-      src/part20/file0020.ts                                                                      no audit yet
-      src/part21/file0021.ts                                                                      no audit yet
-      src/part22/file0022.ts                                                                      no audit yet
-      src/part23/file0023.ts                                                                      no audit yet
-      src/part24/file0024.ts                                                                      no audit yet
-      src/part25/file0025.ts                                                                      no audit yet
-      src/part26/file0026.ts                                                                      no audit yet
-      src/part27/file0027.ts                                                                      no audit yet
-      src/part28/file0028.ts                                                                      no audit yet
-      src/part29/file0029.ts                                                                      no audit yet
-      src/part30/file0030.ts                                                                      no audit yet
-      src/part31/file0031.ts                                                                      no audit yet
-      src/part32/file0032.ts                                                                      no audit yet
-      src/part33/file0033.ts                                                                      no audit yet
-      src/part34/file0034.ts                                                                      no audit yet
-      src/part35/file0035.ts                                                                      no audit yet
-      src/part36/file0036.ts                                                                      no audit yet
-      src/part37/file0037.ts                                                                      no audit yet
-      src/part38/file0038.ts                                                                      no audit yet
-      src/part39/file0039.ts                                                                      no audit yet
-      src/part00/file0040.ts                                                                      no audit yet
-      src/part01/file0041.ts                                                                      no audit yet
-      src/part02/file0042.ts                                                                      no audit yet
-      src/part03/file0043.ts                                                                      no audit yet
-      src/part04/file0044.ts                                                                      no audit yet
-      src/part05/file0045.ts                                                                      no audit yet
+      WEAKEST FILES FIRST   1 to 46 of 3,214   SCORE                          MISTAKES     CAUGHT      MISSED     NOT RUN      AUDITED
+   ▌  src/Cart/Coupon.php                   ×      0  ━━━━━━━━━━━━━━━━━━━           14          -           -          14       2h ago        src/Cart/Coupon.php                                                           enter opens it
+      src/Invoice/Round.php                 ×     44  ━━━━━━━━━━━━━━━━━━━           38         17          17           4       2h ago        14 not run   audited 2h ago
+      src/Cart/Discount.php                 ▲     79  ━━━━━━━━━━━━━━━━━━━           43         34           6           3       2h ago
+      src/Stock/Reserve.php                 ▲     72  ━━━━━━━━━━━━━━━━━━━           61         44          14           3       2h ago        WHAT THE TESTS MISS
+      web/table/sort.ts                     ▲     78  ━━━━━━━━━━━━━━━━━━━           57         45          12           -       1d ago
+      src/Invoice/Total.php  edited         ●     80  ━━━━━━━━━━━━━━━━━━━           52         42           9           1       1d ago        Discount.discount()                                                                        3
+      web/forms/address.ts                  ●     81  ━━━━━━━━━━━━━━━━━━━           44         36           6           2       1d ago        ×   23  exactly 65 goes unnoticed
+      src/Tax/Rates.php                     ●     85  ━━━━━━━━━━━━━━━━━━━           27         23           4           -       3d ago        ×   24  0.9 can be another number
+      src/Cart/Basket.php                   ●     89  ━━━━━━━━━━━━━━━━━━━           73         65           8           -       3d ago
+      src/Stock/Level.php                   ●     90  ━━━━━━━━━━━━━━━━━━━           33         30           3           -       3d ago        Discount.isMember()                                                                        2
+      web/forms/check.ts                    ●    100  ━━━━━━━━━━━━━━━━━━━           21         21           -           -       3d ago        ×   38  && can be ||
+      src/Mail/Send.php                               older audit                                                                             ×   38  && $user->active() can be left out
+      src/index.php                                   no audit yet
+      web/table/very/long/path…/columns.ts            no audit yet                                                                            Discount.refund()                                                                          3
+      tools/label.py                                  cannot be audited                                                                       ○   43  no test calls this function
+      src/part15/file0015.ts                          no audit yet
+      src/part16/file0016.ts                          no audit yet                                                                            THE FIRST ONE                                                line 23, in Discount.discount()
+      src/part17/file0017.ts                          no audit yet
+      src/part18/file0018.ts                          no audit yet                                                                            16            private Clock $clock,
+      src/part19/file0019.ts                          no audit yet                                                                            17            private Prices $prices,
+      src/part20/file0020.ts                          no audit yet                                                                            18        ) {}
+      src/part21/file0021.ts                          no audit yet                                                                            19
+      src/part22/file0022.ts                          no audit yet                                                                            20        /** Lower price for older customers. */
+      src/part23/file0023.ts                          no audit yet                                                                            21        public function discount(int $age, float $sum): float
+      src/part24/file0024.ts                          no audit yet                                                                            22        {
+      src/part25/file0025.ts                          no audit yet                                                                            23  -         if ($age > 65) {                                                     your code
+      src/part26/file0026.ts                          no audit yet                                                                                +         if ($age >= 65) {                                                  the mistake
+      src/part27/file0027.ts                          no audit yet                                                                            24                return $sum * 0.9;
+      src/part28/file0028.ts                          no audit yet                                                                            25            }
+      src/part29/file0029.ts                          no audit yet                                                                            26
+      src/part30/file0030.ts                          no audit yet                                                                            27            return $sum;
+      src/part31/file0031.ts                          no audit yet                                                                            28        }
+      src/part32/file0032.ts                          no audit yet                                                                            29
+      src/part33/file0033.ts                          no audit yet                                                                            30        /** Steps of ten, for the price list. */
+      src/part34/file0034.ts                          no audit yet                                                                            31        public function steps(): array
+      src/part35/file0035.ts                          no audit yet                                                                            32        {
+      src/part36/file0036.ts                          no audit yet                                                                            33            return range(0, 100, 10);
+      src/part37/file0037.ts                          no audit yet                                                                            34        }
+      src/part38/file0038.ts                          no audit yet                                                                            35
+      src/part39/file0039.ts                          no audit yet                                                                            36        public function isMember(User $user): bool
+      src/part00/file0040.ts                          no audit yet
+      src/part01/file0041.ts                          no audit yet                                                                            With this mistake, 4 tests ran here and still passed.
+      src/part02/file0042.ts                          no audit yet
+      src/part03/file0043.ts                          no audit yet                                                                            WRITE THIS TEST
+      src/part04/file0044.ts                          no audit yet                                                                            Call discount() so that $age is exactly 65, and check what it returns.
+      src/part05/file0045.ts                          no audit yet
 
 
      enter see what the tests miss     a audit   / search   f filter   q quit                                                                                                                                                      ? all keys

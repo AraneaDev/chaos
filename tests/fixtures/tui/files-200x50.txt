@@ -16,34 +16,34 @@
       WEAKEST FILES FIRST                                            SCORE                                                    MISTAKES        CAUGHT         MISSED        NOT RUN         AUDITED
 
       src/Cart/Coupon.php                                         ×      0  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              14             -              -             14          2h ago
-
       src/Invoice/Round.php                                       ×     44  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              38            17             17              4          2h ago
-
    ▌  src/Cart/Discount.php                                       ▲     79  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              43            34              6              3          2h ago
-
       src/Stock/Reserve.php                                       ▲     72  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              61            44             14              3          2h ago
-
       web/table/sort.ts                                           ▲     78  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              57            45             12              -          1d ago
-
       src/Invoice/Total.php  edited                               ●     80  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              52            42              9              1          1d ago
-
       web/forms/address.ts                                        ●     81  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              44            36              6              2          1d ago
-
       src/Tax/Rates.php                                           ●     85  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              27            23              4              -          3d ago
-
       src/Cart/Basket.php                                         ●     89  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              73            65              8              -          3d ago
-
       src/Stock/Level.php                                         ●     90  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              33            30              3              -          3d ago
-
       web/forms/check.ts                                          ●    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              21            21              -              -          3d ago
-
       src/Mail/Send.php                                                     older audit
-
       src/index.php                                                         no audit yet
-
       web/table/very/long/path/to/a/folder/that/goes…/columns.ts            no audit yet
-
       tools/label.py                                                        cannot be audited
+
+
+      src/Cart/Discount.php                                                                                                                                                         enter opens it
+      6 missed   3 not run   34 caught   1 ignored   audited 2h ago
+
+      WHAT THE TESTS MISS                                                                THE FIRST ONE                                                             line 23, in Discount.discount()
+
+      Discount.discount()                                                       3        21        public function discount(int $age, float $sum): float
+      ×   23  exactly 65 goes unnoticed                                                  22        {
+      ×   24  0.9 can be another number                                                  23  -         if ($age > 65) {                                                                  your code
+      Discount.isMember()                                                       2            +         if ($age >= 65) {                                                               the mistake
+      ×   38  && can be ||                                                               24                return $sum * 0.9;
+      and 2 more places                                                                  25            }
+
 
 
      enter see what the tests miss     a audit   / search   f filter   q quit                                                                                                              ? all keys

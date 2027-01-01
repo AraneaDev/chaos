@@ -3,14 +3,18 @@
 use super::super::canvas::{
     ACCENT, BOLD, Canvas, GOOD, Ink, KEY, LOOK, QUIET, TEXT, TITLE, WRONG, bold_if, quiet,
 };
-use super::super::data::{ChangeRow, Detail, Kind, Place};
+use super::super::data::{ChangeRow, Detail, Kind, Known, Place};
 use super::super::job::Checked;
 use super::super::look::Ground;
 use super::super::state::{FilePanel, FileView, State};
-use super::super::text::{Shown, ago, many, shown};
+use super::super::text::{Shown, ago, grouped, many, shown};
 use super::score::{self, MISSED, NOT_RUN, POSSIBLE};
 use super::{Hints, code, is_big, scroll, short_says, top};
+use crate::runs::RunId;
 use ratatui::layout::Rect;
+use std::collections::BTreeSet;
+
+pub mod preview;
 
 const VERIFY: (&str, &str) = ("v", "verify with a new test");
 const AGAIN: (&str, &str) = ("a", "audit again");
@@ -296,9 +300,10 @@ fn list(state: &State, view: &FileView, c: &mut Canvas, detail: &Detail, area: R
                     let has_focus = state.panel() == FilePanel::Places;
                     c.select(Rect::new(area.x, y, area.width, 1), has_focus);
                 }
+                let run = (state.row_of(&view.file)).and_then(|row| Some(&row.known.as_ref()?.run));
                 place(
                     state,
-                    view,
+                    (run, &view.picked),
                     c,
                     &detail.places[*at],
                     Rect { y, ..inside },
@@ -309,9 +314,10 @@ fn list(state: &State, view: &FileView, c: &mut Canvas, detail: &Detail, area: R
     }
 }
 
+/// One row of the list. `picked` are the changes of this run that the reader has chosen.
 fn place(
     state: &State,
-    view: &FileView,
+    (run, picked): (Option<&RunId>, &BTreeSet<u32>),
     c: &mut Canvas,
     place: &Place,
     at: Rect,
@@ -322,11 +328,10 @@ fn place(
         c.put(x, y, end, place.words[0].clone(), bold_if(is_selected));
         return;
     }
-    let is_picked = |change: &ChangeRow| view.picked.contains(&change.number);
+    let is_picked = |change: &ChangeRow| picked.contains(&change.number);
     if place.changes.iter().any(is_picked) {
         c.put(x - 2, y, end, "▸", ACCENT);
     }
-    let run = (state.row_of(&view.file)).and_then(|row| Some(&row.known.as_ref()?.run));
     let said = |change: &ChangeRow| state.checked(run?, change.number);
     let said = together(place.changes.iter().map(said));
     let (sign, ink) = match place.kind {
