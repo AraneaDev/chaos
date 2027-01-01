@@ -394,7 +394,7 @@ async fn the_config_that_phpunit_writes_gives_the_same_as_one_without_an_order()
         let mut world = World::new(&files).await;
         let results = world.audit().await;
         assert_eq!(world.notes, [] as [&str; 0], "{order}");
-        assert_eq!(world.letters(&results, TOTAL), "K", "{order}");
+        assert_eq!(world.letters(&results, TOTAL), "K", "{order} {results:#?}");
         assert_eq!(world.letters(&results, NET), "S", "{order}");
         let outcomes = results.outcomes;
         assert_eq!(usual.get_or_insert(outcomes.clone()), &outcomes, "{order}");
@@ -2614,9 +2614,14 @@ async fn a_test_file_that_ends_the_process_is_left_out_with_the_reason() {
         "BrokenTest",
         "public function testIt(): void { Price::unused(1); exit(3); }",
     );
+    // PHPUnit 13 tells this itself, and without the exit code.
+    let ends = match php::major() {
+        12 => "3",
+        _ => "Premature end of PHP process",
+    };
     for (broken, why) in [
         (fine.replace("testIt()", "testIt("), "syntax error"),
-        (format!("{fine}\nexit(3);\n"), "3"),
+        (format!("{fine}\nexit(3);\n"), ends),
         (
             fine.replace("extends TestCase", "extends Nothing"),
             "Nothing\" not found",
