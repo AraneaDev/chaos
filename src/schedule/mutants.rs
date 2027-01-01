@@ -3,7 +3,7 @@
 use super::confirm::Noticed;
 use super::lane::{Halt, Lane, Start};
 use super::reason;
-use super::trial::{Step, Trial};
+use super::trial::{KnownTest, Step, Trial};
 use crate::mutant::Outcome;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
@@ -16,6 +16,8 @@ const LOADING: &str = "loading the test files";
 pub struct Tested {
     pub outcome: Outcome,
     pub noticed: Option<Noticed>,
+    /// As `Trial::repeats`.
+    pub repeats: Vec<KnownTest>,
     /// The tests that reached the mutant and did not pass with it, or gave no result.
     pub silent: BTreeSet<String>,
 }
@@ -25,6 +27,7 @@ impl Tested {
         Tested {
             outcome,
             noticed: trial.decided_by().cloned().map(Noticed::By),
+            repeats: trial.repeats(),
             silent: trial.silent(),
         }
     }
@@ -33,6 +36,7 @@ impl Tested {
         Tested {
             outcome: Outcome::NotMeasured { reason },
             noticed: None,
+            repeats: Vec::new(),
             silent: BTreeSet::new(),
         }
     }
@@ -89,6 +93,7 @@ pub async fn in_own_session(
         return Ok(Tested {
             outcome,
             noticed: Some(Noticed::WhileLoading),
+            repeats: Vec::new(),
             silent: BTreeSet::new(),
         });
     }

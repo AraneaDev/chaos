@@ -479,7 +479,8 @@ test("adds", () => { expect(total(1, 2)).toBe(3); });
         let results = world.audit().await.unwrap();
         let of = |from, to| world.outcome(&results, from, to);
         assert_eq!(letter(of("a + b", "a - b")), 'K');
-        possible(of("-a", "+a"), Reach::Only, "tests/bad.test.ts (a hook)");
+        // What runs around the tests counts as reached by all of them.
+        possible(of("-a", "+a"), Reach::Also, "tests/bad.test.ts (a hook)");
         assert_eq!(results.failing_tests, ["tests/bad.test.ts (a hook)"]);
     }
 }

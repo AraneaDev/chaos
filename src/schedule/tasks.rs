@@ -63,6 +63,7 @@ pub fn not_run(halt: Halt) -> Result<Tested, Failure> {
     Ok(Tested {
         outcome: Outcome::NotRun { reason },
         noticed: None,
+        repeats: Vec::new(),
         silent: BTreeSet::new(),
     })
 }

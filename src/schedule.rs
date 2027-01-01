@@ -764,7 +764,7 @@ impl<P: Listen> Board<P> {
             if let Noticed::By(test) = &noticed {
                 state.noticed.insert(id, test.id.clone());
             }
-            state.to_confirm.add(id, noticed);
+            state.to_confirm.add(id, noticed, tested.repeats);
         }
         state.tally.set(id, tested.outcome);
     }

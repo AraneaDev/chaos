@@ -1488,6 +1488,36 @@ async fn a_test_that_starts_to_fail_hides_no_weak_spot_and_no_kill() {
     assert_eq!((*reach, &tests.names), (Reach::Also, &names(&["test_now"])));
 }
 
+/// It passes alone and may pass the last check as well, so only a second look tells.
+#[tokio::test]
+async fn a_test_that_fails_every_second_or_third_time_catches_nothing() {
+    // With some runs more before the audit, so that it passes the check after it in some of them.
+    for every in [2, 3] {
+        for before in 0..every {
+            let sample = Sample::with(
+                TWO_CHECKED,
+                &format!(
+                    "{OUTSIDE}from price import large, total\n\n\
+                     def test_large():\n    large(500)\n\n\
+                     def test_now():\n    total(1, 2), large(500)\n    \
+                     runs = OUTSIDE / 'runs'\n    is_first = not runs.exists()\n    \
+                     runs.open('a').write('.' * {before} if is_first else '.')\n    \
+                     assert is_first or runs.stat().st_size % {every}\n\n\
+                     def test_total():\n    assert total(1, 2) == 3\n"
+                ),
+            );
+            let audit = sample.audit("price.py").await;
+            let by_total = killed(&names(&["test_total"])[0]);
+            assert_eq!(audit.of("a + b", "a - b"), &by_total, "{every} {before}");
+            let large = audit.of("a > 100", "a >= 100");
+            assert!(
+                ["possible", "survived"].contains(&word(large)),
+                "{every} {before} {large:?}"
+            );
+        }
+    }
+}
+
 /// Beside the others `test_need` works, and then the whole file runs with each change. What another
 /// test does there every second time, or from some moment on, is not the work of a change.
 #[tokio::test]

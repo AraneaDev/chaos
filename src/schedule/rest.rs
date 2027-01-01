@@ -160,6 +160,7 @@ pub async fn try_rest<P: Listen>(
                 let Tested {
                     outcome,
                     noticed,
+                    repeats,
                     silent,
                 } = match tested {
                     Ok(tested) => tested,
@@ -171,6 +172,7 @@ pub async fn try_rest<P: Listen>(
                         Tested {
                             outcome,
                             noticed: None,
+                            repeats: Vec::new(),
                             silent: BTreeSet::new(),
                         }
                     }
@@ -179,6 +181,7 @@ pub async fn try_rest<P: Listen>(
                             reason: reason::NO_MEMORY,
                         },
                         noticed: None,
+                        repeats: Vec::new(),
                         silent: BTreeSet::new(),
                     },
                 };
@@ -192,6 +195,7 @@ pub async fn try_rest<P: Listen>(
                 let tested = Tested {
                     outcome,
                     noticed,
+                    repeats,
                     silent,
                 };
                 board.take(id, tested);

@@ -97,6 +97,8 @@ pub struct Trial {
     no_longer_reached: bool,
     outcome: Option<Outcome>,
     decided_by: Option<usize>,
+    /// The tests of its job up to that one, when it failed and did not hang.
+    failed_after: Vec<usize>,
     /// What a signal that ended a job says.
     judge: Judge,
 }
@@ -127,6 +129,7 @@ impl Trial {
             lost,
             no_longer_reached: false,
             decided_by: None,
+            failed_after: Vec::new(),
             judge: Judge::of_a_mutant(MOST_RERUNS),
         }
     }
@@ -169,6 +172,16 @@ impl Trial {
     /// The test that went wrong, when the outcome is that of a mutant that was noticed.
     pub fn decided_by(&self) -> Option<&KnownTest> {
         self.decided_by.map(|test| &self.tests[test].test)
+    }
+
+    /// The job in the shared session in which that test, the last one, fails again if it is the
+    /// mutant that it fails by. Empty when there is no such job.
+    pub fn repeats(&self) -> Vec<KnownTest> {
+        if self.while_loading {
+            return Vec::new();
+        }
+        let tests = self.failed_after.iter();
+        tests.map(|&test| self.tests[test].test.clone()).collect()
     }
 
     /// The next step, the same one until `record` or `record_check` is called.
@@ -268,7 +281,7 @@ impl Trial {
             return;
         };
         if they_pass {
-            self.decide(check.job[check.position], check.hung);
+            self.decide(&check.job[..=check.position], check.hung);
             return;
         }
         self.one_by_one(&check.job[check.position..]);
@@ -315,7 +328,7 @@ impl Trial {
     fn went_wrong(&mut self, job: Vec<usize>, position: usize, hung: bool) {
         match job.get(position) {
             // Nothing ran before it, and without the mutant this test passes.
-            Some(&test) if position == 0 => self.decide(test, hung),
+            Some(&test) if position == 0 => self.decide(&[test], hung),
             Some(_) => {
                 self.check = Some(Check {
                     job,
@@ -327,8 +340,14 @@ impl Trial {
         }
     }
 
-    /// The mutant made this test go wrong.
-    fn decide(&mut self, test: usize, hung: bool) {
+    /// The mutant made the last of these tests go wrong.
+    fn decide(&mut self, tests: &[usize], hung: bool) {
+        let Some(&test) = tests.last() else {
+            return;
+        };
+        if !hung {
+            self.failed_after = tests.to_vec();
+        }
         self.decided_by = Some(test);
         self.outcome = Some(if hung {
             Outcome::TimedOut
