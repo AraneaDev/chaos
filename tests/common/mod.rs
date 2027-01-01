@@ -34,13 +34,18 @@ pub fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
-/// For a runner config: puts a server in the background and waits until it is there. `fs` and
-/// `execSync` have to be there. Each session has one of its own, which `ASKS_SERVER` looks for.
+/// For a runner config. Each session has a server of its own, which `ASKS_SERVER` looks for.
+#[allow(dead_code)]
+pub const NAMES_SERVER: &str = "process.env.SERVER = `OUTSIDE/s${process.pid}.${Date.now()}`;\n";
+
+/// Puts that server in the background, and waits until it is there. `fs` and `execSync` have to be
+/// there.
 #[allow(dead_code)]
 pub const STARTS_SERVER: &str = r#"
-process.env.SERVER = `OUTSIDE/s${process.pid}.${Date.now()}`;
-execSync(`"${process.execPath}" server.cjs "${process.env.SERVER}" > /dev/null 2>&1 &`);
-while (!fs.existsSync(process.env.SERVER)) execSync("sleep 0.05");
+if (!fs.existsSync(process.env.SERVER)) {
+  execSync(`"${process.execPath}" server.cjs "${process.env.SERVER}" > /dev/null 2>&1 &`);
+  while (!fs.existsSync(process.env.SERVER)) execSync("sleep 0.05");
+}
 "#;
 
 #[allow(dead_code)]

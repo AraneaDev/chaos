@@ -450,26 +450,39 @@ async fn with_a_test_that_fails_anyway_the_mutants_share_a_session() {
 }
 
 /// A server that the config starts stays for every mutant, also in a session that had no first
-/// run: the one after a test that fails anyway, and the one after a mutant that hangs.
+/// run: the one after a test that fails anyway, and the one after a mutant that hangs. So does one
+/// that a plugin starts for the first file.
 #[tokio::test]
 async fn a_server_of_the_config_stays_in_every_session() {
-    let config = format!(
+    let begin = format!(
         "import fs from 'node:fs';\nimport {{ execSync }} from 'node:child_process';\n{}\
-         export default {{}};\n",
+         const start = () => {{{}}};\n",
+        common::NAMES_SERVER,
         common::STARTS_SERVER
     );
+    let at_once = format!("{begin}start();\nexport default {{}};\n");
+    let late = format!(
+        "{begin}export default {{ plugins: [{{ name: 'late', transform() {{ start(); }} }}] }};\n"
+    );
     let red = "test('red', () => { expect(total(1, 1)).toBe(5); });\n";
+    let cases = [("false", ""), ("true", ""), ("false", red)];
     for major in VERSIONS {
-        for (hangs, red) in [("false", ""), ("true", ""), ("false", red)] {
+        for (config, (hangs, red)) in [&at_once, &late]
+            .into_iter()
+            .flat_map(|config| cases.map(|case| (config, case)))
+        {
             let asks = common::ASKS_SERVER.replace("HANGS", hangs);
             let files = [
-                ("vitest.config.ts", &*config),
+                ("vitest.config.ts", &**config),
                 ("server.cjs", common::SERVER),
                 ("tests/a.test.ts", &format!("{asks}{TESTS}{red}")),
             ];
             let mut world = World::new(major, &files).await;
             let results = world.audit().await.unwrap();
-            let what = format!("vitest {major}, hangs: {hangs}, {red}");
+            let what = format!(
+                "vitest {major}, late: {}, hangs: {hangs}, {red}",
+                *config == late
+            );
             let of = |from, to| letter(world.outcome(&results, from, to));
             let wanted = if hangs == "true" { 'T' } else { 'K' };
             assert_eq!(of("a + b", "a - b"), wanted, "{what}");

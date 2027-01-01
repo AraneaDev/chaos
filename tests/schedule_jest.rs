@@ -244,25 +244,48 @@ fn with_a_test_that_fails_anyway_the_mutants_share_a_session() {
 }
 
 /// Also in a session that had no first run: the one after a test that fails anyway, and the one
-/// after a mutant that hangs.
+/// after a mutant that hangs. So does one that a transformer starts for the first file.
 #[test]
 fn a_server_of_the_config_stays_in_every_session() {
-    let config = format!(
-        "const fs = require('node:fs');\nconst {{ execSync }} = require('node:child_process');\n{}\
-         module.exports = {{}};\n",
+    let start = format!(
+        "const fs = require('node:fs');\nconst {{ execSync }} = require('node:child_process');\n\
+         const start = () => {{{}}};\n",
         common::STARTS_SERVER
     );
+    let at_once = format!(
+        "{start}{}start();\nmodule.exports = {{}};\n",
+        common::NAMES_SERVER
+    );
+    let late = format!(
+        "{}module.exports = {{ transform: {{ '\\\\.ts$': './late.cjs' }} }};\n",
+        common::NAMES_SERVER
+    );
+    let transformer = format!(
+        "{start}const babel = require('babel-jest').default.createTransformer();\n\
+         module.exports = {{ ...babel, process(...all) {{\n\
+           start(); return babel.process(...all);\n}} }};\n"
+    );
     let red = "test('red', () => { expect(total(1, 1)).toBe(5); });\n";
-    for (hangs, red) in [("false", ""), ("true", ""), ("false", red)] {
+    let cases = [("false", ""), ("true", ""), ("false", red)];
+    for (config, (hangs, red)) in [&at_once, &late]
+        .into_iter()
+        .flat_map(|config| cases.map(|case| (config, case)))
+    {
         let asks = common::ASKS_SERVER.replace("HANGS", hangs);
         let world = World::new(&[
-            ("jest.config.js", &config),
+            ("jest.config.js", config),
+            ("late.cjs", &transformer),
             ("server.cjs", common::SERVER),
             ("tests/a.test.ts", &format!("{asks}{TESTS}{red}")),
         ]);
         let json = world.audit();
         let none: [&str; 0] = [];
-        assert_eq!(survivors(&json), none, "hangs: {hangs}, {red}");
+        assert_eq!(
+            survivors(&json),
+            none,
+            "late: {}, hangs: {hangs}, {red}",
+            *config == late
+        );
         assert_eq!(json["timed_out"], u32::from(hangs == "true"), "{json}");
     }
 }

@@ -192,6 +192,8 @@ pub struct Session {
     /// The failures of the first run, as `Failure::key`.
     usual: HashSet<(Option<PathBuf>, String, String)>,
     extra_time: Duration,
+    /// See the function with this name.
+    starts_late: bool,
     /// See `stop_at_first` and `only_one`.
     stops_at_first: bool,
     only_one: bool,
@@ -325,6 +327,7 @@ impl Session {
             extra_time: EXTRA_TIME,
             stops_at_first: true,
             only_one: false,
+            starts_late: false,
         })
     }
 
@@ -378,7 +381,12 @@ impl Session {
         request: &Request<'_>,
         stop: &CancellationToken,
     ) -> Result<serde_json::Value, SessionError> {
+        let folder = self.launch.folder.clone();
         let live = self.clean_live(stop).await?;
+        // What the global setup starts is there in every session.
+        if !matches!(request, Request::SetUp(_)) {
+            live.note_helpers(&folder).await;
+        }
         match live.ask(request, None, stop, &mut Vec::new()).await.0 {
             Answer::Result(value) => Ok(value),
             Answer::Failed(text) => Err(SessionError::Run(self.launch.kind, text)),
@@ -472,7 +480,9 @@ impl Session {
             first.ended(last);
         }
         if let Some(live) = &mut self.live {
-            live.helpers = Some(live.orphans(&self.launch.folder).await);
+            let all = live.orphans(&self.launch.folder).await;
+            let before = live.helpers.replace(all.clone()).unwrap_or_default();
+            self.starts_late = !all.is_subset(&before);
         }
         let launch = &self.launch;
         launch.name_files(&mut first.tests, &mut first.files);
@@ -493,6 +503,25 @@ impl Session {
         list.check(&first).map_err(SessionError::Files)?;
         self.know(&first);
         Ok(first)
+    }
+
+    /// Whether a program was put in the background during the first run, as a plugin does that
+    /// starts a server for the first file that it gets. In another session it is only there after
+    /// `warm_up`.
+    pub fn starts_late(&self) -> bool {
+        self.starts_late
+    }
+
+    /// Runs `tests` without a mutant. What they and the project have then put in the background
+    /// stays, as after a first run. Only for a session that has run nothing: after a job it could
+    /// be the work of a mutant.
+    pub async fn warm_up(
+        &mut self,
+        tests: &[TestId],
+        limit: Duration,
+        stop: &CancellationToken,
+    ) -> JobEnd {
+        self.run_and_keep(None, tests, limit, stop, true).await
     }
 
     /// How much time test files get in the first run when only running them tells whether they
@@ -534,7 +563,9 @@ impl Session {
                 late.push(name(extra));
                 continue;
             }
+            let folder = self.launch.folder.clone();
             let live = self.clean_live(stop).await?;
+            live.note_helpers(&folder).await;
             let began = Instant::now();
             let request = Request::Extra(extra);
             peak();
@@ -628,6 +659,18 @@ impl Session {
         limit: Duration,
         stop: &CancellationToken,
     ) -> JobEnd {
+        self.run_and_keep(mutant, tests, limit, stop, false).await
+    }
+
+    /// `keeps` is for `warm_up`.
+    async fn run_and_keep(
+        &mut self,
+        mutant: Option<u32>,
+        tests: &[TestId],
+        limit: Duration,
+        stop: &CancellationToken,
+        keeps: bool,
+    ) -> JobEnd {
         let Some(first) = &self.first else {
             return failed("the session does not know the first run".to_string());
         };
@@ -702,6 +745,10 @@ impl Session {
                 };
             }
         };
+        if keeps {
+            live.helpers = None;
+            live.note_helpers(&self.launch.folder).await;
+        }
         // What a test has left running could keep the port that the next one needs.
         let left = live.end_orphans(&self.launch.folder).await;
         if left.is_empty() {

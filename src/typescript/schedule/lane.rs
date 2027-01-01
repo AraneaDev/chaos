@@ -10,7 +10,8 @@ use crate::schedule::bounds::{Halt, Run};
 use crate::schedule::signals::{Judge, Verdict};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    EXTRA_TIME, FirstRun, JobEnd, Options, Session, SessionError, TestFiles, TestId, signal_of,
+    EXTRA_TIME, FirstRun, JobEnd, Options, Session, SessionError, State, TestFiles, TestId,
+    signal_of,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,9 @@ pub struct Lane<'a> {
     start_time: Duration,
     /// `lists` has opened the session, and the first run can go on in it.
     begun: Begun,
+    /// A first run has put a program in the background, which another session only has after it
+    /// has run the tests too.
+    starts_late: bool,
 }
 
 struct Opened {
@@ -47,6 +51,9 @@ struct Opened {
     waiting: Waiting,
     /// It has run tests.
     used: bool,
+    /// The first thing it ran was without a mutant and with every test, so what the project puts
+    /// in the background is there and stays.
+    is_warm: bool,
     /// Test files that it has run before, so that what they load is compiled.
     compiled: HashSet<PathBuf>,
 }
@@ -125,6 +132,7 @@ impl<'a> Lane<'a> {
             setups: 0,
             start_time: Duration::ZERO,
             begun: Begun::No,
+            starts_late: false,
         }
     }
 
@@ -242,6 +250,9 @@ impl<'a> Lane<'a> {
         let ready = self.set_up(self.work.ctx.instrumented, limit).await;
         // Only jobs come after this.
         self.begun = Begun::No;
+        if let Some(open) = &mut self.open {
+            open.used = self.setup != 0;
+        }
         match ready {
             Ok(Ok(())) => Ok(()),
             Err(Halt::Failed(failure)) => Err(failure),
@@ -295,6 +306,8 @@ impl<'a> Lane<'a> {
             Ok(mut first) => {
                 // So that nothing depends on the switches of mutants that are not tested.
                 first.keep_reached(&self.work.tested);
+                open.is_warm = true;
+                self.starts_late |= open.session.starts_late();
                 open.compiled = first.files.iter().map(|f| f.file.clone()).collect();
                 // A program that the config has started can come with the first file.
                 open.waiting = look(&open.session).await;
@@ -510,9 +523,57 @@ impl<'a> Lane<'a> {
 
     /// Makes sure that the right session is open, and the files are as they should be.
     async fn open_for(&mut self, active: u32, place: Where) -> Result<Start, Halt> {
+        let start = self.open_cold(active, place).await?;
+        let needs_all = place == Where::Open && active == 0 && self.starts_late;
+        let is_warm = self.open.as_ref().is_none_or(|open| open.is_warm);
+        if !needs_all || is_warm || !matches!(start, Start::Ready) {
+            return Ok(start);
+        }
+        if self.warm_up().await? {
+            self.copy_states(CopyStates::put_back_loaded).await?;
+            return Ok(Start::Ready);
+        }
+        // Right for one job. The next one tries again.
+        self.open_cold(active, Where::New).await
+    }
+
+    /// Runs all tests that pass, without a mutant, in the open session, which has run nothing. False
+    /// when that did not work out, and then the session is closed.
+    async fn warm_up(&mut self) -> Result<bool, Halt> {
+        let Some(open) = &mut self.open else {
+            return Ok(false);
+        };
+        let passed = (self.work.first().tests.iter()).filter(|test| test.state == State::Passed);
+        let tests: Vec<TestId> = passed.map(|test| test.id.clone()).collect();
+        let limit = START_TIME + 3 * self.work.first_took();
+        let waits = open.session.node().map(|id| (id, open.waiting.clone()));
+        open.used = true;
+        let run = (self.work.bounds)
+            .limited(NO_LIMIT, waits, async |token, _| {
+                open.session.warm_up(&tests, limit, &token).await
+            })
+            .await?;
+        if let Some(halt) = run.halt {
+            self.close().await;
+            return Err(halt);
+        }
+        if !matches!(run.result, JobEnd::Done(_) | JobEnd::Undecided(_)) {
+            self.close_open().await;
+            return Ok(false);
+        }
+        open.is_warm = true;
+        open.compiled
+            .extend(tests.into_iter().map(|test| test.file));
+        self.work.bounds.watch.note_peak(run.used);
+        Ok(true)
+    }
+
+    /// As `open_for`. What the project puts in the background while tests run can be missing.
+    async fn open_cold(&mut self, active: u32, place: Where) -> Result<Start, Halt> {
         if let Some(open) = &self.open {
             let fits = match place {
-                Where::Open => true,
+                // One that has run a mutant can not find out any more what the project starts.
+                Where::Open => open.is_warm || !open.used || !self.starts_late || active != 0,
                 Where::New => !open.used,
                 Where::Untouched => false,
             };
@@ -611,6 +672,7 @@ impl Opened {
             active,
             waiting,
             used: false,
+            is_warm: false,
             compiled: HashSet::new(),
         }
     }
