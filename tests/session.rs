@@ -203,6 +203,7 @@ fn job(session: &Session, active: u32, tests: &[&str]) -> Job {
         } else {
             tests.iter().map(|test| id(test)).collect()
         },
+        each: Vec::new(),
         stop_at_first_failure: false,
     }
 }
@@ -301,6 +302,28 @@ async fn first_run_reports_tests_and_reach() {
     assert!(!result.lost_process);
     // Any Python with pytest takes more than 10 MB, and a small project far less than 1 GB.
     assert!((10 << 20..1 << 30).contains(&result.peak_bytes));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn each_test_can_have_a_mutant_of_its_own() {
+    let world = Files::basic().world();
+    let session = world.start().await;
+    let total = world.total_mutant();
+    for (each, passed) in [
+        ([0, total], [true, false]),
+        ([total, 0], [false, true]),
+        ([total, total], [false, false]),
+    ] {
+        let mut job = job(&session, 0, &["test_tax", "test_total"]);
+        job.each = each.to_vec();
+        let end = session.run(job, CancellationToken::new()).await;
+        let JobEnd::Done(result) = end else {
+            panic!("{end:?}");
+        };
+        let all: Vec<bool> = result.tests.iter().map(|test| test.passed).collect();
+        assert_eq!(all, passed, "{each:?}");
+    }
     session.close().await;
 }
 
@@ -2208,6 +2231,7 @@ async fn lost_tests(world: &World) -> Vec<String> {
             let job = Job {
                 active: 0,
                 tests: vec![id.clone()],
+                each: Vec::new(),
                 stop_at_first_failure: false,
             };
             Box::pin(session.run(job, CancellationToken::new()))

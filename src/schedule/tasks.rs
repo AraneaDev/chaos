@@ -4,7 +4,7 @@
 use super::first_run::Seen;
 use super::lane::{Env, Halt, Lane, UnderLoad};
 use super::mutants::{Tested, in_own_session, in_shared_session};
-use super::trial::Trial;
+use super::trial::{Repeat, Trial};
 use super::{Board, Failure, reason};
 use crate::listen::Listen;
 use crate::mutant::Outcome;
@@ -63,7 +63,7 @@ pub fn not_run(halt: Halt) -> Result<Tested, Failure> {
     Ok(Tested {
         outcome: Outcome::NotRun { reason },
         noticed: None,
-        repeats: Vec::new(),
+        repeat: Repeat::default(),
         silent: BTreeSet::new(),
     })
 }

@@ -9,13 +9,13 @@
 //! project that a mutant job changed.
 
 use super::lane::{Env, Halt, Lane, Open};
-use super::trial::{self, Ended, KnownTest};
+use super::trial::{self, Ended, KnownTest, Repeat};
 use super::{Board, Failure, reason};
 use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::session::Job;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What a mutant was noticed by.
@@ -31,20 +31,18 @@ pub enum Noticed {
 pub struct ToConfirm {
     /// How long each test took, and the mutants it has noticed.
     tests: BTreeMap<String, (u64, Vec<u32>)>,
-    /// For each test one mutant that it noticed, with the shortest job in which it did.
-    repeats: BTreeMap<String, (u32, Vec<KnownTest>)>,
+    /// Which test noticed each mutant, and how it can do so again, when it can.
+    repeats: BTreeMap<u32, (String, Repeat)>,
     while_loading: Vec<u32>,
 }
 
 impl ToConfirm {
-    /// `repeats` is as in `Trial`.
-    pub fn add(&mut self, mutant: u32, noticed: Noticed, repeats: Vec<KnownTest>) {
+    /// `repeat` is as in `Trial`.
+    pub fn add(&mut self, mutant: u32, noticed: Noticed, repeat: Repeat) {
         match noticed {
             Noticed::By(test) => {
-                let known = self.repeats.get(&test.id);
-                let is_shorter = known.is_none_or(|(_, tests)| repeats.len() < tests.len());
-                if is_shorter && !repeats.is_empty() {
-                    self.repeats.insert(test.id.clone(), (mutant, repeats));
+                if !repeat.tests.is_empty() {
+                    self.repeats.insert(mutant, (test.id.clone(), repeat));
                 }
                 let entry = self.tests.entry(test.id);
                 entry.or_insert((test.millis, Vec::new())).1.push(mutant);
@@ -82,8 +80,7 @@ pub async fn confirm<P: Listen>(
         while_loading,
     } = board.take_to_confirm();
     // A test that fails now and then can pass the check by chance. When there is time enough, it also
-    // has to fail two times in a row with one of its mutants, which one that fails every second or
-    // third time never does.
+    // has to fail again with its mutants, see `repeats.rs`.
     let usual = trial::limit(tests.values().map(|(millis, _)| *millis).sum());
     let has_time = env.left() > 6 * usual;
     let mut in_time = true;
@@ -115,14 +112,22 @@ pub async fn confirm<P: Listen>(
         note(while_loading, checked)?;
     }
     if has_time {
-        for (test, (mutant, job)) in repeats {
-            match fails_twice(lane, mutant, &job).await {
-                Ok(false) => board.is_flaky(&test),
-                Ok(true) => {}
+        let mut turns = board.take_repeats();
+        let caught = repeats.iter();
+        turns.start(caught.map(|(id, (test, repeat))| (test.clone(), *id, repeat.way.clone())));
+        while let Some(turn) = turns.next() {
+            match fail_again(lane, turn, &repeats).await {
+                Ok(passed) => {
+                    for test in passed {
+                        turns.has_passed(&test);
+                        board.is_flaky(&test);
+                    }
+                }
                 Err(Halt::Failed(failure)) => return Err(failure),
                 Err(Halt::Deadline | Halt::Memory) => break,
             }
         }
+        board.keep_repeats(turns);
     }
     // All at once first: one job instead of one for each. Only when that does not pass, each
     // is run alone as before, so the outcomes and the name of a failing test stay the same.
@@ -171,6 +176,7 @@ async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<
     let job = Job {
         active: 0,
         tests: vec![test.clone()],
+        each: Vec::new(),
         stop_at_first_failure: true,
     };
     Ok(match lane.run_plain(job, trial::limit(millis)).await? {
@@ -180,22 +186,57 @@ async fn passes_alone(lane: &mut Lane<'_>, test: String, millis: u64) -> Result<
     })
 }
 
-/// Whether the last of these tests fails two times in a row with a mutant that it noticed: alone, or
-/// after the others when it passes alone.
-async fn fails_twice(lane: &mut Lane<'_>, mutant: u32, tests: &[KnownTest]) -> Result<bool, Halt> {
-    let alone = &tests[tests.len().saturating_sub(1)..];
-    if fails_with(lane, mutant, alone).await? {
-        return fails_with(lane, mutant, alone).await;
+/// Runs each of these tests with its mutant, first all in one job. Gives those that pass now.
+async fn fail_again(
+    lane: &mut Lane<'_>,
+    mut turn: BTreeMap<String, u32>,
+    repeats: &BTreeMap<u32, (String, Repeat)>,
+) -> Result<Vec<String>, Halt> {
+    if turn.len() > 1 {
+        let failed = fail_together(lane, &turn, repeats).await?;
+        turn.retain(|test, _| !failed.contains(test));
     }
-    Ok(tests.len() > 1
-        && fails_with(lane, mutant, tests).await?
-        && fails_with(lane, mutant, tests).await?)
+    let mut passed = Vec::new();
+    for (test, id) in turn {
+        let tests = &repeats[&id].1.tests;
+        // Alone, or after the others when it passes alone.
+        let alone = &tests[tests.len().saturating_sub(1)..];
+        let fails = fails_with(lane, id, alone).await?
+            || (tests.len() > 1 && fails_with(lane, id, tests).await?);
+        if !fails {
+            passed.push(test);
+        }
+    }
+    Ok(passed)
+}
+
+/// Runs these tests in one job, each with its own mutant. Gives those that fail.
+async fn fail_together(
+    lane: &mut Lane<'_>,
+    turn: &BTreeMap<String, u32>,
+    repeats: &BTreeMap<u32, (String, Repeat)>,
+) -> Result<BTreeSet<String>, Halt> {
+    let job = Job {
+        active: 0,
+        tests: turn.keys().cloned().collect(),
+        each: turn.values().copied().collect(),
+        stop_at_first_failure: false,
+    };
+    let last = turn.values().filter_map(|id| repeats[id].1.tests.last());
+    let limit = trial::limit(last.map(|test| test.millis).sum());
+    let results = lane.run(job, limit).await?.results();
+    let failed = results.into_iter().filter(|test| {
+        let id = turn.get(&test.id);
+        !test.passed && id.is_some_and(|id| test.reached.contains(id))
+    });
+    Ok(failed.map(|test| test.id).collect())
 }
 
 async fn fails_with(lane: &mut Lane<'_>, mutant: u32, tests: &[KnownTest]) -> Result<bool, Halt> {
     let job = Job {
         active: mutant,
         tests: tests.iter().map(|test| test.id.clone()).collect(),
+        each: Vec::new(),
         stop_at_first_failure: true,
     };
     let limit = trial::limit(tests.iter().map(|test| test.millis).sum());
@@ -212,6 +253,7 @@ async fn passes_together(
     let job = Job {
         active: 0,
         tests: tests.keys().cloned().collect(),
+        each: Vec::new(),
         stop_at_first_failure: true,
     };
     let usual = tests.values().map(|(millis, _)| *millis).sum();

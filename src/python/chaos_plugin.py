@@ -768,6 +768,8 @@ def _run_job(session, items, job, report, chaos):
         return helpers.used_another_mutant() or any(map(os.path.exists, lost_markers))
 
     for position, item in enumerate(chosen):
+        if job["each"]:
+            chaos_runtime.switch(job["each"][position])
         previous = results[-1] if results else None
         chaos.tell({"test": {"previous": previous, "lost_process": lost_process()}})
         following = chosen[position + 1] if position + 1 < len(chosen) else None

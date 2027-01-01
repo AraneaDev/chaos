@@ -3,7 +3,7 @@
 use super::confirm::Noticed;
 use super::lane::{Halt, Lane, Start};
 use super::reason;
-use super::trial::{KnownTest, Step, Trial};
+use super::trial::{Repeat, Step, Trial};
 use crate::mutant::Outcome;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
@@ -16,8 +16,8 @@ const LOADING: &str = "loading the test files";
 pub struct Tested {
     pub outcome: Outcome,
     pub noticed: Option<Noticed>,
-    /// As `Trial::repeats`.
-    pub repeats: Vec<KnownTest>,
+    /// As `Trial::repeat`.
+    pub repeat: Repeat,
     /// The tests that reached the mutant and did not pass with it, or gave no result.
     pub silent: BTreeSet<String>,
 }
@@ -27,7 +27,7 @@ impl Tested {
         Tested {
             outcome,
             noticed: trial.decided_by().cloned().map(Noticed::By),
-            repeats: trial.repeats(),
+            repeat: trial.repeat(),
             silent: trial.silent(),
         }
     }
@@ -36,7 +36,7 @@ impl Tested {
         Tested {
             outcome: Outcome::NotMeasured { reason },
             noticed: None,
-            repeats: Vec::new(),
+            repeat: Repeat::default(),
             silent: BTreeSet::new(),
         }
     }
@@ -93,7 +93,7 @@ pub async fn in_own_session(
         return Ok(Tested {
             outcome,
             noticed: Some(Noticed::WhileLoading),
-            repeats: Vec::new(),
+            repeat: Repeat::default(),
             silent: BTreeSet::new(),
         });
     }
@@ -140,6 +140,7 @@ fn job(active: u32, tests: Vec<String>) -> Job {
     Job {
         active,
         tests,
+        each: Vec::new(),
         stop_at_first_failure: true,
     }
 }

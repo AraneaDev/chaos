@@ -6,7 +6,7 @@ use super::first_run::{Alone, Measured, Seen, leave_out_broken, plain_job, reach
 use super::flaky::{Used, settle_flaky};
 use super::lane::{Env, Halt, Lane, Open, why_broken};
 use super::mutants::{Tested, in_own_session, in_shared_session};
-use super::trial::{Ended, Trial};
+use super::trial::{Ended, Repeat, Trial};
 use super::{Board, Failure, reason};
 use crate::listen::Listen;
 use crate::mutant::Outcome;
@@ -160,7 +160,7 @@ pub async fn try_rest<P: Listen>(
                 let Tested {
                     outcome,
                     noticed,
-                    repeats,
+                    repeat,
                     silent,
                 } = match tested {
                     Ok(tested) => tested,
@@ -172,7 +172,7 @@ pub async fn try_rest<P: Listen>(
                         Tested {
                             outcome,
                             noticed: None,
-                            repeats: Vec::new(),
+                            repeat: Repeat::default(),
                             silent: BTreeSet::new(),
                         }
                     }
@@ -181,7 +181,7 @@ pub async fn try_rest<P: Listen>(
                             reason: reason::NO_MEMORY,
                         },
                         noticed: None,
-                        repeats: Vec::new(),
+                        repeat: Repeat::default(),
                         silent: BTreeSet::new(),
                     },
                 };
@@ -195,7 +195,7 @@ pub async fn try_rest<P: Listen>(
                 let tested = Tested {
                     outcome,
                     noticed,
-                    repeats,
+                    repeat,
                     silent,
                 };
                 board.take(id, tested);

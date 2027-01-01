@@ -2,6 +2,7 @@
 //! every decision can be tested without pytest.
 
 use super::reason;
+use super::repeats::way_in;
 use super::signals::{Judge, MOST_RERUNS, Verdict};
 use crate::mutant::Outcome;
 use crate::process::Signal;
@@ -15,6 +16,16 @@ pub struct KnownTest {
     pub id: String,
     /// How long it took then.
     pub millis: u64,
+}
+
+/// How to see again what noticed a mutant.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Repeat {
+    /// The job in the shared session in which the last of these tests fails again if it is the
+    /// mutant that it fails by. Empty when there is no such job.
+    pub tests: Vec<KnownTest>,
+    /// As `repeats::way_in`.
+    pub way: String,
 }
 
 /// One of the tests that a mutant is tried with.
@@ -99,6 +110,8 @@ pub struct Trial {
     decided_by: Option<usize>,
     /// The tests of its job up to that one, when it failed and did not hang.
     failed_after: Vec<usize>,
+    /// What pytest says about that.
+    message: String,
     /// What a signal that ended a job says.
     judge: Judge,
 }
@@ -130,6 +143,7 @@ impl Trial {
             no_longer_reached: false,
             decided_by: None,
             failed_after: Vec::new(),
+            message: String::new(),
             judge: Judge::of_a_mutant(MOST_RERUNS),
         }
     }
@@ -174,14 +188,16 @@ impl Trial {
         self.decided_by.map(|test| &self.tests[test].test)
     }
 
-    /// The job in the shared session in which that test, the last one, fails again if it is the
-    /// mutant that it fails by. Empty when there is no such job.
-    pub fn repeats(&self) -> Vec<KnownTest> {
+    /// How that test can fail again.
+    pub fn repeat(&self) -> Repeat {
         if self.while_loading {
-            return Vec::new();
+            return Repeat::default();
         }
         let tests = self.failed_after.iter();
-        tests.map(|&test| self.tests[test].test.clone()).collect()
+        Repeat {
+            tests: tests.map(|&test| self.tests[test].test.clone()).collect(),
+            way: way_in(&self.message),
+        }
     }
 
     /// The next step, the same one until `record` or `record_check` is called.
@@ -244,6 +260,7 @@ impl Trial {
                     let ran = &result.tests[..=failed];
                     let reached = loading || ran.iter().any(|t| t.reached.contains(&self.mutant));
                     if reached || self.lost {
+                        self.message.clone_from(&result.tests[failed].message);
                         self.went_wrong(job, failed, false);
                     } else {
                         // The mutant has not run, so it cannot have done it. Alone this

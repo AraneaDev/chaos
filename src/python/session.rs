@@ -154,6 +154,9 @@ pub struct Job {
     pub active: u32,
     /// Run in this order. Ids as in `Session::tests`.
     pub tests: Vec<String>,
+    /// For each of `tests` the mutant that is active while it runs, instead of `active`. A process
+    /// that a test starts has none then. Empty when it is the same for all.
+    pub each: Vec<u32>,
     pub stop_at_first_failure: bool,
 }
 

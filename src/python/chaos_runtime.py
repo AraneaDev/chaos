@@ -149,6 +149,12 @@ def start_job(active, report):
     host()
 
 
+def switch(active):
+    """Makes another mutant the active one, in this process only."""
+    global _active
+    _active = active
+
+
 def start_test():
     """Begins a new record, and returns the set that fills up from now on."""
     global _loading_depth

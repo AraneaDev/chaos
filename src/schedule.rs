@@ -8,6 +8,7 @@ mod flaky;
 mod lane;
 mod mutants;
 pub(crate) mod queue;
+pub(crate) mod repeats;
 mod rest;
 pub(crate) mod signals;
 mod tasks;
@@ -33,6 +34,7 @@ use first_run::first_run;
 use flaky::settle_flaky;
 use lane::{Env, Lane};
 use mutants::Tested;
+use repeats::Repeats;
 use rest::try_rest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -497,6 +499,8 @@ struct Board<P> {
 struct State<P> {
     tally: Tally<P>,
     to_confirm: ToConfirm,
+    /// Which tests had their turn to notice something again.
+    repeats: Repeats<String>,
     /// Jobs that the final checks have run.
     confirm_jobs: usize,
     /// The slowest test of the mutant that is being tested.
@@ -701,6 +705,7 @@ impl<P: Listen> Board<P> {
             state: Mutex::new(State {
                 tally: Tally::new(total, listen),
                 to_confirm: ToConfirm::default(),
+                repeats: Repeats::default(),
                 confirm_jobs: 0,
                 running: None,
                 noticed: BTreeMap::new(),
@@ -752,6 +757,15 @@ impl<P: Listen> Board<P> {
         std::mem::take(&mut state.to_confirm)
     }
 
+    /// Gives these back with `keep_repeats`.
+    fn take_repeats(&self) -> Repeats<String> {
+        std::mem::take(&mut self.state.lock().unwrap().repeats)
+    }
+
+    fn keep_repeats(&self, repeats: Repeats<String>) {
+        self.state.lock().unwrap().repeats = repeats;
+    }
+
     fn set(&self, id: u32, outcome: Outcome) {
         self.state.lock().unwrap().tally.set(id, outcome);
     }
@@ -764,7 +778,7 @@ impl<P: Listen> Board<P> {
             if let Noticed::By(test) = &noticed {
                 state.noticed.insert(id, test.id.clone());
             }
-            state.to_confirm.add(id, noticed, tested.repeats);
+            state.to_confirm.add(id, noticed, tested.repeat);
         }
         state.tally.set(id, tested.outcome);
     }

@@ -737,6 +737,7 @@ impl<'a> Lane<'a> {
         let job = Job {
             active: 0,
             tests: ids.to_vec(),
+            each: Vec::new(),
             stop_at_first_failure: true,
         };
         let usual = tests.iter().map(|test| test.millis).sum();

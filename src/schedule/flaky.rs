@@ -95,6 +95,7 @@ async fn is_noticed_twice(
     let job = |active| Job {
         active,
         tests: vec![test.id.clone()],
+        each: Vec::new(),
         stop_at_first_failure: true,
     };
     let passes = |end: &Ended| {

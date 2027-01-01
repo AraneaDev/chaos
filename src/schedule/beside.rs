@@ -89,6 +89,7 @@ async fn ask_file<P: Listen>(
         let job = Job {
             active: id,
             tests: tests.clone(),
+            each: Vec::new(),
             stop_at_first_failure: false,
         };
         let while_loading = seen.loading.contains(&id);

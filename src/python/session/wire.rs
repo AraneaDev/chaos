@@ -64,6 +64,7 @@ enum Request<'a> {
         job: u32,
         active: u32,
         tests: &'a [String],
+        each: &'a [u32],
         stop: bool,
     },
     Cancel {
@@ -217,6 +218,7 @@ impl Jobs {
                 job: number,
                 active: job.active,
                 tests: &job.tests,
+                each: &job.each,
                 stop: job.stop_at_first_failure,
             });
         }

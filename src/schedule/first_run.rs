@@ -230,6 +230,7 @@ pub fn plain_job(tests: Vec<String>) -> Job {
     Job {
         active: 0,
         tests,
+        each: Vec::new(),
         stop_at_first_failure: false,
     }
 }

@@ -1518,6 +1518,32 @@ async fn a_test_that_fails_every_second_or_third_time_catches_nothing() {
     }
 }
 
+/// One test checks one change and is the first to reach another, and fails in one run only. What it
+/// does check stays caught, the other is no more than a possible weak spot.
+#[tokio::test]
+async fn a_test_that_fails_very_rarely_hides_no_weak_spot() {
+    let mut doubted = 0;
+    for run in 2..9 {
+        let sample = Sample::with(
+            TWO_CHECKED,
+            &format!(
+                "{OUTSIDE}from price import large, total\n\n\
+                 def test_rare():\n    large(500)\n    assert total(1, 2) == 3\n    \
+                 runs = OUTSIDE / 'runs'\n    runs.open('a').write('.')\n    \
+                 assert runs.stat().st_size != {run}\n"
+            ),
+        );
+        let audit = sample.audit("price.py").await;
+        let large = word(audit.of("a > 100", "a >= 100"));
+        assert_ne!(large, "killed", "{run}");
+        if audit.results().unreliable_tests.is_empty() {
+            assert_eq!(word(audit.of("a + b", "a - b")), "killed", "{run}");
+        }
+        doubted += usize::from(large == "possible");
+    }
+    assert!(doubted > 0, "no run with a change was the one that failed");
+}
+
 /// Beside the others `test_need` works, and then the whole file runs with each change. What another
 /// test does there every second time, or from some moment on, is not the work of a change.
 #[tokio::test]
