@@ -216,7 +216,7 @@ fn reason(outcome: &Outcome) -> &str {
 /// Processes that run in this folder or have it in their command.
 fn processes_in(base: &Path) -> Vec<String> {
     let output = std::process::Command::new("ps")
-        .args(["-eo", "pid=,args="])
+        .args(["-ewwo", "pid=,args="])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();

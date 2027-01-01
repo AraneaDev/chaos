@@ -269,7 +269,7 @@ fn processes_in(base: &Path) -> Vec<String> {
         all.extend(texts.map(|text| String::from_utf8_lossy(&text).replace('\0', " ")));
     } else {
         let mut ps = std::process::Command::new("ps");
-        let output = ps.args(["-axo", "args="]).output().unwrap();
+        let output = ps.args(["-axwwo", "args="]).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         all.extend(text.lines().map(str::to_string));
     }
