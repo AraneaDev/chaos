@@ -120,8 +120,6 @@ impl World {
                     cores: 5,
                     available: match age {
                         Some(age) if age < Duration::from_millis(500) => 0,
-                        // After that the real machine must not be short as well.
-                        Some(_) => now.total,
                         _ => now.available,
                     },
                     ..now

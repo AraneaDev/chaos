@@ -151,9 +151,19 @@ fn least_ceiling(peak: u64) -> u64 {
     if peak == 0 {
         256 * MB
     } else {
-        peak.saturating_mul(2)
+        peak.saturating_mul(2).max(LEAST_CEILING)
     }
 }
+
+/// On macOS a test that is done before the first look can seem to need next to nothing, and the
+/// pages of the libraries that all share count there as memory of each process. Then twice the peak
+/// can be less than any test uses, and when the machine is short each one would be stopped. To stop
+/// one that uses less than this does not help a machine anyway.
+const LEAST_CEILING: u64 = if cfg!(target_os = "macos") {
+    32 * MB
+} else {
+    0
+};
 
 #[cfg(target_os = "linux")]
 mod memory {
@@ -321,6 +331,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_peak_that_was_hardly_seen_gives_no_ceiling_that_every_test_exceeds_on_a_mac() {
+        assert_eq!(least_ceiling(0), 256 * MB);
+        assert_eq!(least_ceiling(100 * MB), 200 * MB);
+        let small = if cfg!(target_os = "macos") { 32 } else { 2 };
+        assert_eq!(least_ceiling(MB), small * MB);
+    }
+
     #[test]
     fn what_was_there_before_a_process_was_not_started_by_it() {
         let folder = std::env::temp_dir().join(format!("chaos-started-{}", std::process::id()));
