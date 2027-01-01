@@ -12,7 +12,7 @@ use crate::mutant::Outcome;
 use crate::project::{Language, Locator, SetupError, allowed_folder, git, language_off};
 use crate::report::{
     PossibleWeakSpot, ProgressText, Report, Shown, Survivor, copy_is_left, failing, name,
-    next_step, score_of, score_text,
+    next_step, score_text,
 };
 use crate::rust::build::BuildFolders;
 use crate::rust::is_never_audited;
@@ -661,10 +661,7 @@ fn row_of(name: &str, report: &Report) -> TriageRow {
         file: name.to_string(),
         run: report.run.clone(),
         score: report.score,
-        lowest_score: score_of(
-            (report.killed + report.timed_out) as u64,
-            (report.survived + report.not_reached + report.possible) as u64,
-        ),
+        lowest_score: report.lowest_score(),
         score_note: report.score_note.clone(),
         possible: (report.possible > 0).then_some(report.possible),
         worst_possible: report.possible_weak_spots.first().cloned(),

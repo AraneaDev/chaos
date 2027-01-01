@@ -8,6 +8,7 @@ use crate::listen;
 use crate::mutant::{Mutant, Mutator, Outcome, Place};
 use crate::project::Language;
 use crate::reopen::Count;
+use crate::schedule::reason;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -42,6 +43,8 @@ pub enum Seen {
     Possible,
     /// It has no result.
     Nothing,
+    /// It has no result, because nothing could be started for it.
+    NoStart,
 }
 
 impl From<&Outcome> for Seen {
@@ -52,6 +55,7 @@ impl From<&Outcome> for Seen {
             Outcome::Survived { .. } => Seen::Missed,
             Outcome::NotReached => Seen::NotReached,
             Outcome::Possible { .. } => Seen::Possible,
+            Outcome::NotMeasured { reason } if reason::is_no_start(reason) => Seen::NoStart,
             Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => Seen::Nothing,
         }
     }
@@ -242,8 +246,9 @@ impl Live {
                 Seen::Missed => &mut count.survived,
                 Seen::NotReached => &mut count.not_reached,
                 Seen::Possible => &mut count.possible,
-                Seen::Nothing => &mut count.no_result,
+                Seen::Nothing | Seen::NoStart => &mut count.no_result,
             } += 1;
+            count.not_started += usize::from(*seen == Seen::NoStart);
         }
         count
     }
@@ -319,7 +324,7 @@ impl Live {
                     not_reached.add(change, line, says, 0);
                 }
                 Seen::Possible => possible.add(change, change.line, change.says.as_str(), *order),
-                Seen::Caught | Seen::TimedOut | Seen::Nothing => {}
+                Seen::Caught | Seen::TimedOut | Seen::Nothing | Seen::NoStart => {}
             }
         }
         let mut missed = missed.all;

@@ -1095,6 +1095,17 @@ impl Report {
         }
     }
 
+    /// What the score is when all possible weak spots are missed.
+    pub(crate) fn lowest_score(&self) -> Option<u8> {
+        let caught = self.killed + self.timed_out;
+        let ran = caught + self.survived + self.possible;
+        if none_started(ran > 0, self.not_started() > 0) {
+            return None;
+        }
+        let missed = self.survived + self.not_reached + self.possible;
+        score_of(caught as u64, missed as u64)
+    }
+
     /// How many changes have no result because nothing could be started for them.
     pub(crate) fn not_started(&self) -> usize {
         let reasons = self.not_scored.reasons.iter();
