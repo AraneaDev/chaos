@@ -18,7 +18,7 @@ less install.sh
 sh install.sh
 ```
 
-The installer never asks for root. It downloads the binary for your machine with `SHA256SUMS` and `SHA256SUMS.minisig`, and puts it in `~/.local/bin` only when the signature and the checksum both hold (see [The release key](#the-release-key)). Checking needs `minisign` or OpenSSL 3 on your path. Then it runs `chaos check` and hands over to `chaos setup`, which asks on your terminal before each change. Without a terminal and without `--yes`, setup changes nothing, and the installer prints the command to run it later.
+The installer never asks for root. It downloads the binary for your machine with `SHA256SUMS` and `SHA256SUMS.minisig`, and puts it in `~/.local/bin` only when the signature and the checksum both hold (see [The release key](#the-release-key)). Checking needs `minisign` or OpenSSL 3 on your path. Then it runs `chaos check` and hands over to `chaos setup`, which asks on your terminal before each change. Without a terminal and without `--yes`, setup changes nothing, and the installer prints the command to run it later. When setup leaves something (see [Setting up](#setting-up)), it says so and the installer still ends with 0, because Chaos is installed. Any other failure of setup is the exit code of the installer.
 
 | Option | Meaning |
 |---|---|
@@ -89,7 +89,9 @@ Every client but the plugin is given the full path of the binary that runs setup
 
 What setup did is recorded in `installed.json` next to the settings file, as soon as each step is done. Running setup again does not add a second entry. A record from a newer Chaos, or one that cannot be read, stops setup and uninstall with the reason, and is never overwritten.
 
-The exit code is 0 when everything you asked for is done, or was so already. It is 2 when setup left something that you did ask for: an entry `chaos` that runs something else, a file it does not rewrite, a folder it refuses, or a command of `claude` that failed. The text says which and why, and the other steps are done. It is 1 when setup could not go on. A step you say no to does not count, and neither does a setup that only shows what it would offer.
+The exit code is 0 when everything you asked for is done, or was so already. `--yes` asks for every step, and on a terminal you ask for the steps you say yes to, and for the folder of `--code-folder`. It is 2 when one of those was left: an entry `chaos` that runs something else, a file setup does not rewrite, a folder it refuses, or a command of `claude` that failed. When only the plugin could not be installed and `claude mcp add` then worked, that is 0. The text says what was left and why, and the other steps are done. It is 1 when setup could not go on. A setup that only shows what it would offer gives 0.
+
+Running setup again looks at what is there now. What an earlier setup added and is gone is offered again. In Claude Code an entry counts as the one of this binary when it has its path, whatever its arguments are.
 
 ## Updating
 
@@ -116,7 +118,7 @@ chaos uninstall [--yes]
 
 An entry that was changed by hand since, or a file that is no longer valid JSON, is left, and the answer says which and why. Without a record, uninstall removes only the entries that still match what setup writes for this binary, and leaves your settings, the plugin and the binary, with the command for each. A step you say no to stays in the record, for the next `chaos uninstall`.
 
-The exit codes are those of setup: 2 when something was left that you did not say no to, such as an entry that was changed by hand. What is gone already counts as done. So does what uninstall always leaves: the marketplace, a binary that a package manager owns, and without a record your settings, the plugin and the binary.
+The exit codes are those of setup: 2 when something you asked for was left, such as with `--yes` an entry that was changed by hand or a file that cannot be read. What is gone already counts as done. So does what uninstall always leaves: the marketplace, a binary that a package manager owns, and without a record your settings, the plugin and the binary.
 
 ## Use
 

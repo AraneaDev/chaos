@@ -125,6 +125,7 @@ struct Sandbox {
 
 struct Run {
     status: bool,
+    code: Option<i32>,
     text: String,
 }
 
@@ -323,6 +324,7 @@ impl Sandbox {
         }
         Run {
             status: status.success(),
+            code: status.code(),
             text,
         }
     }
@@ -969,6 +971,29 @@ fn from_source_clones_the_github_repository_by_default() {
     assert!(log[2].starts_with("cargo install --locked"), "{log:?}");
     assert_eq!(log[3..], ["check", "setup --yes"]);
     assert!(sandbox.placed());
+}
+
+/// Chaos is installed when setup has left something, and setup has said what.
+#[test]
+fn only_a_setup_that_could_not_go_on_fails_the_install() {
+    for (setup, install) in [(0, 0), (2, 0), (1, 1), (143, 143)] {
+        let sandbox = Sandbox::new();
+        fake_build_tools(&sandbox);
+        fs::write(sandbox.root.path().join("tags"), TAGS).unwrap();
+        let chaos = format!("[ \"$1\" = setup ] || exit 0; echo what setup says; exit {setup}");
+        sandbox.fake(
+            "cargo",
+            &format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --root ] && root=$2; shift; done\n\
+                 mkdir -p \"$root/bin\"\nprintf '#!/bin/sh\\n%s\\n' '{chaos}' > \"$root/bin/chaos\"\n\
+                 chmod +x \"$root/bin/chaos\"\n"
+            ),
+        );
+        let args = ["--from-source", "--yes"];
+        let run = sandbox.run(Path::new(SCRIPT), "", &args, &sandbox.default_path());
+        assert_eq!(run.code, Some(install), "{setup}: {}", run.text);
+        assert!(run.text.contains("what setup says"), "{}", run.text);
+    }
 }
 
 #[test]

@@ -1614,3 +1614,108 @@ fn what_uninstall_cannot_undo_is_something_that_was_left() {
     std::os::unix::fs::symlink("/bin/sh", &machine.ctx.binary).unwrap();
     ends(&machine, Outcome::Left);
 }
+
+/// Setup that looked only at its record would say that there is nothing to do.
+#[test]
+fn a_server_of_the_record_that_is_gone_or_changed_is_noticed() {
+    for published in [false, true] {
+        let machine = Machine::with_clients();
+        if published {
+            machine.publish_plugin();
+        }
+        let state = |name: &str| machine.ctx.home.join("fake-claude").join(name);
+        machine.setup(&mut Answers::All, None);
+        let record = machine.record().unwrap();
+        let before = machine.claude_changes().len();
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+        assert_eq!(outcome, Outcome::Done, "{text}");
+        assert_eq!(machine.claude_changes().len(), before, "{text}");
+
+        // Gone: it comes back, and the record has it once.
+        let there = state(if published { "plugins" } else { "mcp-chaos" });
+        let was = fs::read(&there).unwrap();
+        fs::remove_file(&there).unwrap();
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+        assert_eq!(outcome, Outcome::Done, "{text}");
+        assert_eq!(fs::read(&there).unwrap(), was, "{text}");
+        let mut steps = machine.record().unwrap().steps;
+        assert_eq!(steps.len(), record.steps.len(), "{text}");
+        steps.retain(|step| !record.steps.contains(step));
+        assert_eq!(steps, [], "{text}");
+
+        // It runs something else.
+        if published {
+            machine.another_chaos_first();
+        } else {
+            fs::write(&there, "chaos -- /my/own mcp\n").unwrap();
+        }
+        let before = machine.claude_changes().len();
+        let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+        assert_eq!(outcome, Outcome::Left, "{text}");
+        assert!(!text.contains("that setup did not add"), "{text}");
+        assert_eq!(machine.claude_changes().len(), before, "{text}");
+    }
+}
+
+#[test]
+fn a_recorded_server_that_claude_does_not_tell_about_is_left() {
+    let machine = Machine::with_clients();
+    machine.setup(&mut Answers::All, None);
+    fs::write(machine.ctx.home.join("fake-claude/fail-get"), "").unwrap();
+    let before = machine.claude_changes().len();
+    let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+    assert_eq!(outcome, Outcome::Left, "{text}");
+    assert!(text.contains("the user config is locked"), "{text}");
+    assert_eq!(machine.claude_changes().len(), before, "{text}");
+}
+
+#[test]
+fn without_a_record_uninstall_names_what_it_cannot_read() {
+    let machine = only_cursor();
+    let entry = new_file_text(SERVER, &entry_value(&machine.ctx.binary));
+    let text = format!("// mine\n{entry}");
+    fs::write(machine.cursor(), &text).unwrap();
+    let (outcome, said) = machine.uninstall_ends(&mut Answers::All);
+    assert_eq!(outcome, Outcome::Left, "{said}");
+    assert!(said.contains(machine.cursor().to_str().unwrap()), "{said}");
+    assert_eq!(fs::read_to_string(machine.cursor()).unwrap(), text);
+
+    let machine = Machine::empty();
+    machine.add_claude();
+    let (outcome, said) = machine.uninstall_ends(&mut Answers::All);
+    assert_eq!(outcome, Outcome::Done, "{said}");
+    fs::create_dir_all(machine.ctx.home.join("fake-claude")).unwrap();
+    fs::write(machine.ctx.home.join("fake-claude/fail-get"), "").unwrap();
+    let (outcome, said) = machine.uninstall_ends(&mut Answers::All);
+    assert_eq!(outcome, Outcome::Left, "{said}");
+    assert!(said.contains("the user config is locked"), "{said}");
+}
+
+#[test]
+fn on_a_terminal_only_a_yes_or_a_given_folder_asks_for_something() {
+    let own = r#"{"mcpServers": {"chaos": {"command": "/my/own"}}}"#;
+    let machine = Machine::with_clients();
+    fs::write(machine.desktop(), own).unwrap();
+    fs::write(machine.cursor(), "{ // mine\n}").unwrap();
+    fs::create_dir_all(machine.ctx.home.join("fake-claude")).unwrap();
+    fs::write(machine.ctx.home.join("fake-claude/mcp-chaos"), "/my/own\n").unwrap();
+    fs::create_dir_all(machine.settings().parent().unwrap()).unwrap();
+    fs::write(machine.settings(), "not toml").unwrap();
+    for (folder, expected) in [(None, Outcome::Done), (Some(machine.code()), Outcome::Left)] {
+        let mut ask = scripted(&[]);
+        let (outcome, text) = machine.setup_ends(&mut Answers::Ask(&mut ask), folder);
+        assert_eq!(outcome, expected, "{text}");
+        assert!(text.contains("that runs something else"), "{text}");
+        assert!(text.contains("is left as it is, because"), "{text}");
+    }
+    let (outcome, text) = machine.setup_ends(&mut Answers::All, None);
+    assert_eq!(outcome, Outcome::Left, "{text}");
+
+    let machine = only_cursor();
+    machine.setup(&mut Answers::All, None);
+    fs::write(machine.cursor(), own).unwrap();
+    let mut ask = scripted(&["n"]);
+    let (outcome, text) = machine.uninstall_ends(&mut Answers::Ask(&mut ask));
+    assert_eq!(outcome, Outcome::Done, "{text}");
+    assert!(text.contains("was changed since setup"), "{text}");
+}

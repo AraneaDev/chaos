@@ -384,10 +384,11 @@ hand_over() {
     if [ -n "$code_folder" ]; then
         set -- "$@" --code-folder "$code_folder"
     fi
+    code=0
     if (: </dev/tty) 2>/dev/null; then
-        "$dir/chaos" "$@" </dev/tty
+        "$dir/chaos" "$@" </dev/tty || code=$?
     elif [ "$yes" = 1 ]; then
-        "$dir/chaos" "$@" </dev/null
+        "$dir/chaos" "$@" </dev/null || code=$?
     else
         path_advice
         later="$dir/chaos setup"
@@ -400,6 +401,8 @@ hand_over() {
         say "    $later"
         say ""
     fi
+    # With 2 setup has left something, and said what. Chaos is installed then.
+    [ "$code" = 2 ] || return "$code"
 }
 
 main() {

@@ -8,6 +8,7 @@ use super::super::look::Ground;
 use super::super::state::State;
 use super::super::text::{Shown, many, shown};
 use super::{Hints, is_big, top};
+use crate::setup::{LEFT, Outcome};
 use ratatui::layout::Rect;
 
 pub fn draw(state: &State, c: &mut Canvas) -> Hints {
@@ -172,7 +173,8 @@ fn answer(view: &ConnectView, c: &mut Canvas, area: Rect) -> u16 {
     let (title, edge, text, ink): (&'static str, Ink, Shown, Ink) = match &view.phase {
         Phase::Ready | Phase::Works => ("SETUP", ACCENT, "Working.".into(), QUIET),
         Phase::Asks(question) => ("YOUR ANSWER", LOOK, question.text.clone(), BOLD),
-        Phase::Ended(Ok(())) => ("SETUP", GOOD, "Setup is done.".into(), GOOD),
+        Phase::Ended(Ok(Outcome::Done)) => ("SETUP", GOOD, "Setup is done.".into(), GOOD),
+        Phase::Ended(Ok(Outcome::Left)) => ("SETUP", LOOK, LEFT.into(), LOOK),
         Phase::Ended(Err(error)) => ("SETUP", WRONG, error.clone(), WRONG),
     };
     let field = match &view.phase {

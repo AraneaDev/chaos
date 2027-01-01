@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 pub const RECORD_VERSION: u32 = 1;
 /// The name the server is registered under in every client.
 pub const SERVER: &str = "chaos";
+/// What `claude mcp get` says of a server that it does not have.
+const NO_SERVER: &str = "No MCP server found";
 pub const MARKETPLACE: &str = "aranea";
 pub const MARKETPLACE_SOURCE: &str = "AraneaDev/aranea-marketplace";
 pub const PLUGIN: &str = "chaos@aranea";
@@ -158,10 +160,14 @@ pub struct SetupOptions {
     pub code_folder: Option<PathBuf>,
 }
 
+/// What is said at the end of a setup or uninstall that gives `Outcome::Left`.
+pub const LEFT: &str = "Not everything was done: what was left, and why, is above.";
+
 /// How setup or uninstall ended, when nothing went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// All that was asked for is done, or was so already. A step that got a no was not asked for.
+    /// All that was asked for is done, or was so already. `--yes` asks for every step, and a person
+    /// for those that they say yes to.
     Done,
     /// Something that was asked for was not done, and the text says what and why.
     Left,
@@ -312,6 +318,15 @@ fn in_double_quotes(text: &str) -> String {
     out
 }
 
+/// What a command printed, under a line about it.
+fn printed(output: &str) -> String {
+    if output.is_empty() {
+        "    (it printed nothing)".to_string()
+    } else {
+        indented(output)
+    }
+}
+
 fn indented(text: &str) -> String {
     text.lines()
         .map(|line| format!("    {line}"))
@@ -341,18 +356,23 @@ impl Session<'_, '_> {
         let _ = writeln!(self.out, "{text}");
     }
 
-    /// Says why something that was asked for is not done.
+    /// Something is left without a question about it, which only `--yes` has asked for.
+    fn leave(&mut self) {
+        self.has_left |= matches!(self.answers, Answers::All);
+    }
+
+    /// The same, and says why.
     fn say_left(&mut self, text: &str) {
-        self.has_left = true;
+        self.leave();
         self.say(text);
     }
 
-    fn outcome(&mut self) -> Outcome {
-        if !self.has_left || self.nobody() {
-            return Outcome::Done;
+    fn outcome(&self) -> Outcome {
+        if self.has_left && !self.nobody() {
+            Outcome::Left
+        } else {
+            Outcome::Done
         }
-        self.say("\nNot everything was done: what was left, and why, is above.");
-        Outcome::Left
     }
 
     fn nobody(&self) -> bool {
@@ -383,7 +403,8 @@ impl Session<'_, '_> {
             _ => false,
         };
         if !is_same {
-            self.say_left(&format!(
+            self.has_left = true;
+            self.say(&format!(
                 "{} has changed while this question was open, so nothing was {done}. Run `chaos \
                  {again}` again to be asked about the file as it is now.",
                 file.display()
@@ -506,11 +527,7 @@ impl Session<'_, '_> {
     }
 
     fn failed(&mut self, command: &str, output: &str, why: &str) {
-        let output = if output.is_empty() {
-            "    (it printed nothing)".to_string()
-        } else {
-            indented(output)
-        };
+        let output = printed(output);
         self.say(&format!(
             "`{command}` failed, so nothing was recorded for it.{why} What it printed:\n{output}"
         ));
@@ -574,12 +591,14 @@ impl Session<'_, '_> {
     }
 
     fn claude_code(&mut self, claude: &Claude) -> Result<(), String> {
-        if self.has_step(|s| matches!(s, Step::Plugin { .. } | Step::ClaudeCode { .. })) {
-            self.say("Claude Code: already set up by an earlier `chaos setup`. Nothing to do.\n");
-            return Ok(());
-        }
+        let had_plugin = self.has_step(|s| matches!(s, Step::Plugin { .. }));
+        let had_server = self.has_step(|s| matches!(s, Step::ClaudeCode { .. }));
         let other = self.other_chaos();
         let plugins = claude.run(&["plugin", "list"]);
+        if had_plugin && !plugins.ok {
+            self.cannot_tell("claude plugin list", &plugins.output);
+            return Ok(());
+        }
         if plugins.ok && has_name(&plugins.output, PLUGIN) {
             if let Some(first) = other {
                 let runs = self.bare_chaos_runs(first.as_deref());
@@ -599,16 +618,28 @@ impl Session<'_, '_> {
             return Ok(());
         }
         let server = claude.run(&["mcp", "get", SERVER]);
-        if server.ok {
-            self.has_left |= !mentions_path(&server.output, &self.ctx.binary);
+        if server.ok && mentions_path(&server.output, &self.ctx.binary) {
             self.say(&format!(
-                "Claude Code already has an MCP server `{SERVER}` that setup did not add, so it \
+                "Claude Code already has the MCP server `{SERVER}`, and it runs this binary. \
+                 Nothing to do.\n"
+            ));
+            return Ok(());
+        }
+        if server.ok {
+            self.say_left(&format!(
+                "Claude Code already has an MCP server `{SERVER}` that runs something else, so it \
                  is left as it is:\n{}\nTo point it at this binary, run `claude mcp remove \
                  --scope user {SERVER}` and then `chaos setup` again.\n",
                 indented(&server.output)
             ));
             return Ok(());
         }
+        if had_server && !server.output.contains(NO_SERVER) {
+            self.cannot_tell(&format!("claude mcp get {SERVER}"), &server.output);
+            return Ok(());
+        }
+        // What the record has is gone. It is recorded anew when it is there again.
+        (self.record.steps).retain(|s| !matches!(s, Step::Plugin { .. } | Step::ClaudeCode { .. }));
         // The registration below is as good as the plugin.
         let mut has_failed = false;
         if let Some(first) = other {
@@ -657,6 +688,14 @@ impl Session<'_, '_> {
         self.has_left |= has_failed;
         self.say("");
         Ok(())
+    }
+
+    fn cannot_tell(&mut self, command: &str, output: &str) {
+        self.say_left(&format!(
+            "Claude Code: `{command}` failed, so setup cannot tell whether what it added before is \
+             still there. Nothing was changed. What it printed:\n{}\n",
+            printed(output)
+        ));
     }
 
     /// True when the plugin is installed.
@@ -722,7 +761,7 @@ impl Session<'_, '_> {
                     file.display()
                 )
             } else {
-                self.has_left = true;
+                self.leave();
                 format!(
                     "{name}: {} already has an entry `{SERVER}` that runs something else, so it \
                      is left as it is. To run this binary, change it to:\n{}",
@@ -821,7 +860,8 @@ impl Session<'_, '_> {
             return match check(self.ctx, &entry) {
                 Ok(folder) => Some(folder),
                 Err(why) => {
-                    self.say_left(&format!("{entry} cannot be allowed: {why}."));
+                    self.has_left = true;
+                    self.say(&format!("{entry} cannot be allowed: {why}."));
                     None
                 }
             };
@@ -865,8 +905,8 @@ impl Session<'_, '_> {
         ));
         let (mut doc, bytes) = match read_settings(&file) {
             SettingsFile::Refused(why) => {
-                // `--yes` alone asks for no folder.
-                self.has_left |= given.is_some() || !matches!(self.answers, Answers::All);
+                // Nothing else asks for a folder before the question about it.
+                self.has_left |= given.is_some();
                 self.say(&format!(
                     "{} is left as it is, because {why}. To allow a folder, add it by hand:\n    \
                      allowed_folders = [\"/path/to/your/code\"]",
@@ -978,18 +1018,14 @@ impl Session<'_, '_> {
             return Undone::Kept;
         };
         let server = claude.run(&["mcp", "get", name]);
-        if !server.ok && server.output.contains("No MCP server found") {
+        if !server.ok && server.output.contains(NO_SERVER) {
             self.say(&format!(
                 "Claude Code has no server `{name}` anymore. Nothing to do."
             ));
             return Undone::Gone;
         }
         if !server.ok {
-            let output = if server.output.is_empty() {
-                "    (it printed nothing)".to_string()
-            } else {
-                indented(&server.output)
-            };
+            let output = printed(&server.output);
             self.say_left(&format!(
                 "Claude Code: `claude mcp get {name}` failed, so uninstall cannot tell whether \
                  the server `{name}` is still there. It is left, and stays in the record. Run \
@@ -1197,8 +1233,7 @@ impl Session<'_, '_> {
         };
         if !remove_allowed(&mut doc, value, created_key) {
             self.say(&format!(
-                "allowed_folders in {} no longer holds \"{value}\": it was changed since setup, \
-                 so it is left as it is.",
+                "allowed_folders in {} no longer holds \"{value}\". Nothing to do.",
                 file.display()
             ));
             return Ok(Undone::Gone);
@@ -1234,7 +1269,9 @@ impl Session<'_, '_> {
     fn remove_binary(&mut self, binary: &Path) -> Result<bool, String> {
         if let Some(why) = binary_kept(binary) {
             // The manager of its folder removes it, and one that is gone needs nothing.
-            self.has_left |= managed_by(binary).is_none() && binary.symlink_metadata().is_ok();
+            if managed_by(binary).is_none() && binary.symlink_metadata().is_ok() {
+                self.leave();
+            }
             self.say(&format!("The binary {} is left: {why}.", binary.display()));
             return Ok(true);
         }
@@ -1260,6 +1297,13 @@ impl Session<'_, '_> {
             let server = claude.run(&["mcp", "get", SERVER]);
             if server.ok {
                 self.undo_claude_code(SERVER, None);
+            } else if !server.output.contains(NO_SERVER) {
+                self.say_left(&format!(
+                    "Claude Code: `claude mcp get {SERVER}` failed, so uninstall cannot tell \
+                     whether there is a server `{SERVER}`. If there is, remove it with: claude mcp \
+                     remove --scope user {SERVER}\nWhat it printed:\n{}",
+                    printed(&server.output)
+                ));
             }
             let plugins = claude.run(&["plugin", "list"]);
             if plugins.ok && has_name(&plugins.output, PLUGIN) {
@@ -1273,10 +1317,18 @@ impl Session<'_, '_> {
             .into_iter()
             .flatten()
         {
-            if let JsonFile::Object { root, .. } = read_json(&file)
-                && root.get(SERVERS).and_then(|s| s.get(SERVER)).is_some()
-            {
-                self.undo_json(&file, SERVER, None, (false, false), None)?;
+            match read_json(&file) {
+                JsonFile::Object { root, .. }
+                    if root.get(SERVERS).and_then(|s| s.get(SERVER)).is_some() =>
+                {
+                    self.undo_json(&file, SERVER, None, (false, false), None)?;
+                }
+                JsonFile::Refused(why) => self.say_left(&format!(
+                    "{} is left as it is, because {why}. If it has an entry `{SERVER}`, remove it \
+                     by hand.",
+                    file.display()
+                )),
+                JsonFile::Object { .. } | JsonFile::Missing => {}
             }
         }
         let settings = self.ctx.settings_path();

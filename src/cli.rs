@@ -11,7 +11,7 @@ use crate::report::{ProgressText, Shown, list_json, list_text};
 use crate::runs::RunId;
 use crate::schedule::Progress;
 use crate::setup::{
-    Answers, Context as SetupContext, Outcome as SetupOutcome, SetupOptions, Terminal, setup,
+    Answers, Context as SetupContext, LEFT, Outcome as SetupOutcome, SetupOptions, Terminal, setup,
     uninstall,
 };
 use crate::triage::{MAX_FILES, TIME_LIMIT, TriageRequest, max_files, triage};
@@ -394,7 +394,10 @@ fn answers_for<'a>(yes: bool, terminal: &'a mut Terminal) -> Answers<'a> {
 fn ended(result: Result<SetupOutcome, String>) -> ExitCode {
     match result {
         Ok(SetupOutcome::Done) => ExitCode::SUCCESS,
-        Ok(SetupOutcome::Left) => ExitCode::from(2),
+        Ok(SetupOutcome::Left) => {
+            let _ = print(&format!("\n{LEFT}\n"));
+            ExitCode::from(2)
+        }
         Err(error) => fail(&error),
     }
 }

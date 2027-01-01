@@ -837,7 +837,7 @@ fn setup_asks_here_and_only_y_is_a_yes() {
     type_in(&mut state, "/shop qy");
     let line = Order::Answer(Some("/shop qy".into()));
     assert_eq!(press(&mut state, KeyCode::Enter), [Action::Order(line)]);
-    let end = Event::Setup(Setup::Ended(Ok(())));
+    let end = Event::Setup(Setup::Ended(Ok(crate::setup::Outcome::Done)));
     assert_eq!(state.update(end), [Action::Order(Order::Reload)]);
     let lines: Vec<&str> = state
         .connect

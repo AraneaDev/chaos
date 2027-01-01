@@ -12,6 +12,7 @@ use super::super::state::Event;
 use super::super::text::shown;
 use super::*;
 use crate::mutant::{Mutant, Mutator};
+use crate::setup::Outcome;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -834,6 +835,23 @@ fn setup_is_on_the_screen() {
     same_as_saved("connect-asks", &connecting()[1], SIZES[0]);
 }
 
+#[test]
+fn the_end_of_setup_is_told_as_it_was() {
+    let left = "Not everything was done: what was left, and why, is above.";
+    for (outcome, text, other) in [
+        (Outcome::Done, "Setup is done.", left),
+        (Outcome::Left, left, "Setup is done."),
+    ] {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char('m'));
+        press(&mut state, KeyCode::Enter);
+        state.update(Event::Setup(Setup::Ended(Ok(outcome))));
+        let screen = rows(&drawn(&state, SIZES[1])).join("\n");
+        assert!(screen.contains(text), "{screen}");
+        assert!(!screen.contains(other), "{screen}");
+    }
+}
+
 /// How far two colours are apart, as WCAG counts it: 1 is the same, 21 is black on white.
 fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     let light = |(r, g, b): (u8, u8, u8)| {
@@ -1032,7 +1050,7 @@ fn a_file_that_failed_before_the_first_audit_is_in_the_list() {
 
 #[test]
 fn a_step_of_setup_that_did_not_work_is_not_green() {
-    let text = |says: &str, end: Result<(), String>| {
+    let text = |says: &str, end: Result<Outcome, String>| {
         let mut state = connecting().swap_remove(1);
         press(&mut state, KeyCode::Char('y'));
         state.update(Event::Setup(Setup::Says(says.into())));
@@ -1045,8 +1063,8 @@ fn a_step_of_setup_that_did_not_work_is_not_green() {
     let error = "cannot write /home/sam/.cursor/mcp.json: no access";
     assert!(text("", Err(error.into())).contains("not done"));
     let changed = "/home/sam/.cursor/mcp.json has changed while this question was open.\n";
-    assert!(text(changed, Ok(())).contains("not done"));
-    assert!(text("Added.\n", Ok(())).contains("you said yes"));
+    assert!(text(changed, Ok(Outcome::Left)).contains("not done"));
+    assert!(text("Added.\n", Ok(Outcome::Done)).contains("you said yes"));
 }
 
 #[test]
@@ -1088,7 +1106,7 @@ fn a_later_step_of_setup_does_not_make_an_earlier_one_green() {
                 press(&mut state, KeyCode::Char('y'));
                 says_it(&mut state, "Added.\n");
             }
-            state.update(Event::Setup(Setup::Ended(Ok(()))));
+            state.update(Event::Setup(Setup::Ended(Ok(Outcome::Done))));
             let rows = rows(&drawn(&state, SIZES[0]));
             let row = |name: &str| {
                 let name = format!("{name}  ");

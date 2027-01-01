@@ -3,6 +3,7 @@
 
 use super::input::Field;
 use super::text::{Shown, shown};
+use crate::setup::Outcome;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Debug, Default)]
@@ -32,7 +33,7 @@ pub enum Phase {
     /// A step runs, or the next question is on its way.
     Works,
     Asks(Question),
-    Ended(Result<(), Shown>),
+    Ended(Result<Outcome, Shown>),
 }
 
 #[derive(Debug)]
@@ -48,7 +49,7 @@ pub enum Setup {
     Says(String),
     AsksYes(String),
     AsksLine(String),
-    Ended(Result<(), String>),
+    Ended(Result<Outcome, String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
