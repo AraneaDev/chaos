@@ -1581,7 +1581,92 @@ fn stop_workers_that_start(
     stop_what_starts(world, WORKER, move |number| hit(number).then_some(signal))
 }
 
-/// The same for what has this text in its command. Gives how many there were.
+/// What the system tells of processes. Empty when it is gone.
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use std::fs;
+
+    pub fn ids() -> Vec<i32> {
+        let all = fs::read_dir("/proc").unwrap().flatten();
+        all.filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+            .collect()
+    }
+
+    fn read(pid: i32, file: &str) -> String {
+        let bytes = fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    pub fn command(pid: i32) -> String {
+        read(pid, "cmdline")
+    }
+
+    pub fn environment(pid: i32) -> String {
+        read(pid, "environ")
+    }
+
+    pub fn parent(pid: i32) -> Option<i32> {
+        let status = read(pid, "status");
+        let id = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+        Some(id.trim().parse().unwrap())
+    }
+}
+
+/// As above.
+#[cfg(target_os = "macos")]
+mod system {
+    use std::mem::size_of;
+    use std::ptr::{from_mut, null_mut};
+
+    pub fn ids() -> Vec<i32> {
+        let mut ids = vec![0i32; 16 * 1024];
+        let size = (ids.len() * size_of::<i32>()) as i32;
+        let count = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), size) };
+        assert!(count > 0, "{}", std::io::Error::last_os_error());
+        ids.truncate(count as usize);
+        ids
+    }
+
+    /// The arguments, and then the environment.
+    fn strings(pid: i32) -> Option<(String, String)> {
+        let mut all = vec![0u8; 1024 * 1024];
+        let mut size = all.len();
+        let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let (ids, to) = (name.as_mut_ptr(), all.as_mut_ptr().cast());
+        let status = unsafe { libc::sysctl(ids, 3, to, &mut size, null_mut(), 0) };
+        if status != 0 {
+            return None;
+        }
+        // The number of arguments, the path of the program, zeros, and then each with a zero.
+        let (count, rest) = all.get(..size)?.split_first_chunk()?;
+        let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+        let rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+        let rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+        let rest = String::from_utf8_lossy(rest);
+        let mut each = rest.split('\0');
+        let arguments: Vec<&str> = each.by_ref().take(count).collect();
+        let environment: Vec<&str> = each.collect();
+        Some((arguments.join(" "), environment.join("\n")))
+    }
+
+    pub fn command(pid: i32) -> String {
+        strings(pid).unwrap_or_default().0
+    }
+
+    pub fn environment(pid: i32) -> String {
+        strings(pid).unwrap_or_default().1
+    }
+
+    pub fn parent(pid: i32) -> Option<i32> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>() as i32;
+        let to = from_mut(&mut info).cast();
+        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size) };
+        (got == size).then_some(info.pbi_ppid as i32)
+    }
+}
+
+/// The same for what has this text in its command, as the system tells it. Gives how many there were.
 fn stop_what_starts(
     world: &World,
     what: &'static str,
@@ -1589,24 +1674,16 @@ fn stop_what_starts(
 ) -> tokio::task::JoinHandle<usize> {
     let base = world.base().display().to_string();
     tokio::task::spawn_blocking(move || {
-        let has = |pid: i32, file: &str, text: &str| {
-            let bytes = fs::read(format!("/proc/{pid}/{file}")).unwrap_or_default();
-            String::from_utf8_lossy(&bytes).contains(text)
-        };
+        let is_what = |pid: i32| system::command(pid).contains(what);
         let mut seen = std::collections::HashSet::new();
         while Path::new(&base).exists() && !Path::new(&base).join("over").exists() {
-            for entry in fs::read_dir("/proc").unwrap().flatten() {
-                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                    continue;
-                };
-                if seen.contains(&pid) || !has(pid, "cmdline", what) || !has(pid, "environ", &base)
-                {
+            for pid in system::ids() {
+                let is_ours = || system::environment(pid).contains(&base);
+                if seen.contains(&pid) || !is_what(pid) || !is_ours() {
                     continue;
                 }
                 // Until it starts its own program, a new process looks like the one that made it.
-                let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-                let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
-                if parent.is_none_or(|id| has(id.trim().parse().unwrap(), "cmdline", what)) {
+                if system::parent(pid).is_none_or(is_what) {
                     continue;
                 }
                 seen.insert(pid);
