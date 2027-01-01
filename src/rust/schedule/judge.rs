@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// How many tests may fail with a change without a proof, before nothing is said about it.
+/// With how many changes a test may fail without a proof, before it is not asked any more.
 const MOST_DOUBTFUL: usize = 3;
 /// How often a test that failed once with a change and then passed runs without it, to tell whether
 /// it does that by itself.
@@ -76,22 +76,17 @@ struct Heard {
     passed: usize,
     /// These have to be asked with nothing beside them.
     odd: VecDeque<Odd>,
-    doubtful: BTreeSet<usize>,
     why_not: Option<&'static str>,
 }
 
 impl Heard {
-    /// Notes what `test` answers, and gives back how the change was noticed, if it was.
-    fn note(&mut self, test: usize, answer: Answer) -> Option<Outcome> {
+    /// Notes what a test answers, and gives back how the change was noticed, if it was.
+    fn note(&mut self, answer: Answer) -> Option<Outcome> {
         match answer {
             Answer::Passes => self.passed += 1,
             Answer::Notices(outcome) => return Some(outcome),
-            Answer::Nothing(reason) => {
+            Answer::Nothing(reason) | Answer::Doubtful(reason) => {
                 self.why_not.get_or_insert(reason);
-            }
-            Answer::Doubtful(reason) => {
-                self.why_not.get_or_insert(reason);
-                self.doubtful.insert(test);
             }
         }
         None
@@ -272,12 +267,9 @@ impl<'a, P: Listen> Judge<'a, P> {
             let by = odd.test;
             let answer = self.ask(lane, task, odd).await?;
             heard.odd.pop_front();
-            if let Some(outcome) = heard.note(by, answer) {
+            if let Some(outcome) = heard.note(answer) {
                 *self.last_killer.lock().unwrap() = Some(by);
                 return Ok(Some(Tested::Killed { outcome, by }));
-            }
-            if heard.doubtful.len() >= MOST_DOUBTFUL {
-                return Ok(Some(Tested::Outcome(conclude(heard))));
             }
         }
         Ok(None)

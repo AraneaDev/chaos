@@ -283,7 +283,7 @@ async fn the_tests_of_a_survivor_run_once_more() {
 /// Three tests fail once with the change and never again. The fourth is the slowest, and would
 /// notice it.
 #[tokio::test]
-async fn after_three_doubtful_tests_a_change_is_a_possible_weak_spot() {
+async fn doubtful_tests_do_not_keep_the_others_from_answering() {
     let doubtful = |name: &str| {
         let count = COUNT.replace("count()", &format!("count_{name}()"));
         let count = count.replace("/count\"", &format!("/count_{name}\""));
@@ -303,8 +303,8 @@ async fn after_three_doubtful_tests_a_change_is_a_possible_weak_spot() {
     let three = two + &doubtful("c");
     let mut world = World::with(ADD, &format!("{three}{slow}")).await;
     let audit = world.audit(&[MINUS]).await;
-    let doubtful = ["tests::a", "tests::b", "tests::c"];
-    audit.is_possible(MINUS, Reach::Also, &doubtful);
+    // Nothing may say that `d` does not notice it without having asked.
+    audit.is_killed_by(MINUS, "tests::d");
 }
 
 /// Such as a lock that is gone the next time. `cargo test` would have shown it.
