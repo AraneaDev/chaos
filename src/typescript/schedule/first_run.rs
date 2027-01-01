@@ -142,6 +142,11 @@ async fn judge(
                 output: failed.said.values().cloned().collect::<Vec<_>>().join("\n"),
             });
         }
+        if suspects.is_empty() {
+            // The last run was that of the file as it was.
+            lane.open_again(end.saturating_duration_since(Instant::now()))
+                .await?;
+        }
         let names: Vec<String> = (failed.names().into_iter())
             .filter(|name| !unreliable.contains(name))
             .collect();

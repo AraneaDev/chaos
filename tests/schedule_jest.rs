@@ -218,6 +218,30 @@ fn an_audit_gives_a_full_report() {
     }
 }
 
+/// It runs on the file as it was too, where no mutant can be on. After that there is one new session
+/// for all mutants.
+#[test]
+fn a_test_that_fails_anyway_costs_two_sessions_and_no_more() {
+    let config = "require('node:fs').appendFileSync('OUTSIDE/sessions', '.');\n\
+        module.exports = {};\n";
+    let red = format!("{TESTS}test('red', () => {{ expect(total(1, 1)).toBe(5); }});\n");
+    let audit = |one: &str, two: &str| {
+        let world = World::new(&[
+            ("jest.config.js", config),
+            ("tests/a.test.ts", one),
+            ("tests/b.test.ts", two),
+        ]);
+        let json = world.audit();
+        let count = fs::read_to_string(world.base.join("sessions")).unwrap();
+        (count.len(), json["killed"].clone(), survivors(&json))
+    };
+    let (sessions, killed, survived) = audit(TESTS, TESTS);
+    for (one, two) in [(&*red, TESTS), (TESTS, &*red)] {
+        let wanted = (sessions + 2, killed.clone(), survived.clone());
+        assert_eq!(audit(one, two), wanted);
+    }
+}
+
 #[test]
 fn an_endless_loop_times_out_and_the_next_mutants_are_right() {
     let source = "\

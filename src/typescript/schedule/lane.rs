@@ -236,6 +236,22 @@ impl<'a> Lane<'a> {
         Ok(Ok(()))
     }
 
+    /// Leaves a session open in which mutants can be on, after a first run of the file as it was.
+    /// When that does not work out there is none, and the first job tries again.
+    pub async fn open_again(&mut self, limit: Duration) -> Result<(), Failure> {
+        let ready = self.set_up(self.work.ctx.instrumented, limit).await;
+        // Only jobs come after this.
+        self.begun = Begun::No;
+        match ready {
+            Ok(Ok(())) => Ok(()),
+            Err(Halt::Failed(failure)) => Err(failure),
+            Ok(Err(_)) | Err(Halt::Deadline | Halt::Memory) => {
+                self.close().await;
+                Ok(())
+            }
+        }
+    }
+
     /// Runs the test files without a mutant, for at most `limit`. `None` for those that load
     /// the audited file, and `source` is what that file is. `list` keeps which these are, for when
     /// this runs again. The inner error is what the runner says is wrong, and `None` in there

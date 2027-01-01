@@ -421,6 +421,33 @@ async fn a_test_that_fails_anyway_kills_nothing_and_is_named() {
     assert_eq!(results.tests_used, 2);
 }
 
+/// That test is run on the file as it was, to see who is at fault. No mutant can be on there, so
+/// the mutants need another session after that, and only one.
+#[tokio::test]
+async fn a_test_that_fails_anyway_costs_two_sessions_and_no_more() {
+    let config = "import fs from 'node:fs';\n\
+        fs.appendFileSync('OUTSIDE/sessions', '.');\nexport default {};\n";
+    let red = format!("{TESTS}test('red', () => {{ expect(total(1, 1)).toBe(5); }});\n");
+    for major in VERSIONS {
+        let mut known = None;
+        for (one, two, sessions) in [(TESTS, TESTS, 1), (&*red, TESTS, 3), (TESTS, &*red, 3)] {
+            let what = format!("vitest {major}: {one}{two}");
+            let files = [
+                ("vitest.config.ts", config),
+                ("tests/a.test.ts", one),
+                ("tests/b.test.ts", two),
+            ];
+            let mut world = World::new(major, &files).await;
+            let results = world.audit().await.unwrap();
+            let count = fs::read_to_string(world.base().join("sessions")).unwrap();
+            assert_eq!(count.len(), sessions, "{what}");
+            // Nobody knows what a test that failed would have reached.
+            let letters = letters(&results).replace('?', "N");
+            assert_eq!(*known.get_or_insert(letters.clone()), letters, "{what}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn when_no_test_passes_there_is_an_error() {
     let tests = r#"
