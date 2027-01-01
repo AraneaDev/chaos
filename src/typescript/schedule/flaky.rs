@@ -10,6 +10,7 @@ use crate::left_out::LeftOutTests;
 use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::schedule::bounds::Halt;
+use crate::schedule::repeats::Repeats;
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::{Failure, reason};
 use crate::typescript::session::{JobEnd, Plan, State, TestId};
@@ -23,7 +24,7 @@ pub struct Odd {
     /// The tests that failed without a mutant after the first run, with what ran then.
     failed: HashMap<TestId, Selection>,
     /// What noticed each mutant.
-    caught: BTreeMap<u32, (Selection, By)>,
+    pub caught: BTreeMap<u32, (Selection, By)>,
     /// The tests that failed in the last try of a mutant, and also without it or before they
     /// reached it.
     with: BTreeMap<u32, BTreeSet<TestId>>,
@@ -60,30 +61,13 @@ impl<'a, P: Listen> Round<'a, P> {
         &self,
         lane: &mut Lane<'a>,
         ids: &BTreeSet<u32>,
+        repeats: &mut Repeats<TestId>,
     ) -> Result<(bool, BTreeSet<String>), Failure> {
         let failed = self.odd.lock().unwrap().failed.clone();
         let mut odd = self.fail_now_and_then(lane, &failed).await?;
-        let caught = self.odd.lock().unwrap().caught.clone();
-        let mut again = BTreeSet::new();
-        for (id, (tests, by)) in caught {
-            let outcome = self.tally.lock().unwrap().get(id).cloned();
-            if !matches!(outcome, Some(Outcome::Killed { .. } | Outcome::TimedOut)) {
-                continue;
-            }
-            let in_doubt: Vec<TestId> = match &by {
-                By::Test { id, .. } => failed
-                    .contains_key(id)
-                    .then(|| id.clone())
-                    .into_iter()
-                    .collect(),
-                _ => (tests.iter().filter(|test| odd.contains(*test)).cloned()).collect(),
-            };
-            if in_doubt.is_empty() || self.is_noticed_twice(lane, id, &tests, &by).await? {
-                continue;
-            }
-            odd.extend(in_doubt);
-            again.insert(id);
-        }
+        let mut suspects: HashSet<TestId> = failed.into_keys().collect();
+        // What was noticed twice.
+        let mut sure = BTreeSet::new();
         let is_unconfirmed = |id: &u32| {
             let tally = self.tally.lock().unwrap();
             matches!(
@@ -98,21 +82,60 @@ impl<'a, P: Listen> Round<'a, P> {
         let mut without: BTreeMap<u32, usize> = BTreeMap::new();
         let (mut in_time, mut is_told) = (true, false);
         loop {
+            // The others that were asked can have caught something too.
+            let (has_repeated, more) = self.repeat(lane, repeats).await?;
+            in_time &= has_repeated;
+            suspects.extend(more);
+            let mut again = self
+                .not_noticed_twice(lane, &suspects, &mut odd, &mut sure)
+                .await?;
             let with = self.odd.lock().unwrap().with.clone();
             let has_more = |id: &u32| with[id].len() > without.get(id).copied().unwrap_or(0);
             let unconfirmed = with.keys().copied().filter(is_unconfirmed);
             again.extend(unconfirmed.filter(has_more));
-            if !in_time || (again.is_empty() && is_told) {
+            if again.is_empty() && is_told {
                 break;
             }
             is_told = true;
             without.extend(with.iter().map(|(&id, tests)| (id, tests.len())));
-            in_time = self
-                .ask_others(lane, ids, std::mem::take(&mut again), &odd)
-                .await?;
+            in_time &= self.ask_others(lane, ids, again, &odd).await?;
         }
         self.name_those_without_answer(ids, &odd);
         Ok((in_time, odd.iter().map(ToString::to_string).collect()))
+    }
+
+    /// The caught mutants that a test in doubt had to do with and that are not noticed again, twice
+    /// in a row. That test is odd from now on. The others are `sure`.
+    async fn not_noticed_twice(
+        &self,
+        lane: &mut Lane<'a>,
+        suspects: &HashSet<TestId>,
+        odd: &mut HashSet<TestId>,
+        sure: &mut BTreeSet<u32>,
+    ) -> Result<BTreeSet<u32>, Failure> {
+        let caught = self.odd.lock().unwrap().caught.clone();
+        let mut again = BTreeSet::new();
+        for (id, (tests, by)) in caught {
+            let outcome = self.tally.lock().unwrap().get(id).cloned();
+            let is_caught = matches!(outcome, Some(Outcome::Killed { .. } | Outcome::TimedOut));
+            if !is_caught || sure.contains(&id) {
+                continue;
+            }
+            let in_doubt: Vec<TestId> = match &by {
+                By::Test { id, .. } => suspects.get(id).cloned().into_iter().collect(),
+                _ => (tests.iter().filter(|test| odd.contains(*test)).cloned()).collect(),
+            };
+            if in_doubt.is_empty() {
+                continue;
+            }
+            if self.is_noticed_twice(lane, id, &tests, &by).await? {
+                sure.insert(id);
+                continue;
+            }
+            odd.extend(in_doubt);
+            again.insert(id);
+        }
+        Ok(again)
     }
 
     /// Leaves the tests in doubt out, and tests the mutants of `again` with the others. False when
@@ -212,6 +235,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 let job = Job {
                     mutant: Some(id),
                     tests,
+                    each: &[],
                     limit: before.limit(),
                     place: Where::Untouched,
                     from_start,

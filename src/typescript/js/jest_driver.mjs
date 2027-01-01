@@ -521,9 +521,9 @@ async function run(list, job) {
 }
 
 const runJob = (job) => {
-  const choices = job.specs.map(({ project, file, only, skip }) => [
+  const choices = job.specs.map(({ project, file, only, each, skip }) => [
     fileKey(project, file),
-    { only, skip },
+    { only, each, skip },
   ]);
   return run(job.specs, { ...job, files: Object.fromEntries(choices) });
 };

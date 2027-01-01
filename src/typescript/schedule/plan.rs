@@ -188,6 +188,8 @@ pub enum By {
         id: TestId,
         /// It says itself that it ran out of time, after so many milliseconds.
         timed_out: Option<u64>,
+        /// What the runner says about it.
+        message: String,
     },
     /// A file that does not load, a hook, or an error that nothing caught.
     Error(String),
@@ -260,6 +262,7 @@ fn noticed(result: &JobResult) -> Option<By> {
         return Some(By::Test {
             id: test.id.clone(),
             timed_out: says_so.then_some(test.millis),
+            message: test.message.clone(),
         });
     }
     let error = result.errors.iter().chain(&result.unhandled).next()?;
@@ -434,7 +437,13 @@ mod tests {
         };
         let timed_out = Some(5000);
         let id = failed.id.clone();
-        assert_eq!(by, By::Test { id, timed_out });
+        let message = failed.message.clone();
+        let wanted = By::Test {
+            id,
+            timed_out,
+            message,
+        };
+        assert_eq!(by, wanted);
         // The same tests without a mutant.
         let checked = |end: &JobEnd| Checked::of(end, Duration::ZERO);
         let failing = checked(&end);

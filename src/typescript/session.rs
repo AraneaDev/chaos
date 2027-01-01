@@ -15,8 +15,9 @@
 //! - `{"first": {"files": [..], "skips"}}` runs every test of those of them that load it. The
 //!   answer has in `rest` the files that may load it, or may not.
 //! - `{"extra": {"project", "file"}}` runs one of those.
-//! - `{"run": {"active", "loading", "bail", "specs": [{"project", "file", "only", "skip"}]}}`
-//!   runs tests with a mutant. `only` has ids of the runner and `skip` names.
+//! - `{"run": {"active", "loading", "bail", "specs": [{"project", "file", "only", "each", "skip"}]}}`
+//!   runs tests with a mutant. `only` has ids of the runner and `skip` names. `each` has a mutant
+//!   for each of `only`, and then there is no other.
 //! - `{"close": true}` lets the runner end.
 //!
 //! The answer is `{"result": ..}`, or `{"failed": text}` when nothing could be run. When that is
@@ -521,7 +522,7 @@ impl Session {
         limit: Duration,
         stop: &CancellationToken,
     ) -> JobEnd {
-        self.run_and_keep(None, tests, limit, stop, true).await
+        self.run_and_keep(None, tests, &[], limit, stop, true).await
     }
 
     /// How much time test files get in the first run when only running them tells whether they
@@ -659,14 +660,30 @@ impl Session {
         limit: Duration,
         stop: &CancellationToken,
     ) -> JobEnd {
-        self.run_and_keep(mutant, tests, limit, stop, false).await
+        self.run_and_keep(mutant, tests, &[], limit, stop, false)
+            .await
     }
 
-    /// `keeps` is for `warm_up`.
+    /// Runs `tests`, each with the mutant at the same place in `mutants` switched on, and 0 is none.
+    /// They all run, also when some fail. A mutant that is reached while the file loads is on too
+    /// late.
+    pub async fn run_each(
+        &mut self,
+        tests: &[TestId],
+        mutants: &[u32],
+        limit: Duration,
+        stop: &CancellationToken,
+    ) -> JobEnd {
+        self.run_and_keep(None, tests, mutants, limit, stop, false)
+            .await
+    }
+
+    /// `each` is for `run_each`, and `keeps` for `warm_up`.
     async fn run_and_keep(
         &mut self,
         mutant: Option<u32>,
         tests: &[TestId],
+        each: &[u32],
         limit: Duration,
         stop: &CancellationToken,
         keeps: bool,
@@ -703,7 +720,7 @@ impl Session {
             loading: plan.loading,
             bail: u32::from(mutant.is_some() && self.stops_at_first),
             last: self.only_one && !teardown_fails,
-            specs: self.specs(tests, plan.loading),
+            specs: self.specs(tests, each, plan.loading),
         });
         let mut finished = Vec::new();
         let (answer, starved) = live.ask(&request, Some(limit), stop, &mut finished).await;
@@ -830,7 +847,8 @@ impl Session {
     }
 
     /// The test files in the order of the first run, with which of their tests to run.
-    fn specs<'a>(&'a self, tests: &[TestId], loading: bool) -> Vec<Spec<'a>> {
+    fn specs<'a>(&'a self, tests: &[TestId], each: &[u32], loading: bool) -> Vec<Spec<'a>> {
+        let mutants: HashMap<&TestId, u32> = tests.iter().zip(each.iter().copied()).collect();
         let asked: HashSet<&TestId> = tests.iter().collect();
         let known = || {
             self.first
@@ -846,12 +864,16 @@ impl Session {
                     project: &id.project,
                     file: self.launch.copy.join(&id.file),
                     only: (!loading).then(Vec::new),
+                    each: (!each.is_empty()).then(Vec::new),
                     skip: loading.then(Vec::new),
                 });
                 specs.len() - 1
             });
             if let Some(only) = &mut specs[place].only {
                 only.push(&id.task);
+            }
+            if let Some(each) = &mut specs[place].each {
+                each.push(mutants.get(id).copied().unwrap_or(0));
             }
         }
         if loading {

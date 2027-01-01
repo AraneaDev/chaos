@@ -74,6 +74,9 @@ pub enum Where {
 pub struct Job<'a> {
     pub mutant: Option<u32>,
     pub tests: &'a [TestId],
+    /// For each of `tests` the mutant that is on while it runs, as in `Session::run_each`. Empty
+    /// when that is `mutant` for all.
+    pub each: &'a [u32],
     pub limit: Duration,
     pub place: Where,
     /// Whether the session has to be started with the mutant on.
@@ -507,8 +510,9 @@ impl<'a> Lane<'a> {
         let running = async {
             let began = Instant::now();
             let run = (self.work.bounds)
-                .limited(NO_LIMIT, waits, async |token, _| {
-                    open.session.run(job.mutant, job.tests, limit, &token).await
+                .limited(NO_LIMIT, waits, async |token, _| match job.each {
+                    [] => (open.session.run(job.mutant, job.tests, limit, &token)).await,
+                    each => open.session.run_each(job.tests, each, limit, &token).await,
                 })
                 .await;
             (run, began.elapsed())
@@ -541,7 +545,7 @@ impl<'a> Lane<'a> {
         match &run.result {
             JobEnd::Done(_) | JobEnd::Undecided(_) => {
                 open.compiled.extend(files.into_iter().cloned());
-                if job.mutant.is_none() {
+                if job.mutant.is_none() && job.each.is_empty() {
                     self.work.bounds.watch.note_peak(run.used);
                 }
             }

@@ -81,6 +81,9 @@ pub(super) struct Spec<'a> {
     pub(super) file: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) only: Option<Vec<&'a str>>,
+    /// For each of `only` the mutant that is on while it runs, when that is not the same for all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) each: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) skip: Option<Vec<Named<'a>>>,
 }

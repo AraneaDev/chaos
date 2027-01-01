@@ -661,6 +661,43 @@ test("calls", () => {
     }
 }
 
+/// Fails in one run only. When that is one with a change that no test checks, the change is still no
+/// more than a possible weak spot, and what the same test does check stays caught.
+#[tokio::test]
+async fn a_test_that_fails_very_rarely_hides_no_weak_spot() {
+    let changes = [
+        ("a + b", "a - b"),
+        ("-a", "+a"),
+        ("amount > 100", "amount >= 100"),
+    ];
+    for major in VERSIONS {
+        let mut doubted = 0;
+        for run in 2..8 {
+            let rare = format!(
+                "import {{ appendFileSync, statSync }} from 'node:fs';\n\
+                 import {{ expect, test }} from 'vitest';\n\
+                 import {{ discount, total, unused }} from '../src/price';\n\
+                 test('rare', () => {{\n\
+                   discount(200); unused(1);\n\
+                   expect(total(1, 2)).toBe(3);\n\
+                   appendFileSync('OUTSIDE/runs', '.');\n\
+                   expect(statSync('OUTSIDE/runs').size, 'by chance').not.toBe({run});\n}});\n"
+            );
+            let world = World::new(major, &[("tests/a.test.ts", &rare)]).await;
+            let mut world = world.only(&changes);
+            let results = world.audit().await.unwrap();
+            let all = letters(&results);
+            let of = |(from, to): (&str, &str)| letter(world.outcome(&results, from, to));
+            assert!(!changes[1..].iter().any(|&c| of(c) == 'K'), "{run}: {all}");
+            if results.unreliable_tests.is_empty() {
+                assert_eq!(of(changes[0]), 'K', "{run}: {all}");
+            }
+            doubted += usize::from(changes[1..].iter().any(|&c| of(c) == 'P'));
+        }
+        assert!(doubted > 0, "no run with a change was the one that failed");
+    }
+}
+
 /// Twice in a row on the copy and never on the original, which is no more than chance.
 #[tokio::test]
 async fn a_test_that_fails_twice_by_chance_does_not_stop_the_audit() {

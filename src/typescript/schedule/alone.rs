@@ -35,6 +35,7 @@ impl<'a, P: Listen> Round<'a, P> {
         let job = Job {
             mutant: Some(task.id),
             tests: &tests,
+            each: &[],
             limit: checked.limit(),
             place: Where::Untouched,
             from_start: task.plan.from_start,

@@ -625,7 +625,10 @@ function specOf(name, file) {
 
 async function runJob(job) {
   const files = Object.fromEntries(
-    job.specs.map(({ project, file, only, skip }) => [fileKey(project, file), { only, skip }]),
+    job.specs.map(({ project, file, only, each, skip }) => [
+      fileKey(project, file),
+      { only, each: each && Object.fromEntries(only.map((id, at) => [id, each[at]])), skip },
+    ]),
   );
   return run(specsOf(job.specs), { ...job, files });
 }

@@ -97,11 +97,11 @@ function tell() {
   }
 }
 
-function turnOn() {
-  const { helper, job } = work;
-  if (helper.id === job.active) return;
-  helper.active = job.active;
-  announce(job.active);
+function turnOn(active = work.job.active) {
+  const { helper } = work;
+  if (helper.id === active) return;
+  helper.active = active;
+  announce(active);
 }
 
 const keyOf = (names, nth) => stringify([names, nth]);
@@ -170,9 +170,10 @@ function onEvent({ name, test }, state, global) {
     if (running.size === 0) helper.start();
     // It stays on until this process ends: what a test has changed while it was on can reach it
     // later, in a hook or in the next test.
-    if (!job.loading) turnOn();
-    running.add(test);
     const one = known.get(test);
+    // With `each` every test has a mutant of its own.
+    if (!job.loading) turnOn(job.each?.[job.only.indexOf(one?.task)]);
+    running.add(test);
     if (one) one.hasBegun = true;
   } else if (running.delete(test)) {
     // Tests that run at the same time share what they reach, since nothing tells them apart. Each

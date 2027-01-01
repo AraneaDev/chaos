@@ -6,6 +6,7 @@
 //!   done again in a new session.
 //! - Each mutant runs first what is likely to notice it soon, and then all that can. It has
 //!   survived only when all of that has passed and has reached it.
+//! - Each test that killed has to do so again with one or more of its mutants, see `repeat`.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is
 //!   the work of something outside of the project, and those mutants are tested again.
 
@@ -15,6 +16,7 @@ mod first_run;
 mod flaky;
 mod lane;
 mod plan;
+mod repeat;
 
 use crate::config::Settings;
 use crate::limits::Machine;
@@ -24,6 +26,7 @@ use crate::process::Signal;
 use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
+use crate::schedule::repeats::Repeats;
 use crate::schedule::signals::MOST_RERUNS;
 use crate::schedule::{Failure, Results, Tally, reason, stopped_later_note, why_one_worker};
 use crate::skips::Skips;
@@ -242,11 +245,12 @@ async fn audit<'a, P: Listen>(
         kills: Mutex::default(),
         odd: Mutex::default(),
     };
+    let mut repeats = Repeats::default();
     // Those with a session of their own come last, because each closes the one that is open.
     tasks.sort_by_key(|task| task.plan.from_start);
     let tested: BTreeSet<u32> = tasks.iter().map(|task| task.id).collect();
     let mut checked = round.test_all(lane, tasks).await?;
-    let (settled, odd) = round.settle_odd(lane, &tested).await?;
+    let (settled, odd) = round.settle_odd(lane, &tested, &mut repeats).await?;
     checked &= settled;
     let mut unreliable = seen.unreliable.clone();
     unreliable.extend(odd);
@@ -291,6 +295,7 @@ fn off<'a>(work: &Work<'_>, tests: &'a [TestId], place: Where) -> Job<'a> {
     Job {
         mutant: None,
         tests,
+        each: &[],
         limit: limit(work.first_took()),
         place,
         from_start: false,
@@ -376,6 +381,11 @@ impl<'a, P: Listen> Round<'a, P> {
         }
     }
 
+    /// The same for a run in which no mutant is on from the start.
+    fn place_of_all(&self) -> Where {
+        self.place(&Plan::default())
+    }
+
     /// Tests a mutant. `more` is set when the next one can use a session that starts meanwhile.
     async fn test(&self, lane: &mut Lane<'a>, task: &Task, more: bool) -> Result<Tested, Halt> {
         self.tally.lock().unwrap().trying(task.id);
@@ -400,6 +410,7 @@ impl<'a, P: Listen> Round<'a, P> {
             let mut job = Job {
                 mutant: Some(task.id),
                 tests: &tests,
+                each: &[],
                 limit: checked.as_ref().map_or(limit(cost), Checked::limit),
                 place,
                 from_start: task.plan.from_start,
@@ -491,6 +502,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 By::Test {
                     id,
                     timed_out: Some(after),
+                    ..
                 },
                 JobEnd::Done(result),
             ) => can_be_load(*after, self.known.millis(id), result.starved),
@@ -548,11 +560,7 @@ impl<'a, P: Listen> Round<'a, P> {
         lane: &mut Lane<'a>,
         killed: BTreeMap<Selection, Vec<Task>>,
     ) -> Result<(bool, Vec<Task>), Failure> {
-        let place = if self.known.first.global_setup {
-            Where::New
-        } else {
-            Where::Open
-        };
+        let place = self.place_of_all();
         let ids: HashSet<_> = killed.keys().flat_map(|tests| tests.iter()).collect();
         let union = self.known.first.tests.iter().map(|test| &test.id);
         let union: Selection = Arc::new(union.filter(|id| ids.contains(id)).cloned().collect());

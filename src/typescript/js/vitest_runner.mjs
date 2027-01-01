@@ -88,7 +88,7 @@ export function withChaos(Base) {
       if (chaos.count === 0) chaos.helper.start();
       // It stays on until this worker ends: what a test has changed while it was on can reach
       // it later, in a hook or in the next test.
-      if (!chaos.job.loading) turnOn(chaos);
+      if (!chaos.job.loading) turnOn(chaos, activeFor(chaos, test));
       chaos.running[test.id] = true;
       chaos.count++;
     }
@@ -106,11 +106,17 @@ export function withChaos(Base) {
   };
 }
 
-function turnOn(chaos) {
-  const { helper, job } = chaos;
-  if (helper.id === job.active) return;
-  helper.active = job.active;
+function turnOn(chaos, active = chaos.job.active) {
+  const { helper } = chaos;
+  if (helper.id === active) return;
+  helper.active = active;
   announce(chaos);
+}
+
+// The mutant that is on while this test runs.
+function activeFor({ job, project }, test) {
+  const each = job.files[fileKey(project, test.file.filepath)]?.each;
+  return each?.[test.id] ?? job.active;
 }
 
 // For programs and worker threads that the tests start. See `join` in `chaos_runtime.js`. They

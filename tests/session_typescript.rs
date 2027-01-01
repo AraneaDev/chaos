@@ -318,6 +318,38 @@ test.concurrent("two", async () => expect(total(1, 1)).toBe(2));
     }
 }
 
+#[tokio::test]
+async fn each_test_can_have_a_mutant_of_its_own() {
+    let source = r#"
+import { expect, test } from "vitest";
+import { net, total } from "../src/price";
+test("none", () => { expect(total(1, 2)).toBe(3); expect(net(3)).toBe(2); });
+test("total", () => { expect(net(3)).toBe(2); expect(total(1, 2)).toBe(3); });
+test("net", () => { expect(total(1, 2)).toBe(3); expect(net(3)).toBe(2); });
+"#;
+    for major in VERSIONS {
+        let world = World::new(major, &[("tests/price.test.ts", source)]).await;
+        let (mut session, first) = world.start().await;
+        let total = world.mutant("a + b", "a - b");
+        let net = world.mutant("a - 1", "a + 1");
+        session.stop_at_first(false);
+        let stop = CancellationToken::new();
+        let each = [0, total, net];
+        let end = session.run_each(&all(&first), &each, LIMIT, &stop).await;
+        let (JobEnd::Done(result) | JobEnd::Undecided(result)) = end else {
+            panic!("{end:#?}");
+        };
+        let states: Vec<_> = result.tests.iter().map(|t| t.state).collect();
+        assert_eq!(states, [State::Passed, State::Failed, State::Failed]);
+        assert!(result.tests[1].message.contains("-1"), "{result:#?}");
+        assert!(result.tests[2].message.contains('4'), "{result:#?}");
+        // Nothing of it is there for the next job.
+        let result = done(&mut session, None, &all(&first)).await;
+        assert_eq!(result.failure(), None);
+        session.close().await.unwrap();
+    }
+}
+
 /// Leaves everything behind that a test can leave behind.
 const MESSY: &str = r#"
 import fs from "node:fs";
