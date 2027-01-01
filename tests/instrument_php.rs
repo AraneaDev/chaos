@@ -208,9 +208,9 @@ fn the_pipe_operator_does_the_same() {
 
 /// What the other versions make of the snippets for all of them.
 #[test]
-#[ignore = "needs Docker with php:8.4-cli and php:8.5-cli"]
+#[ignore = "needs Docker with php:8.4-cli, php:8.5-cli and php:8.6-cli"]
 fn newer_versions_do_the_same() {
-    for version in ["8.4", "8.5"] {
+    for version in ["8.4", "8.5", "8.6"] {
         compare(With::Docker(version), SNIPPETS);
     }
 }

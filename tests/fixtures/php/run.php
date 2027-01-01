@@ -76,6 +76,11 @@ function tried(Closure $what): void
 ob_start();
 register_shutdown_function(Run::finish(...), dirname($argv[1]));
 set_error_handler(static function (int $level, string $message, string $file, int $line): bool {
+    // PHP 8.6 says this while it compiles. The file with all mutants in it still has the block that
+    // an edit by hand takes away.
+    if ($message === 'Returning from a finally block is deprecated') {
+        return true;
+    }
     note("error $level $message @$line");
 
     return true;
