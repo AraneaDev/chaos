@@ -341,9 +341,21 @@ impl Machine {
     }
 }
 
-/// Builds Chaos in release mode with `key` as its release key, into `target`.
-fn build(target: &Path, key: &str) -> Vec<u8> {
+/// Builds Chaos in release mode with `key` as its release key, into `target`. From a copy of the
+/// sources in `folder`, because this checkout has the real key in `release/minisign.pub`.
+fn build(folder: &Path, target: &Path, key: &str) -> Vec<u8> {
     let started = Instant::now();
+    fs::create_dir(folder).unwrap();
+    let copied = Command::new("cp")
+        .arg("-R")
+        .args(["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"])
+        .args(["build.rs", "src", "release"])
+        .arg(folder)
+        .current_dir(CHECKOUT)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "the sources could not be copied");
+    fs::write(folder.join("release/minisign.pub"), format!("{key}\n")).unwrap();
     let status = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -353,10 +365,9 @@ fn build(target: &Path, key: &str) -> Vec<u8> {
             "--bin",
             "chaos",
         ])
-        .current_dir(CHECKOUT)
+        .current_dir(folder)
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
-        .env("CHAOS_RELEASE_KEY", key)
         .status()
         .unwrap();
     assert!(status.success(), "the build with the test key failed");
@@ -415,7 +426,7 @@ fn install_set_up_update_and_uninstall_leave_the_home_as_it_was_and_from_source_
     let target = std::env::var_os("CHAOS_INSTALL_PATH_TARGET")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(CHECKOUT).join("target/install-path"));
-    let first = build(&target, &signer.public);
+    let first = build(&root.join("sources"), &target, &signer.public);
     let mut second = first.clone();
     second.extend_from_slice(MARKER);
     let asset = asset_name(std::env::consts::OS, std::env::consts::ARCH)
