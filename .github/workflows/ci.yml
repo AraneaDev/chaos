@@ -16,20 +16,25 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # The whole test suite takes hours in one job, so it is in parts that run side by side.
+  # scripts/ci-tests.sh says which test file is in which part. The parts `php` and `rust` have jobs
+  # of their own below.
   check:
-    name: ${{ matrix.os }} / python ${{ matrix.python }} / pytest ${{ matrix.pytest }}
+    name: ${{ matrix.os }} / ${{ matrix.part }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.11", "3.14", "3.15"]
+        part: [rest, typescript, typescript-audits, deep]
+        python: ["3.14"]
         pytest: ["9.2.0"]
         include:
+          # The files that run Python, again with the other versions.
+          - { os: ubuntu-latest, part: python 3.11, python: "3.11", pytest: "9.2.0" }
+          - { os: ubuntu-latest, part: python 3.15, python: "3.15", pytest: "9.2.0" }
           # The oldest pytest that Chaos supports.
-          - os: ubuntu-latest
-            python: "3.14"
-            pytest: "9.0.3"
+          - { os: ubuntu-latest, part: pytest 9.0.3, python: "3.14", pytest: "9.0.3" }
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -72,9 +77,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
 
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --no-fail-fast
+      - if: matrix.part == 'rest'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --no-fail-fast --lib --bins
+          cargo test --doc
+
+      - name: Run the tests of this part
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          case $PART in
+          python* | pytest*) PART=--python ;;
+          esac
+          tests=$(scripts/ci-tests.sh "$PART")
+          # shellcheck disable=SC2086
+          cargo test --no-fail-fast $tests
 
   # Every supported PHP with every PHPUnit that runs on it.
   php:
@@ -90,6 +109,10 @@ jobs:
           # PHPUnit 13 needs PHP 8.4.
           - php: "8.3"
             phpunit: "13"
+          # Machines with macOS are few, so only the oldest and the newest pair runs there.
+          - { os: macos-latest, php: "8.4" }
+          - { os: macos-latest, php: "8.5" }
+          - { os: macos-latest, php: "8.6", phpunit: "12" }
     env:
       CHAOS_TEST_PHPUNIT: ${{ matrix.phpunit }}
     steps:
@@ -110,7 +133,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
 
-      - run: cargo test --no-fail-fast --test instrument_php --test session_php --test schedule_php --test samples_php
+      - run: cargo test --no-fail-fast $(scripts/ci-tests.sh php)
 
   # The oldest Rust that Chaos supports, and the newest. Chaos itself is built with the pinned one.
   rust:
@@ -134,7 +157,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.3
 
-      - run: cargo test --test instrument_rust --test build_rust --test session_rust --test schedule_rust --test doctests_rust --test samples_rust
+      - run: cargo test --no-fail-fast $(scripts/ci-tests.sh rust)
 
   # install.sh checks the signature with minisign when it is on the PATH, else with OpenSSL.
   # The other jobs have no minisign, so this one checks the minisign path for real.
@@ -195,3 +218,15 @@ jobs:
       - run: cargo build --release --target x86_64-unknown-linux-musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
+
+  all-checks:
+    name: all-checks
+    if: always()
+    needs: [check, php, rust, install-with-minisign, musl]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
