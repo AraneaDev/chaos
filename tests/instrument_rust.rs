@@ -695,21 +695,14 @@ fn a_cleared_environment_does_not_turn_it_off() {
 fn it_is_told_before_main_however_it_is_linked() {
     let asks = Asks::new();
     let on = |text: &str| assert!(text.contains("true"), "{text}");
-    asks.build(
-        "small",
-        &["-O", "-C", "lto=fat", "-C", "link-arg=-Wl,--gc-sections"],
-    );
+    let drops = if cfg!(target_os = "macos") {
+        "link-arg=-Wl,-dead_strip"
+    } else {
+        "link-arg=-Wl,--gc-sections"
+    };
+    asks.build("small", &["-O", "-C", "lto=fat", "-C", drops]);
     on(&asks.run("small", &["cleared"]).0);
-    asks.build(
-        "tests",
-        &[
-            "--test",
-            "--crate-type",
-            "cdylib",
-            "-C",
-            "link-arg=-Wl,--gc-sections",
-        ],
-    );
+    asks.build("tests", &["--test", "--crate-type", "cdylib", "-C", drops]);
     on(&asks.run("tests", &["--nocapture"]).0);
     asks.build("library.so", &["--crate-type", "cdylib"]);
     let library = asks.path("library.so");
