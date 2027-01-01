@@ -14,6 +14,7 @@ use crate::schedule::Results;
 use crate::skips::SkippedTests;
 use crate::switches::LeftOut;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod gone;
 mod index;
 
 use index::{Entry, Index};
@@ -43,11 +45,13 @@ const MOST_BYTES: u64 = MOST_GIGABYTES * 1_000_000_000;
 /// On a disk with less room than `LITTLE_ROOM`.
 const MOST_MEGABYTES_THEN: u64 = 500;
 const LITTLE_ROOM: u64 = MOST_BYTES;
-/// The newest run of a file that is not there stays for half a year: the file can be on a drive that
-/// is not mounted now, or on another branch.
+/// The newest run of a file that is not there stays until half a year after its audit: the file can
+/// be on a drive that is not mounted now, or on another branch. Nobody knows since when it is gone.
 const GONE_FOR: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 /// For so many runs a save looks whether the file is there, since a drive can be slow.
 const LOOKED_FOR: usize = 100;
+/// A run that is this much later than now, in seconds, was saved while the clock was wrong.
+const CLOCK_STEP: u64 = 60;
 /// What an audit that was killed while it saved has left can go after this long.
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 const UNFINISHED: &str = ".new-";
@@ -321,9 +325,14 @@ pub struct Head {
     #[serde(default)]
     complete: bool,
     #[serde(default)]
+    left_tests_out: bool,
+    #[serde(default)]
     limit: Limit,
     #[serde(default)]
     fingerprint: Option<String>,
+    /// The time of its file, in seconds and nanoseconds.
+    #[serde(skip)]
+    written: (i64, i64),
 }
 
 impl Head {
@@ -331,6 +340,30 @@ impl Head {
     pub fn is_whole(&self) -> bool {
         self.limit == Limit::default()
     }
+
+    /// Whether a later audit that sees the project as `fingerprint` says can use its results.
+    fn is_for_reuse(&self, fingerprint: &str) -> bool {
+        !fingerprint.is_empty() && self.fingerprint.as_deref() == Some(fingerprint)
+    }
+
+    /// The greatest is the newest.
+    fn order(&self, now: u64) -> (u64, (i64, i64), &str) {
+        (believed(self.saved_at, now), self.written, &self.id.0)
+    }
+}
+
+/// Whether what a run missed counts for a later audit too: every test that could catch it was run.
+pub(crate) fn has_run_all(partial: bool, left_tests_out: bool) -> bool {
+    !partial && !left_tests_out
+}
+
+/// When a run was saved, or 0 when that is still to come. Otherwise it would stay the newest of its
+/// file, and hide every audit after it.
+fn believed(saved_at: u64, now: u64) -> u64 {
+    if saved_at > now.saturating_add(CLOCK_STEP) {
+        return 0;
+    }
+    saved_at
 }
 
 /// When a run was last saved or removed. Nothing when there is none.
@@ -365,7 +398,8 @@ fn below_in(cache: &Path, below: &Path, read: &mut HashMap<RunId, Option<Head>>)
     let heads = read.values().flatten();
     let heads = heads.filter(|head| head.file.starts_with(below)).cloned();
     let mut heads: Vec<Head> = heads.collect();
-    heads.sort_by(|a, b| (b.saved_at, &b.id.0).cmp(&(a.saved_at, &a.id.0)));
+    let now = now();
+    heads.sort_by(|a, b| b.order(now).cmp(&a.order(now)));
     heads
 }
 
@@ -405,14 +439,13 @@ fn ids_in(folder: &Path) -> impl Iterator<Item = RunId> + use<> {
     entries.filter_map(|entry| id_of(entry.file_name().to_str()?))
 }
 
+/// Nothing for a name that only looks like one, as with capitals.
 fn id_of(name: &str) -> Option<RunId> {
-    name.strip_suffix(".json")?.parse().ok()
+    let text = name.strip_suffix(".json")?;
+    text.parse().ok().filter(|id: &RunId| id.0 == text)
 }
 
 fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<SavedRun> {
-    if fingerprint.is_empty() {
-        return Vec::new();
-    }
     let Some(folder) = folder_if_there(cache) else {
         return Vec::new();
     };
@@ -420,24 +453,19 @@ fn earlier_in(cache: &Path, root: &Path, file: &Path, fingerprint: &str) -> Vec<
     let entries: Vec<Entry> = ids_in(&folder)
         .filter_map(|id| Entry::of(&folder, id))
         .collect();
-    let mut runs: Vec<SavedRun> = index::heads(&folder, &entries)
+    let mut heads: Vec<Head> = index::heads(&folder, &entries)
         .into_values()
-        .filter(|head| {
-            head.root == root
-                && head.file == file
-                && head.fingerprint.as_deref() == Some(fingerprint)
-        })
-        .filter_map(|head| load_in(cache, &head.id).ok())
-        .filter(|run| {
-            run.root == root && run.file == file && run.fingerprint.as_deref() == Some(fingerprint)
-        })
+        .filter(|head| head.root == root && head.file == file && head.is_for_reuse(fingerprint))
         .collect();
-    runs.sort_by(|a, b| {
-        b.saved_at
-            .cmp(&a.saved_at)
-            .then_with(|| b.id.0.cmp(&a.id.0))
-    });
-    runs
+    let now = now();
+    heads.sort_by(|a, b| b.order(now).cmp(&a.order(now)));
+    let runs = heads
+        .iter()
+        .filter_map(|head| load_in(cache, &head.id).ok());
+    runs.filter(|run| {
+        run.root == root && run.file == file && run.fingerprint.as_deref() == Some(fingerprint)
+    })
+    .collect()
 }
 
 fn cache() -> Result<PathBuf, RunError> {
@@ -535,22 +563,48 @@ fn clear_to(folder: &Path, saved: &Path, most_bytes: u64) {
             runs.extend(Entry::of(folder, id));
         }
     }
-    let order = |run: &Entry| (run.path == saved, run.changed);
-    runs.sort_unstable_by(|a, b| (order(b), &b.path).cmp(&(order(a), &a.path)));
     let index = Index::read(folder, &runs);
+    let now = now();
+    runs.sort_by_cached_key(|run| {
+        // Without a head there is only the time of the file.
+        let of_file = || u64::try_from(run.stamp.0).unwrap_or(0);
+        let at = index
+            .heads
+            .get(&run.id)
+            .map_or_else(of_file, |h| h.saved_at);
+        Reverse((
+            run.path == saved,
+            believed(at, now),
+            run.stamp,
+            run.id.0.clone(),
+        ))
+    });
 
-    let (newest, others) = newest_of_files(&runs, &index.heads);
-    let gone = of_gone_files(&newest, &index.heads);
     let recent: HashSet<&RunId> = runs.iter().take(KEPT).map(|run| &run.id).collect();
-    let stays = |run: &&Entry| recent.contains(&run.id);
+    let (newest, others) = newest_of_files(&runs, &index.heads);
+    let (others, mut removed): (Vec<&Entry>, Vec<&Entry>) =
+        (others.into_iter()).partition(|run| recent.contains(&run.id));
+    let size = |runs: &[&Entry]| runs.iter().map(|run| run.bytes).sum::<u64>();
+
+    let is_old = |run: &Entry| {
+        let head = index.heads.get(&run.id);
+        head.is_some_and(|head| now.saturating_sub(head.saved_at) > GONE_FOR.as_secs())
+    };
+    // Otherwise a file that is gone makes no difference yet.
+    let has_too_much = size(&newest) + size(&others) > most_bytes;
+    let may_go = |run: &&&Entry| run.path != saved && (has_too_much || is_old(run));
+    let files = some_of(newest.iter().filter(may_go).collect())
+        .filter_map(|run| Some((run.id.clone(), index.heads.get(&run.id)?.file.clone())));
+    let gone = gone::among(files.collect());
     let (gone, newest): (Vec<&Entry>, Vec<&Entry>) =
         (newest.into_iter()).partition(|run| gone.contains(&run.id));
-    let (others, mut removed): (Vec<&Entry>, Vec<&Entry>) =
-        others.into_iter().chain(gone).partition(stays);
+    let (old, gone): (Vec<&Entry>, Vec<&Entry>) =
+        (gone.into_iter()).partition(|run| is_old(run) && !recent.contains(&run.id));
+    removed.extend(old);
 
-    // The newest first, so that what is at the end goes first.
-    let mut left: Vec<&Entry> = newest.into_iter().chain(others).collect();
-    let mut bytes: u64 = left.iter().map(|run| run.bytes).sum();
+    // What is at the end goes first.
+    let mut left = [newest, gone, others].concat();
+    let mut bytes = size(&left);
     while bytes > most_bytes
         && let Some(run) = left.pop_if(|run| run.path != saved)
     {
@@ -565,8 +619,9 @@ fn clear_to(folder: &Path, saved: &Path, most_bytes: u64) {
 }
 
 /// Of `runs`, the newest first: those that say the most of their file, and the others. Besides the
-/// newest that is the newest of the whole file, which the app shows, and the newest that did not stop
-/// early either, which the next audit can use again.
+/// newest that is the newest of the whole file, which the app shows, and the newest that the next
+/// audit can use again, for what was caught and for what was missed. Each version has its own, since
+/// it cannot read those of another.
 fn newest_of_files<'a>(
     runs: &'a [Entry],
     heads: &HashMap<RunId, Head>,
@@ -576,29 +631,27 @@ fn newest_of_files<'a>(
         let Some(head) = heads.get(&run.id) else {
             return false;
         };
-        let mut is_new = |kind: &'static str| seen.insert((&head.root, &head.file, kind));
-        let is_newest = is_new("any");
-        let is_newest_whole = head.is_whole() && is_new("whole");
-        let is_newest_complete = head.complete && is_new("complete");
-        is_newest || is_newest_whole || is_newest_complete
+        let mut is_new =
+            |kind: &'static str| seen.insert((head.version, &head.root, &head.file, kind));
+        let fingerprint = head.fingerprint.as_deref().unwrap_or_default();
+        let is_for_reuse = head.complete && head.is_for_reuse(fingerprint);
+        let has_run_all = has_run_all(!head.complete, head.left_tests_out);
+        // All of them are asked, so that each kind knows what it has.
+        [
+            is_new("any"),
+            head.is_whole() && is_new("whole"),
+            is_for_reuse && is_new("caught"),
+            is_for_reuse && has_run_all && is_new("missed"),
+        ]
+        .contains(&true)
     })
 }
 
-/// Those of files that have been gone for long. It looks for some each time, anywhere among them, so
-/// all get their turn.
-fn of_gone_files(newest: &[&Entry], heads: &HashMap<RunId, Head>) -> HashSet<RunId> {
-    let is_old = |run: &&&Entry| run.changed.elapsed().is_ok_and(|age| age > GONE_FOR);
-    let old: Vec<&&Entry> = newest.iter().filter(is_old).collect();
-    let start = random_u32() as usize % old.len().max(1);
-    let some = old.iter().cycle().skip(start);
-    let some = some.take(old.len().min(LOOKED_FOR));
-    let is_gone = |run: &&&&Entry| {
-        let file = heads
-            .get(&run.id)
-            .map(|head| fs::symlink_metadata(&head.file));
-        file.is_some_and(|file| file.is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
-    };
-    some.filter(is_gone).map(|run| run.id.clone()).collect()
+/// As many as a save looks for, anywhere among them, so that all get their turn.
+fn some_of<T: Copy>(all: Vec<T>) -> impl Iterator<Item = T> {
+    let start = random_u32() as usize % all.len().max(1);
+    let count = all.len().min(LOOKED_FOR);
+    (0..count).map(move |at| all[(start + at) % all.len()])
 }
 
 fn load_in(cache: &Path, id: &RunId) -> Result<SavedRun, RunError> {
@@ -903,7 +956,7 @@ mod tests {
         for name in ["aaaaaa", "bbbbbb", "cccccc", "dddddd"] {
             save_in(tmp.path(), run(name)).unwrap();
         }
-        grow("aaaaaa", 10, 400);
+        grow("aaaaaa", 10_000, 400);
         grow("bbbbbb", 800_000_000, 300);
         grow("cccccc", 1_199_000_000, 200);
         grow("dddddd", 800_000_000, 100);
@@ -923,6 +976,10 @@ mod tests {
 
     /// As if it was saved so many seconds ago, without removing anything.
     fn put(cache: &Path, run: &SavedRun, seconds: u64) {
+        let run = &SavedRun {
+            saved_at: now() - seconds,
+            ..run.clone()
+        };
         let path = path_in(&folder_in(cache).unwrap(), &run.id);
         fs::write(&path, serde_json::to_vec(run).unwrap()).unwrap();
         let file = fs::File::options().write(true).open(path).unwrap();
@@ -934,7 +991,16 @@ mod tests {
         SavedRun {
             file: file.into(),
             limit: Limit::default(),
+            fingerprint: Some("f1".into()),
+            saved_at: now(),
             ..run(name)
+        }
+    }
+
+    /// So many newer runs of another file that only what is kept for its file is left.
+    fn put_others(cache: &Path) {
+        for n in 0..KEPT {
+            put(cache, &whole(&format!("d{n:05x}"), "/p/z.py"), 2);
         }
     }
 
@@ -1008,6 +1074,122 @@ mod tests {
         let left = names(&cache.join("chaos/runs"));
         let left: Vec<_> = left.iter().filter(|name| name.starts_with("aa")).collect();
         assert_eq!(left, ["aaaaa2.json", "aaaaa4.json", "aaaaa6.json"]);
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_used_again_does_not_push_out_one_that_can() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        put(cache, &whole("aaaaa1", "/p/a.py"), 9900);
+        let left_out = SavedRun {
+            left_tests_out: true,
+            ..whole("aaaaa2", "/p/a.py")
+        };
+        put(cache, &left_out, 9800);
+        for (name, fingerprint) in [("aaaaa3", None), ("aaaaa4", Some(String::new()))] {
+            let run = SavedRun {
+                fingerprint,
+                ..whole(name, "/p/a.py")
+            };
+            put(cache, &run, 9700);
+        }
+        put_others(cache);
+        save_in(cache, whole("eeeeee", "/p/z.py")).unwrap();
+        let earlier = earlier_in(cache, Path::new("/p"), Path::new("/p/a.py"), "f1");
+        let ids: Vec<&str> = earlier.iter().map(|run| run.id.0.as_str()).collect();
+        assert_eq!(ids, ["aaaaa2", "aaaaa1"]);
+    }
+
+    #[test]
+    fn the_newest_is_the_one_that_was_saved_last_whatever_the_time_of_its_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        put(cache, &whole("aaaaa1", "/p/a.py"), 9000);
+        put(cache, &whole("aaaaa2", "/p/a.py"), 8000);
+        // The clock was wrong then.
+        put(cache, &whole("bbbbb1", "/p/b.py"), 7000);
+        let later = SavedRun {
+            saved_at: now() + 1_000_000,
+            ..whole("bbbbb2", "/p/b.py")
+        };
+        save_in(cache, later).unwrap();
+        let heads = below_in(cache, Path::new("/p/b.py"), &mut HashMap::new());
+        let ids: Vec<&str> = heads.iter().map(|head| head.id.0.as_str()).collect();
+        assert_eq!(ids, ["bbbbb1", "bbbbb2"]);
+        // As after a copy of the folder.
+        let touch = |name: &str, seconds: u64| {
+            let path = path_in(&folder_in(cache).unwrap(), &id(name));
+            let file = fs::File::options().write(true).open(path).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(seconds);
+            file.set_modified(at).unwrap();
+        };
+        touch("aaaaa1", 100);
+        touch("aaaaa2", 200);
+        put_others(cache);
+        save_in(cache, whole("eeeeee", "/p/z.py")).unwrap();
+        let left = ["aaaaa1", "aaaaa2", "bbbbb1", "bbbbb2"].map(|name| is_there(cache, name));
+        assert_eq!(left, [false, true, true, false]);
+    }
+
+    #[test]
+    fn a_run_of_another_version_does_not_push_out_one_of_this() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        put(cache, &whole("aaaaaa", "/p/a.py"), 9000);
+        let other = SavedRun {
+            version: VERSION + 1,
+            ..whole("bbbbbb", "/p/a.py")
+        };
+        put(cache, &other, 8000);
+        put_others(cache);
+        save_in(cache, whole("eeeeee", "/p/z.py")).unwrap();
+        let left = names(&folder_in(cache).unwrap());
+        let left: Vec<_> = left.iter().filter(|name| !name.starts_with('d')).collect();
+        assert_eq!(left, ["aaaaaa.json", "bbbbbb.json", "eeeeee.json"]);
+    }
+
+    #[test]
+    fn a_name_that_chaos_does_not_give_is_no_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        put(cache, &whole("aaaaaa", "/p/a.py"), 9000);
+        put(cache, &whole("abcdef", "/p/b.py"), 8000);
+        let folder = folder_in(cache).unwrap();
+        fs::write(folder.join("ABCDEF.json"), "mine").unwrap();
+        let size = fs::metadata(folder.join("abcdef.json")).unwrap().len();
+        clear_to(&folder, &path_in(&folder, &id("aaaaaa")), size * 2);
+        assert_eq!(
+            names(&folder),
+            ["ABCDEF.json", "aaaaaa.json", "abcdef.json"]
+        );
+        assert_eq!(ids_in(&folder).count(), 2);
+    }
+
+    #[test]
+    fn an_index_that_is_far_too_large_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        put(cache, &whole("aaaaaa", "/p/a.py"), 9000);
+        let index = folder_in(cache).unwrap().join(index::INDEX);
+        let file = fs::File::create(&index).unwrap();
+        file.set_len(300_000_000).unwrap();
+        save_in(cache, whole("bbbbbb", "/p/b.py")).unwrap();
+        let text = fs::read_to_string(&index).unwrap();
+        assert_eq!(text.lines().count(), 2, "{}", text.len());
+    }
+
+    #[test]
+    fn over_the_limit_runs_of_files_that_are_gone_go_before_those_of_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let there = tmp.path().join("there.py");
+        fs::write(&there, "").unwrap();
+        put(&cache, &whole("aaaaaa", there.to_str().unwrap()), 9000);
+        put(&cache, &whole("bbbbbb", "/gone/b.py"), 8000);
+        let folder = folder_in(&cache).unwrap();
+        let saved = save_in(&cache, whole("cccccc", "/gone/c.py")).unwrap();
+        clear_to(&folder, &path_in(&folder, &saved), 6000);
+        assert_eq!(names(&folder), ["aaaaaa.json", "cccccc.json"]);
     }
 
     #[test]
@@ -1180,7 +1362,7 @@ mod tests {
                         save_in(cache, run(&format!("{thread}{n:05x}"))).unwrap();
                         // All want the same one, and each gets its own.
                         let wanted = SavedRun {
-                            saved_at: thread * 1000 + n,
+                            saved_at: now() - thread * 100 - n,
                             ..run(&format!("f{n:05x}"))
                         };
                         let got = save_in(cache, wanted.clone()).unwrap();

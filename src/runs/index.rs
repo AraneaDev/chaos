@@ -17,10 +17,11 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// With another number when a line gets to say more, since a Chaos of before would leave that out.
 pub(super) const INDEX: &str = "index-1.jsonl";
+/// Far more than it takes for all runs that are kept. A larger one is not read, and made again.
+const MOST_BYTES: u64 = 256 * 1024 * 1024;
 /// So many runs are read as quickly as the index is.
 const FEW: usize = 50;
 
@@ -29,9 +30,9 @@ const FEW: usize = 50;
 pub(super) struct Entry {
     pub id: RunId,
     pub path: PathBuf,
-    pub changed: SystemTime,
     pub bytes: u64,
-    stamp: (i64, i64),
+    /// That time in seconds and nanoseconds.
+    pub stamp: (i64, i64),
 }
 
 impl Entry {
@@ -41,14 +42,17 @@ impl Entry {
         Some(Entry {
             id,
             path,
-            changed: about.modified().ok()?,
             bytes: about.len(),
             stamp: (about.mtime(), about.mtime_nsec()),
         })
     }
 
     fn head(&self) -> Option<Head> {
-        head_of(&self.path).filter(|head| head.id == self.id)
+        let head = head_of(&self.path).filter(|head| head.id == self.id)?;
+        Some(Head {
+            written: self.stamp,
+            ..head
+        })
     }
 }
 
@@ -75,13 +79,19 @@ pub(super) struct Index {
     new: HashSet<RunId>,
     /// How many lines there are, also of runs that are gone.
     lines: usize,
+    is_too_large: bool,
 }
 
 impl Index {
     pub fn read(folder: &Path, entries: &[Entry]) -> Index {
         let mut text = Vec::new();
         // Without it every run is read.
-        let _ = open(&folder.join(INDEX)).and_then(|mut file| file.read_to_end(&mut text));
+        let file = open(&folder.join(INDEX)).ok();
+        let size = file.as_ref().and_then(|file| file.metadata().ok());
+        let is_too_large = size.is_some_and(|about| about.len() > MOST_BYTES);
+        if let Some(file) = file.filter(|_| !is_too_large) {
+            let _ = file.take(MOST_BYTES).read_to_end(&mut text);
+        }
         let lines = text.split(|byte| *byte == b'\n');
         let lines: Vec<&[u8]> = lines.filter(|line| !line.is_empty()).collect();
         let told = lines
@@ -94,11 +104,16 @@ impl Index {
             heads: HashMap::with_capacity(entries.len()),
             new: HashSet::new(),
             lines: lines.len(),
+            is_too_large,
         };
         for entry in entries {
             let line = told.remove(&entry.id);
             let line = line.filter(|l| (l.bytes, l.stamp) == (entry.bytes, entry.stamp));
-            let head = line.map(|line| line.head).or_else(|| {
+            let told = line.map(|line| Head {
+                written: entry.stamp,
+                ..line.head
+            });
+            let head = told.or_else(|| {
                 let head = entry.head()?;
                 index.new.insert(entry.id.clone());
                 Some(head)
@@ -114,7 +129,7 @@ impl Index {
     /// the file is made again.
     pub fn write(&self, folder: &Path, left: &[&Entry]) -> io::Result<()> {
         let path = folder.join(INDEX);
-        if self.lines > 2 * left.len() + 200 {
+        if self.is_too_large || self.lines > 2 * left.len() + 200 {
             let name = format!("{UNFINISHED}{}-{:08x}", std::process::id(), random_u32());
             let unfinished = folder.join(name);
             let written = write_new(&unfinished, &self.text(left.iter().copied())?)
