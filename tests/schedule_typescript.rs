@@ -4,6 +4,7 @@ mod common;
 
 use chaos::config::{Settings, UserSettings};
 use chaos::find::FindOptions;
+use chaos::left_out::Reach;
 use chaos::limits::Machine;
 use chaos::mutant::{Mutant, Outcome};
 use chaos::project::{Project, locate, open_project};
@@ -402,10 +403,45 @@ test("twice", () => { expect(twice(2)).toBeTypeOf("number"); });
     }
 }
 
+/// This is a possible weak spot, with the test of this name to repair first.
+#[track_caller]
+fn possible(outcome: &Outcome, by: Reach, test: &str) {
+    match outcome {
+        Outcome::Possible { reach, tests } => {
+            assert_eq!(*reach, by);
+            assert!(tests.names.len() == 1 && tests.names[0].ends_with(&format!(" > {test}")));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Two in a row need the one that is left out.
+#[tokio::test]
+async fn a_test_that_needs_one_that_fails_is_left_out_too() {
+    let tests = format!(
+        "{TESTS}import {{ unused }} from '../src/price';\nconst seen: number[] = [];\n\
+         test('red', () => {{ seen.push(1); expect(1).toBe(2); }});\n\
+         test('needs red', () => {{ expect(seen).toEqual([1]); seen.push(2); }});\n\
+         test('needs both', () => {{\n\
+           expect(seen).toEqual([1, 2]); expect(unused(1)).toBe(-1);\n}});\n"
+    );
+    for major in VERSIONS {
+        let mut world = World::new(major, &[("tests/price.test.ts", &tests)]).await;
+        let results = world.audit().await.unwrap();
+        let of = |from, to| world.outcome(&results, from, to);
+        possible(of("-a", "+a"), Reach::Only, "needs both");
+        assert_eq!(letter(of("a + b", "a - b")), 'K');
+        assert_eq!(letter(of("amount > 100", "amount >= 100")), 'S');
+        let unreliable = &results.unreliable_tests;
+        assert_eq!(unreliable.len(), 2, "{unreliable:?}");
+        assert_eq!(results.failing_tests.len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_test_that_fails_anyway_kills_nothing_and_is_named() {
     let tests = format!(
-        "{TESTS}test('red', () => {{ expect(total(1, 1)).toBe(5); }});\n\
+        "{TESTS}test('red', () => {{ expect(discount(1) + total(1, 1)).toBe(5); }});\n\
          test('only red', async () => {{\n\
            const {{ unused }} = await import('../src/price'); expect(unused(1)).toBe(5);\n}});\n"
     );
@@ -413,9 +449,16 @@ async fn a_test_that_fails_anyway_kills_nothing_and_is_named() {
     let results = world.audit().await.unwrap();
     let of = |from, to| world.outcome(&results, from, to);
     assert_eq!(letter(of("a + b", "a - b")), 'K');
-    assert_eq!(letter(of("amount > 100", "amount >= 100")), 'S');
     // Only a test that cannot be used comes by here, so this is not "no test reaches it".
-    assert_eq!(letter(of("-a", "+a")), '?');
+    possible(of("-a", "+a"), Reach::Only, "only red");
+    // One that works runs this too, without noticing it.
+    possible(of("amount > 100", "amount >= 100"), Reach::Also, "red");
+    let failing = &results.failing_tests;
+    assert!(
+        failing.len() == 2 && failing[0].ends_with(" > red"),
+        "{failing:?}"
+    );
+    assert!(results.unreliable_tests.is_empty());
     let notes = world.notes.join("\n");
     assert!(notes.contains("red"), "{notes}");
     assert!(notes.contains("fail without any change"), "{notes}");
@@ -444,7 +487,7 @@ async fn with_a_test_that_fails_anyway_the_mutants_share_a_session() {
             // It takes 1 or 3, and some more when a busy machine makes a job run out of time.
             assert!(count.len() < 10, "{} sessions, {what}", count.len());
             // Nobody knows what a test that failed would have reached.
-            let letters = letters(&results).replace('?', "N");
+            let letters = letters(&results).replace('P', "N");
             assert_eq!(*known.get_or_insert(letters.clone()), letters, "{what}");
         }
     }
@@ -1260,7 +1303,7 @@ test("hangs", async () => {
     let of = |from, to| letter(world.outcome(&results, from, to));
     assert_eq!(of("a + b", "a - b"), 'K');
     assert_eq!(of("amount > 100", "amount >= 100"), 'S');
-    assert_eq!(of("-a", "+a"), '?');
+    assert_eq!(of("-a", "+a"), 'P');
     let notes = world.notes.join("\n");
     assert!(
         notes.contains("did not finish: tests/hangs.test.ts"),

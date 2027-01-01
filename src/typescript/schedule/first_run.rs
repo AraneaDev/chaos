@@ -2,12 +2,14 @@
 
 use super::Work;
 use super::lane::Lane;
+use crate::left_out::LeftOutTests;
 use crate::process::Signal;
 use crate::schedule::bounds::Halt;
 use crate::schedule::{Failure, stopped_note};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
-    Failure as Problem, FileId, FirstRun, SessionError, State, TestFiles, TestId, signal_of,
+    Failure as Problem, FileId, FirstRun, JobEnd, SessionError, State, TestFile, TestFiles, TestId,
+    TestResult, signal_of,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,8 +25,13 @@ const MESSAGE: usize = 200;
 pub struct Seen {
     pub first: FirstRun,
     pub took: Duration,
-    /// Tests that failed once and not again, which can say nothing.
+    /// Tests that failed once and not again, or that fail without one that is left out. These can
+    /// say nothing.
     pub unreliable: Vec<String>,
+    /// Tests and files that fail on the file of the project too.
+    pub failing: Vec<String>,
+    /// All of these, with what they reach.
+    pub left_out: LeftOutTests,
     /// The audited file was loaded.
     pub loaded: bool,
     /// Something did not run to its end, so more can reach the file than is known.
@@ -102,6 +109,8 @@ async fn judge(
     };
     let failed = Failed::of(&first);
     let mut unreliable = Vec::new();
+    let mut failing = Vec::new();
+    let mut needy = Vec::new();
     if !failed.is_empty() {
         let passes = first.tests.iter().any(|test| test.state == State::Passed);
         if !passes && ctx.instrumented.is_type_checked() {
@@ -156,6 +165,17 @@ async fn judge(
                 listed(&failed.described(&names))
             ));
         }
+        // An error that nothing caught is of no test.
+        failing = names;
+        failing.retain(|name| !failed.unhandled.contains(name));
+        needy = fail_without_these(lane, &mut first, end).await?;
+        unreliable.extend(needy.iter().map(ToString::to_string));
+        if !needy.is_empty() && !first.tests.iter().any(|test| test.state == State::Passed) {
+            return Err(Failure::TestsFail {
+                names: failed.described(&failed.names()),
+                output: failed.said.values().cloned().collect::<Vec<_>>().join("\n"),
+            });
+        }
     }
     for note in &first.notes {
         if !notes.contains(note) {
@@ -186,13 +206,81 @@ async fn judge(
         || !first.lost.is_empty()
         || !unreliable.is_empty()
         || (first.tests.iter()).any(|t| matches!(t.state, State::Failed | State::Unfinished));
+    let left_out = left_out(&first, &needy, loaded);
     Ok(Seen {
         first,
         took,
         unreliable,
+        failing,
+        left_out,
         loaded,
         is_incomplete,
     })
+}
+
+/// Runs the tests that passed once more without the ones that failed, as long as that makes others
+/// fail: those need one that is left out, so they cannot be used either. They count as failed from
+/// now on.
+async fn fail_without_these(
+    lane: &mut Lane<'_>,
+    first: &mut FirstRun,
+    end: Instant,
+) -> Result<Vec<TestId>, Failure> {
+    let mut needy = Vec::new();
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let ran = match lane.run_passed(first, left).await {
+            Ok(JobEnd::Done(ran) | JobEnd::Undecided(ran)) => ran,
+            Err(Halt::Failed(failure)) => return Err(failure),
+            // Then a mutant that such a test notices gets no answer.
+            Ok(_) | Err(Halt::Deadline | Halt::Memory) => return Ok(needy),
+        };
+        let fails = |id: &TestId| {
+            let in_file = |error: &Problem| error.file.as_ref() == Some(&id.file);
+            let has_failed = |test: &TestResult| test.id == *id && test.state == State::Failed;
+            ran.tests.iter().any(has_failed) || ran.errors.iter().any(in_file)
+        };
+        let passed = (first.tests.iter_mut()).filter(|test| test.state == State::Passed);
+        let before = needy.len();
+        for test in passed.filter(|test| fails(&test.id)) {
+            test.state = State::Failed;
+            needy.push(test.id.clone());
+        }
+        if needy.len() == before {
+            return Ok(needy);
+        }
+    }
+}
+
+/// What the tests reach that are not used. `needy` did run to their end.
+fn left_out(first: &FirstRun, needy: &[TestId], loaded: bool) -> LeftOutTests {
+    let mut left_out = LeftOutTests::default();
+    let loading = |project: Option<&str>, path: &Path| {
+        let of_file = move |file: &&TestFile| {
+            file.file == path && project.is_none_or(|project| file.project == project)
+        };
+        let files = first.files.iter().filter(of_file);
+        let ids = files.flat_map(|file| &file.loading);
+        ids.chain(&first.outside.ids).copied().collect::<Vec<u32>>()
+    };
+    for test in &first.tests {
+        if matches!(test.state, State::Failed | State::Unfinished) {
+            let id = &test.id;
+            let by_file = loading(Some(&id.project), &id.file);
+            let reached = test.reached.iter().copied().chain(by_file);
+            left_out.add(&id.to_string(), reached, !needy.contains(id));
+        }
+    }
+    let of_errors = first.errors.iter().filter_map(|error| error.file.as_ref());
+    for file in of_errors.chain(first.lost.iter().map(|id| &id.file)) {
+        left_out.add(&file.display().to_string(), loading(None, file), true);
+    }
+    // One of the files that failed may be the one that uses it.
+    let failed = (first.failed_files.iter().map(|(file, _)| file)).filter(|_| !loaded);
+    for file in failed.chain(&first.late_files) {
+        left_out.add(&file.display().to_string(), [], true);
+    }
+    left_out
 }
 
 /// Whether a test file failed before it could load the audited file, while another one works and

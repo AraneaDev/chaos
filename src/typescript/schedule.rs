@@ -208,6 +208,7 @@ async fn audit<'a, P: Listen>(
     lane.know_first();
     let known = Known::new(&seen.first, seen.took);
     let reached = reached(&seen.first);
+    tally.lock().unwrap().leave_out(&seen.left_out);
     let mut tasks = Vec::new();
     for id in switched {
         let plan = seen.first.plan(id);
@@ -246,6 +247,7 @@ async fn audit<'a, P: Listen>(
         tests_used: usable.count(),
         files_used: seen.first.files.len(),
         unreliable_tests: seen.unreliable.clone(),
+        failing_tests: seen.failing.clone(),
         skips: skips(&seen.first),
         no_test_loads_file: !seen.loaded && !seen.is_incomplete,
         partial: !checked,

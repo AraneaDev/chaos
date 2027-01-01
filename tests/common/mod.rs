@@ -238,6 +238,8 @@ pub fn nothing_is_known(json: &serde_json::Value, file: &str, error: &str) {
     assert_eq!(json["no_test_loads_file"], false, "{json}");
     for spot in json["possible_weak_spots"].as_array().unwrap() {
         assert_eq!(spot["left_out_tests_reach"], "maybe", "{spot}");
+        let tests = spot["left_out_tests"].to_string();
+        assert!(tests.contains(file), "{spot}");
     }
     let notes = json["notes"].to_string();
     assert!(notes.contains(file) && notes.contains(error), "{notes}");

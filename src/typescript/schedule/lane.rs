@@ -325,6 +325,36 @@ impl<'a> Lane<'a> {
         }
     }
 
+    /// Runs every test that passed in `first` without the others, in the session that is open and
+    /// without a mutant.
+    pub async fn run_passed(&mut self, first: &FirstRun, limit: Duration) -> Result<JobEnd, Halt> {
+        self.copy_states(CopyStates::put_back_loaded).await?;
+        let passed = first
+            .tests
+            .iter()
+            .filter(|test| test.state == State::Passed);
+        let tests: Vec<TestId> = passed.map(|test| test.id.clone()).collect();
+        let Some(open) = self.open.as_mut().filter(|_| !tests.is_empty()) else {
+            let reason = "there is nothing to run".to_string();
+            return Ok(JobEnd::Failed { reason });
+        };
+        open.session.know(first);
+        let waits = open.session.node().map(|id| (id, open.waiting.clone()));
+        let run = (self.work.bounds)
+            .limited(NO_LIMIT, waits, async |token, _| {
+                open.session.run(None, &tests, limit, &token).await
+            })
+            .await?;
+        open.used = true;
+        match run.halt {
+            Some(halt) => {
+                self.close().await;
+                Err(halt)
+            }
+            None => Ok(run.result),
+        }
+    }
+
     /// Tells the open session what the first run gave, which can be put together from two runs.
     pub fn know_first(&mut self) {
         if let Some(open) = &mut self.open {

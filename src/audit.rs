@@ -772,7 +772,6 @@ async fn audit_located(
             || report.test_files_not_tried > 0
             || report.still_running.is_some()
             || !report.unreliable_tests.is_empty()
-            || !report.failing_tests.is_empty()
             || results.as_ref().is_some_and(|r| r.config_above_unused)
             || of_rust.is_some_and(|of| of.do_doc_tests_fail),
         notes: report.notes.clone(),
