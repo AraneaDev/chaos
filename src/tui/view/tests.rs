@@ -161,8 +161,64 @@ fn the_selected_file_has_a_panel_where_there_is_room() {
         state.files.row = row.unwrap();
         assert!(at(&state, (200, 54), text).is_some(), "{name}");
     }
-    // Only when there is nothing else is every mistake caught.
+    // What is not open any more is not caught because of that.
     let run = listing().rows[0].known.clone().unwrap().run;
+    let whole = ["Your tests catch every mistake", "NOTHING IS MISSED"];
+    for (kind, is_edited, is_part, says) in [
+        (
+            Some(Kind::Gone),
+            true,
+            false,
+            "The file has changed since its audit.",
+        ),
+        (None, true, false, "The file has changed since its audit."),
+        (
+            Some(Kind::Gone),
+            false,
+            false,
+            "does not fit the code any more.",
+        ),
+        (
+            Some(Kind::Unknown),
+            false,
+            false,
+            "does not fit the code any more.",
+        ),
+        (None, false, true, "Only a part of this file was audited."),
+    ] {
+        let mut all = listing();
+        let known = all.rows[0].known.as_mut().unwrap();
+        (known.is_edited, known.is_part) = (is_edited, is_part);
+        let mut old = detail();
+        let mut place = old.places.remove(0);
+        old.places.clear();
+        if let Some(kind) = kind {
+            place.kind = kind;
+            old.places.push(place);
+        }
+        let mut state = with_files();
+        state.update(Event::Listed(all));
+        let row = state
+            .rows()
+            .iter()
+            .position(|row| row.known.as_ref().is_some_and(|known| known.run == run));
+        state.files.row = row.unwrap();
+        state.update(Event::Opened(run.clone(), Ok(old)));
+        let title = if is_part {
+            "NOTHING IS MISSED IN THIS PART"
+        } else {
+            "THIS RESULT IS OLD"
+        };
+        assert!(at(&state, (200, 54), says).is_some(), "{kind:?} {says}");
+        assert!(at(&state, (200, 54), title).is_some(), "{kind:?} {title}");
+        assert_eq!(at(&state, (200, 54), whole[0]), None);
+        press(&mut state, KeyCode::Enter);
+        let wanted = if kind.is_some() { title } else { says };
+        assert!(at(&state, (200, 54), wanted).is_some(), "open: {wanted}");
+        assert_eq!(at(&state, (200, 54), whole[0]), None);
+        assert!(is_part || at(&state, (200, 54), whole[1]).is_none());
+    }
+    // Only when there is nothing else is every mistake caught.
     for (kind, is_all) in [(None, true), (Some(Kind::Ignored), false)] {
         let mut state = with_files();
         let mut done = detail();
@@ -180,6 +236,73 @@ fn the_selected_file_has_a_panel_where_there_is_room() {
     assert!(at(&state, (200, 54), "opens it").is_some());
     state.update(Event::Opened(run, Err("It is gone.".into())));
     assert!(at(&state, (200, 54), "It is gone.").is_some());
+}
+
+#[test]
+fn the_screen_stays_where_it_is_while_searching() {
+    // The bare file is not among what is found, and its line goes.
+    for (size, count) in [
+        ((120, 60), 0),
+        ((200, 54), 0),
+        ((200, 40), 0),
+        ((200, 54), 3214),
+    ] {
+        let mut state = with_many(count);
+        let mut all = listing();
+        all.rows[3].is_bare = true;
+        // Without these, the line of the bare files is the only one below the list.
+        all.notes.clear();
+        if count == 0 {
+            state.update(Event::Listed(all));
+        }
+        let run = state.row().unwrap().known.clone().unwrap().run;
+        state.update(Event::Opened(run, Ok(detail())));
+        let places = |state: &State| {
+            let text = rows(&drawn(state, size));
+            let y = |what: &str| text.iter().position(|row| row.contains(what));
+            (
+                y("SCORE"),
+                y("WHAT THE TESTS MISS"),
+                y("▌  src/Cart/Coupon.php"),
+            )
+        };
+        let before = places(&state);
+        press(&mut state, KeyCode::Char('/'));
+        for letter in "coupon".chars() {
+            press(&mut state, KeyCode::Char(letter));
+            assert_eq!(places(&state), before, "{size:?} {letter}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_list_says_why_and_how_to_leave() {
+    let shows = |state: &State, text: &str| {
+        let all = rows(&drawn(state, (120, 36))).join("\n");
+        assert!(all.contains(text), "no {text:?} in {all}");
+    };
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('/'));
+    // It is there, and has no audit.
+    super::super::samples::type_in(&mut state, "label");
+    assert_eq!(state.rows().len(), 1);
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::Char('f'));
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "label");
+    shows(&state, "WEAK SPOTS / label");
+    shows(
+        &state,
+        "No file with weak spots has this in its name. Press esc to clear the search.",
+    );
+    press(&mut state, KeyCode::Enter);
+    shows(
+        &state,
+        "No file with weak spots has this in its name. Press esc to see all files.",
+    );
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(state.rows().len(), listing().rows.len());
 }
 
 #[test]
@@ -463,13 +586,16 @@ fn nothing_leaves_its_place_at_any_size() {
     empty.update(Event::Listed(listing()));
     empty.update(Event::Opened(run, Ok(Detail::default())));
     states.push(empty);
+    states.push(with_many(3214));
     for state in &mut states {
         for is_open in [false, true] {
             if is_open && state.open.is_none() {
                 state.files.is_searching = false;
                 press(state, KeyCode::Enter);
             }
-            for width in [60, 61, 75, 76, 80, 99, 100, 109, 110, 120, 173, 250] {
+            for width in [
+                60, 61, 75, 76, 80, 99, 100, 109, 110, 120, 173, 179, 180, 181, 250,
+            ] {
                 for height in [16, 19, 20, 24, 27, 28, 31, 32, 36, 50, 70] {
                     // The canvas itself stops when a text runs over another one.
                     let buffer = drawn(state, (width, height));

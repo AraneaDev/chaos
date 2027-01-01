@@ -990,6 +990,21 @@ fn a_filter_shows_only_one_kind_of_file() {
 }
 
 #[test]
+fn leaving_the_search_keeps_the_selected_file() {
+    for key in [KeyCode::Enter, KeyCode::Tab] {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char('/'));
+        type_in(&mut state, "cart");
+        press(&mut state, KeyCode::Down);
+        let name = selected(&state).to_string();
+        assert_eq!(state.files.row, 1);
+        press(&mut state, key);
+        assert!(!state.files.is_searching);
+        assert_eq!(selected(&state), name);
+    }
+}
+
+#[test]
 fn a_search_finds_words_in_any_order() {
     let mut state = with_files();
     press(&mut state, KeyCode::Char('/'));

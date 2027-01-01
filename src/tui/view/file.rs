@@ -58,10 +58,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
         .places
         .get(view.place.min(detail.places.len().max(1) - 1))
     else {
-        let text = match detail.score {
-            None => "This file has no code to test.",
-            Some(_) => "Your tests catch every mistake here. There is nothing to do.",
-        };
+        let (_, text) = nothing_open(known, detail);
         c.put(0, y, area.width, text, TEXT);
         return vec![AGAIN, BACK];
     };
@@ -131,6 +128,45 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
             the_test(c, detail, &chosen, room);
             vec![VERIFY, ("tab", "to the list"), BACK]
         }
+    }
+}
+
+/// A title and a text for an audit in which nothing is open. That does not always mean that the tests
+/// catch everything: the code can be another one by now, and only a part can have been audited.
+fn nothing_open(known: Option<&Known>, detail: &Detail) -> (&'static str, &'static str) {
+    let is_lost = |place: &Place| matches!(place.kind, Kind::Unknown | Kind::Gone);
+    if known.is_some_and(|known| known.is_edited) {
+        return (
+            "THIS RESULT IS OLD",
+            "The file has changed since its audit. Press a to audit it again.",
+        );
+    }
+    if detail.places.iter().any(is_lost) {
+        return (
+            "THIS RESULT IS OLD",
+            "Some of it does not fit the code any more. Press a to audit it again.",
+        );
+    }
+    let is_part = known.is_some_and(|known| known.is_part);
+    match detail.score {
+        None if is_part => (
+            "NO SCORE",
+            "No mistake in the audited part has a result. Press a to audit the whole file.",
+        ),
+        None if detail.places.is_empty() => ("NO SCORE", "This file has no code to test."),
+        None => ("NO SCORE", "No mistake in this file has a result."),
+        Some(_) if is_part => (
+            "NOTHING IS MISSED IN THIS PART",
+            "Only a part of this file was audited. Press a to audit the whole file.",
+        ),
+        Some(_) if detail.places.is_empty() => (
+            "NOTHING IS MISSED",
+            "Your tests catch every mistake here. There is nothing to do.",
+        ),
+        Some(_) => (
+            "NOTHING IS MISSED",
+            "What is left is ignored, or a note. Press enter to see it.",
+        ),
     }
 }
 
@@ -260,7 +296,10 @@ fn list(state: &State, view: &FileView, c: &mut Canvas, detail: &Detail, area: R
     let title = match detail.places.first() {
         Some(first) if is_missed(first) => "WHAT THE TESTS MISS",
         Some(first) if is_open(first) => "WHAT THE TESTS MAY MISS",
-        _ => "NOTHING IS MISSED",
+        _ => {
+            let known = state.row_of(&view.file).and_then(|row| row.known.as_ref());
+            nothing_open(known, detail).0
+        }
     };
     c.put(inside.x, inside.y, inside.right(), title, TITLE);
     let lines = lines(&detail.places, is_big);

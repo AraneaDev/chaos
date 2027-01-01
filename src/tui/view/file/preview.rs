@@ -60,17 +60,7 @@ pub fn draw(state: &State, c: &mut Canvas, area: Rect, is_low: bool) {
     let open = detail.places.iter().take_while(|p| is_open(p)).count();
     let places = &detail.places[..open];
     let Some(first) = places.first() else {
-        let (title, text) = match detail.score {
-            None => ("NO SCORE", "No mistake in this file has a result."),
-            // One that is ignored or has no result is not caught.
-            Some(_) if !detail.places.is_empty() => {
-                ("NOTHING IS MISSED", "There is nothing to do here.")
-            }
-            Some(_) => (
-                "NOTHING IS MISSED",
-                "Your tests catch every mistake here. There is nothing to do.",
-            ),
-        };
+        let (title, text) = nothing_open(Some(known), detail);
         return say(c, body, title, &text.into());
     };
     if is_low {

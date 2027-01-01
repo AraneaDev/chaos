@@ -21,7 +21,7 @@
                                                       ▌  enter      open, or change
                                                       ▌  esc        back, or close                  TEST
                                                       ▌  /          search by folder or name        a          audit this file
-                                                      ▌  f          only weak, or without audit     A          audit all files in the list
+                                                      ▌  f          weak, changed or no audit       A          audit all files in the list
                                                       ▌                                             o          audit with options
                                                       ▌  APP                                        v          try what was missed again
                                                       ▌  s          settings                        x          stop what runs

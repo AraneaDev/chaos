@@ -84,7 +84,7 @@ pub struct Said {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Only {
     All,
-    /// With a mistake that no test catches.
+    /// With a mistake that is missed or that no test runs, or a possible weak spot.
     Weak,
     /// Changed since its audit.
     Edited,
@@ -1392,7 +1392,11 @@ impl State {
                 files.search = Field::default();
                 files.is_searching = false;
             }
-            KeyCode::Enter | KeyCode::Tab => files.is_searching = false,
+            KeyCode::Enter | KeyCode::Tab => {
+                // To the list, and to the file that is selected there.
+                files.is_searching = false;
+                return;
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
                 return self.move_file(key.code);
             }

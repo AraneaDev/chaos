@@ -62,7 +62,7 @@ fn show(state: &State, c: &mut Canvas) -> Option<Next> {
         text(c, "No files", &lines);
         return None;
     }
-    let below = below(state, is_big(area));
+    let below = below(state, is_big(area), sum.bare > 0);
     // A note right below a file looks like one.
     let gap = u16::from(is_big(area) && below.rows(false) > 0);
     // When not all files fit, the rows are for them and not for air. That does not go by what is
@@ -166,6 +166,8 @@ pub struct Sum {
     pub edited: usize,
     /// How many files there are with code to test.
     listed: usize,
+    /// How many there are without.
+    bare: usize,
     /// How many cells nine of ten names take at most.
     longest: u16,
 }
@@ -179,11 +181,14 @@ impl Sum {
             unread: 0,
             edited: 0,
             listed: 0,
+            bare: 0,
             longest: 0,
         };
         let mut lengths = Vec::new();
         for row in state.listing.iter().flat_map(|listing| &listing.rows) {
-            if !row.is_bare {
+            if row.is_bare {
+                sum.bare += 1;
+            } else {
                 // Close enough, and quicker than counting cells.
                 lengths.push(row.name.as_str().len());
             }
@@ -245,11 +250,14 @@ fn summary(state: &State, c: &mut Canvas, y: u16, is_big: bool, sum: &Sum) {
 struct Below {
     /// Files that are not in the list, because there is nothing to audit in them.
     bare: Option<Shown>,
+    /// There are such files, though maybe not among those that are searched for. Their line keeps its
+    /// room, or the screen would jump with each letter.
+    has_bare: bool,
     /// What there is to know about the list, and how much more there is.
     note: Option<(Shown, Ink)>,
 }
 
-fn below(state: &State, is_big: bool) -> Below {
+fn below(state: &State, is_big: bool, has_bare: bool) -> Below {
     let bare = match state.bare() {
         0 => None,
         1 => Some("1 more file has no code to test".into()),
@@ -276,12 +284,16 @@ fn below(state: &State, is_big: bool) -> Below {
             Some((text, QUIET))
         }),
     };
-    Below { bare, note }
+    Below {
+        bare,
+        has_bare,
+        note,
+    }
 }
 
 impl Below {
     fn rows(&self, is_big: bool) -> u16 {
-        let lines = u16::from(self.bare.is_some()) + u16::from(self.note.is_some());
+        let lines = u16::from(self.has_bare) + u16::from(self.note.is_some());
         match (lines, is_big) {
             (0, _) => 0,
             (_, true) => 2 * lines - 1,
@@ -411,12 +423,7 @@ fn table(state: &State, c: &mut Canvas, area: Rect, form: Form) -> u16 {
     state.files.from.set(from);
     title(state, c, area.y, &at, (from, room, rows.len()));
     if rows.is_empty() {
-        let text = match (state.files.search.is_empty(), state.files.only) {
-            (false, _) => "No file has this in its name. Press esc to see all.",
-            (true, Only::All) => "No file here has code to test.",
-            (true, _) => "There are no such files here. Press esc to see all.",
-        };
-        c.put(3, first, area.width - 3, text, QUIET);
+        c.put(3, first, area.width - 3, nothing_here(state), QUIET);
         return first + 1;
     }
     let mut y = first;
@@ -429,6 +436,31 @@ fn table(state: &State, c: &mut Canvas, area: Rect, form: Form) -> u16 {
         file(state, c, row, y, &at, is_selected);
     }
     y + 1
+}
+
+/// Why the list is empty, and how to get out of that.
+fn nothing_here(state: &State) -> Shown {
+    let files = &state.files;
+    let (is_search, has_folder) = (!files.search.is_empty(), files.folder.is_some());
+    let kind = match files.only {
+        Only::All => "",
+        Only::Weak => " with weak spots",
+        Only::Edited => " changed since its audit",
+        Only::NoAudit => " without an audit",
+    };
+    let here = if has_folder { " in this folder" } else { "" };
+    let lacks = match is_search {
+        true => " has this in its name",
+        false if kind.is_empty() => " has code to test",
+        false => " is left",
+    };
+    // While typing, this key clears only what is typed.
+    let way_out = match files.is_searching {
+        true => " Press esc to clear the search.",
+        false if is_search || has_folder || !kind.is_empty() => " Press esc to see all files.",
+        false => "",
+    };
+    shown(format!("No file{kind}{here}{lacks}.{way_out}"))
 }
 
 /// The first file that shows. It stays where it was for as long as the selected one is in view, so
@@ -453,7 +485,7 @@ fn title(
     let is_search = files.is_searching || !files.search.is_empty();
     let (long, short) = match files.only {
         Only::All => ("WEAKEST FILES FIRST", "WEAKEST"),
-        Only::Weak => ("FILES WITH MISSED MISTAKES", "MISSED"),
+        Only::Weak => ("FILES WITH WEAK SPOTS", "WEAK SPOTS"),
         Only::Edited => ("FILES CHANGED SINCE THEIR AUDIT", "CHANGED"),
         Only::NoAudit => ("FILES WITHOUT AN AUDIT", "NO AUDIT"),
     };
@@ -469,7 +501,12 @@ fn title(
     };
     let wide = part.len() as u16;
     let x = if is_search {
-        let x = c.put(3, y, end, "/ ", KEY);
+        // What is searched in, when that is not all of it.
+        let x = match files.only {
+            Only::All => 3,
+            _ => c.put(3, y, end, short, TITLE) + 1,
+        };
+        let x = c.put(x, y, end, "/ ", KEY);
         c.parts(x, y, end, &files.search.parts(files.is_searching)) + 3
     } else if part.is_empty() || 3 + long.len() as u16 + 3 + wide <= end {
         c.put(3, y, end, long, TITLE) + 3
@@ -536,7 +573,7 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
     };
     let number = |c: &mut Canvas, end: u16, number: usize, role: Role| match number {
         0 => c.right(0, y, end, "-", quiet(is_selected)),
-        _ => c.number(y, end, number, Ink(role, true)),
+        _ => c.right(0, y, end, shown(grouped(number)), Ink(role, true)),
     };
     match known.count.score() {
         Some(score) => {
