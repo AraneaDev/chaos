@@ -2587,6 +2587,28 @@ async fn a_test_that_fails_now_and_then_hides_no_weak_spot_and_catches_nothing()
     }
 }
 
+/// Twice in a row on the copy and never on the original, which is no more than chance.
+#[tokio::test]
+async fn a_test_that_fails_twice_by_chance_does_not_stop_the_audit() {
+    let body = "
+    public function testTotal(): void { self::assertSame(3, Price::total(1, 2)); }
+    public function testFlaky(): void {
+        file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+        clearstatcache();
+        self::assertGreaterThan(2, filesize('OUTSIDE/runs'));
+    }";
+    let mut world = World::with(body, &[]).await.on(&[TOTAL]);
+    let results = world.audit().await;
+    let failing = &results.failing_tests;
+    assert!(
+        failing.len() == 1 && failing[0].ends_with("testFlaky"),
+        "{failing:?}"
+    );
+    for outcome in results.outcomes.values() {
+        killed_by(outcome, "Tests\\ATest::testTotal");
+    }
+}
+
 /// What a good test notices is caught, also when one that fails now and then came first.
 #[tokio::test]
 async fn a_good_test_catches_what_an_unsteady_one_also_failed_with() {

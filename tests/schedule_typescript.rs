@@ -661,6 +661,25 @@ test("calls", () => {
     }
 }
 
+/// Twice in a row on the copy and never on the original, which is no more than chance.
+#[tokio::test]
+async fn a_test_that_fails_twice_by_chance_does_not_stop_the_audit() {
+    let tests = format!(
+        "{TESTS}import {{ appendFileSync, statSync }} from 'node:fs';\n\
+         test('flaky', () => {{\n\
+           appendFileSync('OUTSIDE/runs', '.');\n\
+           expect(statSync('OUTSIDE/runs').size).toBeGreaterThan(2);\n}});\n"
+    );
+    let mut world = World::new(5, &[("tests/price.test.ts", &tests)]).await;
+    let results = world.audit().await.unwrap();
+    let failing = &results.failing_tests;
+    assert!(
+        failing.len() == 1 && failing[0].contains("flaky"),
+        "{failing:?}"
+    );
+    assert_eq!(letter(world.outcome(&results, "a + b", "a - b")), 'K');
+}
+
 /// It fails in some runs before it gets to the code. The good test notices each change, and is asked.
 #[tokio::test]
 async fn a_test_that_fails_before_a_change_does_not_keep_the_others_from_answering() {

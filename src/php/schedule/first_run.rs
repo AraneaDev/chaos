@@ -548,7 +548,7 @@ async fn settle(
         };
         // Without its end nobody knows what the other tests do.
         let has_ended = matches!(original.end.end, End::Finished { .. });
-        if !has_ended || !suspects.iter().all(|(name, _)| is_own(name)) {
+        if !has_ended {
             return Err(failure);
         }
         seen.failure.get_or_insert(failure);
@@ -561,7 +561,11 @@ async fn settle(
     let is_suspect = |(name, _): &&(String, String)| suspects.iter().any(|(s, _)| s == name);
     let broken = still.iter().filter(is_suspect);
     let broken: Vec<_> = broken.filter(|(name, _)| !is_own(name)).cloned().collect();
-    if !broken.is_empty() || !matches!(again.end.end, End::Finished { .. }) {
+    let has_ended = matches!(again.end.end, End::Finished { .. });
+    let is_chance = has_ended
+        && again.stopped_by.is_none()
+        && is_chance(lane, files, &broken, until, notes).await?;
+    if !is_chance {
         return Err(match again.stopped_by {
             Some(signal) => Failure::Stopped {
                 signal,
@@ -615,6 +619,36 @@ async fn settle(
     let by_first = first.end.reached();
     seen.unusably_reached.extend(by_first);
     Ok(again.end)
+}
+
+/// How often to look once more whether it is the copy that makes a test fail, or chance.
+const LOOKS: usize = 2;
+
+/// Whether none of `broken`, which fail on the changed file and not on that of the project, keeps
+/// doing so.
+async fn is_chance(
+    lane: &mut Lane<'_>,
+    files: &[PathBuf],
+    broken: &[(String, String)],
+    until: Instant,
+    notes: &mut Vec<String>,
+) -> Result<bool, Failure> {
+    let mut left: BTreeSet<&String> = broken.iter().map(|(name, _)| name).collect();
+    for _ in 0..LOOKS {
+        if left.is_empty() {
+            break;
+        }
+        let original = run(lane, files, Source::Original, until, notes).await?;
+        let changed = run(lane, files, Source::Changed(None), until, notes).await?;
+        let has_ended = |ran: &Ran| matches!(ran.end.end, End::Finished { .. });
+        if !has_ended(&original) || !has_ended(&changed) {
+            return Ok(false);
+        }
+        let (own, still) = (failing(&original.end), failing(&changed.end));
+        let is_in = |all: &[(String, String)], name: &String| all.iter().any(|(n, _)| n == name);
+        left.retain(|name| is_in(&still, name) && !is_in(&own, name));
+    }
+    Ok(left.is_empty())
 }
 
 /// Uses the time that is left on the test files that do not seem to load the audited file, for the

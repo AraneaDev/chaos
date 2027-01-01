@@ -19,6 +19,8 @@ use tokio::sync::OnceCell;
 
 /// How many names a note has at most.
 const NAMES: usize = 10;
+/// How often to look once more whether it is the copy that makes a test fail, or chance.
+const LOOKS: usize = 2;
 /// How many characters of a message go behind a name.
 const MESSAGE: usize = 200;
 
@@ -129,9 +131,13 @@ async fn judge(
                 text: error.to_string(),
             })?;
             let still = Failed::of(&again).without(&own);
-            let names = still.in_both(&suspects);
-            if !names.is_empty() {
-                return Err(broken(names, again.signal.map(Signal::Number)));
+            took = began.elapsed();
+            let both = still.also_in(&suspects);
+            let signal = again.signal.map(Signal::Number);
+            if !both.is_empty()
+                && (signal.is_some() || !is_chance(work, lane, &first, &both, end).await?)
+            {
+                return Err(broken(both.names(), signal));
             }
             unreliable = suspects.names();
             unreliable.extend(still.names());
@@ -143,7 +149,6 @@ async fn judge(
             first.notes = notes;
             first.late_files = late_files;
             first.failed_files = failed_files;
-            took = began.elapsed();
         }
         let passes = first.tests.iter().any(|test| test.state == State::Passed);
         if !passes && !is_open(&first) {
@@ -395,6 +400,28 @@ fn broken(names: Vec<String>, signal: Option<Signal>) -> Failure {
     }
 }
 
+/// Whether none of `both`, which fail on the copy and not on the file as it was, keeps doing so.
+async fn is_chance(
+    work: &Work<'_>,
+    lane: &mut Lane<'_>,
+    first: &FirstRun,
+    both: &Failed,
+    end: Instant,
+) -> Result<bool, Failure> {
+    let files = files_of(work, first);
+    let mut left = both.without(&Failed::default());
+    for _ in 0..LOOKS {
+        let own = on_original(work, lane, first, end).await?;
+        let now = run_all(work, lane, files.as_deref(), work.ctx.instrumented, end).await?;
+        let Ok(now) = now else { return Ok(false) };
+        left = left.also_in(&Failed::of(&now).without(&own));
+        if left.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What fails on the file as the project has it.
 async fn on_original(
     work: &Work<'_>,
@@ -500,18 +527,9 @@ impl Failed {
         }
     }
 
-    fn in_both(&self, other: &Failed) -> Vec<String> {
-        let gone = Failed {
-            unhandled: if other.unhandled.is_empty() {
-                self.unhandled.clone()
-            } else {
-                BTreeSet::new()
-            },
-            ..self.without(other)
-        };
-        let gone = gone.names();
-        let names = self.names().into_iter();
-        names.filter(|name| !gone.contains(name)).collect()
+    /// What is in here and fails in `other` too.
+    fn also_in(&self, other: &Failed) -> Failed {
+        self.without(&self.without(other))
     }
 
     /// These names, each with the first line of what vitest says about it.
