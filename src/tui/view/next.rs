@@ -66,12 +66,20 @@ pub fn of(state: &State, sum: &Sum) -> Next {
         return next;
     }
     let Some(row) = state.row() else {
-        let hint = match state.files.search.is_empty() {
-            true => ("esc", "see all files"),
-            false => ("esc", "clear the search"),
+        // While typing, this key clears only what is typed.
+        let (hint, how) = match state.files.is_searching {
+            true => (
+                "clear the search",
+                &["Press ", "esc", " to clear the search."],
+            ),
+            false => ("see all files", &["Press ", "esc", " to see all files."]),
         };
-        let how = &["Press ", "esc", " to see all files."];
-        return Next::new(&nobody, "There is no file in this list.", how, hint);
+        return Next::new(
+            &nobody,
+            "There is no file in this list.",
+            how,
+            ("esc", hint),
+        );
     };
     if state.listing.as_ref().is_some_and(|l| l.is_early) {
         let how = &["This takes a moment."];

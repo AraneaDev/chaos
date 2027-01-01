@@ -59,7 +59,9 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
         .get(view.place.min(detail.places.len().max(1) - 1))
     else {
         let (_, text) = nothing_open(known, detail);
-        c.put(0, y, area.width, text, TEXT);
+        for (y, line) in (y..c.bottom()).zip(shown(text).wrap(area.width.min(100))) {
+            c.put(0, y, area.width, line, TEXT);
+        }
         return vec![AGAIN, BACK];
     };
     let chosen = Chosen {
@@ -134,17 +136,24 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
 /// A title and a text for an audit in which nothing is open. That does not always mean that the tests
 /// catch everything: the code can be another one by now, and only a part can have been audited.
 fn nothing_open(known: Option<&Known>, detail: &Detail) -> (&'static str, &'static str) {
-    let is_lost = |place: &Place| matches!(place.kind, Kind::Unknown | Kind::Gone);
+    let has = |kind: Kind| detail.places.iter().any(|place| place.kind == kind);
     if known.is_some_and(|known| known.is_edited) {
         return (
             "THIS RESULT IS OLD",
             "The file has changed since its audit. Press a to audit it again.",
         );
     }
-    if detail.places.iter().any(is_lost) {
+    if has(Kind::Gone) {
         return (
             "THIS RESULT IS OLD",
             "Some of it does not fit the code any more. Press a to audit it again.",
+        );
+    }
+    // The code can be the same: these are mistakes that are not made any more.
+    if has(Kind::Unknown) {
+        return (
+            "NOT ALL OF IT IS KNOWN",
+            "Some of it cannot be compared any more. Press a to audit it again.",
         );
     }
     let is_part = known.is_some_and(|known| known.is_part);

@@ -423,8 +423,16 @@ fn table(state: &State, c: &mut Canvas, area: Rect, form: Form) -> u16 {
     state.files.from.set(from);
     title(state, c, area.y, &at, (from, room, rows.len()));
     if rows.is_empty() {
-        c.put(3, first, area.width - 3, nothing_here(state), QUIET);
-        return first + 1;
+        // A panel below the list is not there now, so this can take more rows than the files did.
+        let bottom = area.bottom().max(first + 3).min(c.bottom());
+        let mut y = first;
+        for line in nothing_here(state).wrap((area.width - 6).min(100)) {
+            if y < bottom {
+                c.put(3, y, area.width - 3, line, QUIET);
+                y += 1;
+            }
+        }
+        return y;
     }
     let mut y = first;
     for (index, row) in rows.iter().enumerate().skip(from).take(room) {

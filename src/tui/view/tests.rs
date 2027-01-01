@@ -182,7 +182,7 @@ fn the_selected_file_has_a_panel_where_there_is_room() {
             Some(Kind::Unknown),
             false,
             false,
-            "does not fit the code any more.",
+            "Some of it cannot be compared any more.",
         ),
         (None, false, true, "Only a part of this file was audited."),
     ] {
@@ -204,10 +204,10 @@ fn the_selected_file_has_a_panel_where_there_is_room() {
             .position(|row| row.known.as_ref().is_some_and(|known| known.run == run));
         state.files.row = row.unwrap();
         state.update(Event::Opened(run.clone(), Ok(old)));
-        let title = if is_part {
-            "NOTHING IS MISSED IN THIS PART"
-        } else {
-            "THIS RESULT IS OLD"
+        let title = match kind {
+            _ if is_part => "NOTHING IS MISSED IN THIS PART",
+            Some(Kind::Unknown) => "NOT ALL OF IT IS KNOWN",
+            _ => "THIS RESULT IS OLD",
         };
         assert!(at(&state, (200, 54), says).is_some(), "{kind:?} {says}");
         assert!(at(&state, (200, 54), title).is_some(), "{kind:?} {title}");
@@ -272,6 +272,62 @@ fn the_screen_stays_where_it_is_while_searching() {
             press(&mut state, KeyCode::Char(letter));
             assert_eq!(places(&state), before, "{size:?} {letter}");
         }
+    }
+}
+
+#[test]
+fn a_long_reason_goes_on_in_the_next_row() {
+    let shows = |state: &State, size: (u16, u16), text: &str| {
+        // Not the edge of a panel between two rows.
+        let all = rows(&drawn(state, size)).join(" ").replace('▌', " ");
+        let all = all.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(all.contains(text), "{size:?}: no {text:?} in {all}");
+    };
+    let sizes = [(60, 16), (80, 24), (120, 60), (180, 54), (200, 54)];
+    // The longest one there is, also with a single file in the list.
+    for count in [0, 1, 3214] {
+        let mut state = with_many(count);
+        if count == 1 {
+            let mut one = listing();
+            one.rows.drain(..5);
+            one.rows.truncate(1);
+            state.update(Event::Listed(one));
+        }
+        state.files.only = super::super::state::Only::Edited;
+        state.files.folder = Some(listing().rows[5].folder.clone());
+        press(&mut state, KeyCode::Char('/'));
+        super::super::samples::type_in(&mut state, "zz");
+        let says = "No file changed since its audit in this folder has this in its name. Press esc";
+        for size in sizes {
+            shows(&state, size, &format!("{says} to clear the search."));
+        }
+        // The next step says the same of that key.
+        shows(
+            &state,
+            (120, 60),
+            "in this list. Press esc to clear the search.",
+        );
+        press(&mut state, KeyCode::Enter);
+        for size in sizes {
+            shows(&state, size, &format!("{says} to see all files."));
+        }
+        shows(
+            &state,
+            (120, 60),
+            "in this list. Press esc to see all files.",
+        );
+        shows(&state, (120, 60), "esc see all files");
+    }
+    let mut all = listing();
+    let known = all.rows[0].known.as_mut().unwrap();
+    known.is_part = true;
+    let (run, file) = (known.run.clone(), all.rows[0].name.clone());
+    let mut state = with_open(file.as_str());
+    state.update(Event::Listed(all));
+    state.update(Event::Opened(run, Ok(Detail::default())));
+    let says = "No mistake in the audited part has a result. Press a to audit the whole file.";
+    for size in sizes {
+        shows(&state, size, says);
     }
 }
 
