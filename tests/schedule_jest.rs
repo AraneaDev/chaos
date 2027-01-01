@@ -774,3 +774,23 @@ fn a_pattern_in_the_tests_setting_is_refused_with_the_reason() {
     assert!(error.contains("not patterns"), "{error}");
     assert!(!error.contains("sandboxes"), "{error}");
 }
+
+/// It fails in some runs before it gets to the code. What the good tests notice stays caught.
+#[test]
+fn a_test_that_fails_before_a_change_does_not_keep_the_others_from_answering() {
+    let good = ("tests/b.test.ts", TESTS);
+    let without = World::new(&[good]).audit();
+    for every in [2, 3] {
+        let early = format!(
+            "import {{ appendFileSync, statSync }} from 'node:fs';\n\
+             import {{ discount, total }} from '../src/price';\n\
+             test('early', () => {{\n\
+               appendFileSync('OUTSIDE/runs', '.');\n\
+               expect(statSync('OUTSIDE/runs').size % {every}).not.toBe(0);\n\
+               total(1, 2); discount(200);\n}});\n"
+        );
+        let json = World::new(&[("tests/a.test.ts", &early), good]).audit();
+        assert!(without["killed"].as_u64().unwrap() > 0, "{without}");
+        assert_eq!(json["killed"], without["killed"], "{every}: {json}");
+    }
+}

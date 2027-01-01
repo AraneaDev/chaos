@@ -452,7 +452,7 @@ impl<'a, P: Listen> Round<'a, P> {
                 }
                 Said::Passed { reached: true } => continue,
                 Said::Passed { reached: false } => not_measured(reason::NOT_REACHED_AGAIN),
-                Said::OtherCause => not_measured(reason::OTHER_CAUSE),
+                Said::OtherCause(_) => not_measured(reason::OTHER_CAUSE),
                 Said::Nothing => Tested::Unsure,
                 Said::Noticed(by) if !checked.confirms(&by) => {
                     self.odd.lock().unwrap().is_not_confirmed(task.id, &by);

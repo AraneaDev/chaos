@@ -202,6 +202,8 @@ A test that fails without any change to your code can say nothing about a change
 
 What such a test would have noticed, nobody knows. So a change that no other test notices is a possible weak spot when a test that was left out runs that code too, when only such a test does, or when such a test failed maybe before it got there. A test that fails only now and then counts as one that was left out from the moment that Chaos sees it: what it seemed to notice has to be noticed by another test. What a test that works notices stays caught.
 
+A test that fails only now and then can, by chance, make a change look caught. Chaos does not always see that, and then nothing names the test. Repair such tests first.
+
 Possible weak spots are not in the score, and the score never stands alone while there are any: `score 100, 7 possible weak spots open`. So the score can go up when a test breaks, which is no progress. `score_note` says what it would be with all of them missed, and triage puts the files in that order. Each is in a list of its own under the survivors, with its place, the change, and the tests to repair first. The JSON has them in `possible_weak_spots`, how many there are in `possible`, and a sentence about it in `score_note`. Tests that fail are in `failing_tests`. All of these are absent when there is nothing to tell.
 
 Repair the tests, and run `chaos verify` with the id of the run. Each change then turns out to be caught or missed. `chaos ignore` refuses a possible weak spot until then. A test that passes in your project and fails in the audit needs something that the copy does not have, such as `.git`.

@@ -1125,11 +1125,25 @@ fn a_triage_tells_once_why_there_is_one_worker() {
 fn a_triage_tells_once_that_a_test_fails_in_a_rust_project() {
     let project = two_files("#[test]\nfn is_seven() {\n    assert_eq!(f(2), 7);\n}\n");
     let triage = chaos_json(&project, &["triage", "src"]);
-    let failed = triage["failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1, "{triage}");
-    assert_eq!(failed[0]["files"], json!(["src/a.rs", "src/b.rs"]));
-    let reason = failed[0]["reason"].as_str().unwrap();
-    assert_eq!(reason.matches("panicked at").count(), 1, "{reason}");
+    assert_eq!(triage["failed"], json!([]), "{triage}");
+    let files = triage["files"].as_array().unwrap();
+    let names: Vec<&Value> = files.iter().map(|file| &file["file"]).collect();
+    assert_eq!(names, ["src/a.rs", "src/b.rs"]);
+    for file in files {
+        // The test that works in each of them notices every change.
+        assert_eq!(
+            (&file["score"], &file["survived"]),
+            (&json!(100), &json!(0))
+        );
+        assert!(file["mutants"].as_u64().unwrap() > 0, "{triage}");
+    }
+    let notes = triage["notes"].as_array().unwrap().iter();
+    let warnings: Vec<&str> = (notes.filter_map(Value::as_str))
+        .filter(|note| note.contains("b::is_seven"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{triage}");
+    let says = "Warning: this test fails without any change to the code, so it was left out.";
+    assert!(warnings[0].starts_with(says), "{}", warnings[0]);
 }
 
 #[test]

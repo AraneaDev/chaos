@@ -219,8 +219,8 @@ pub enum Said {
         reached: bool,
     },
     Noticed(By),
-    /// Something failed before the mutant was reached.
-    OtherCause,
+    /// Something failed before the mutant was reached: this, when it is known.
+    OtherCause(Option<By>),
     /// No result at all.
     Nothing,
 }
@@ -229,7 +229,7 @@ impl Said {
     pub fn of(end: &JobEnd) -> Said {
         match end {
             JobEnd::Done(result) => match noticed(result) {
-                Some(_) if !result.reached => Said::OtherCause,
+                by @ Some(_) if !result.reached => Said::OtherCause(by),
                 Some(by) => Said::Noticed(by),
                 None if !result.reached => Said::Passed { reached: false },
                 None => {
@@ -241,7 +241,7 @@ impl Said {
                 reached: result.reached,
             },
             // What was not reached cannot have ended it.
-            JobEnd::Died { met: false, .. } => Said::OtherCause,
+            JobEnd::Died { met: false, .. } => Said::OtherCause(None),
             JobEnd::Died { .. } => Said::Noticed(By::Ended),
             JobEnd::TimedOut { .. } => Said::Noticed(By::Hang),
             JobEnd::Cut | JobEnd::Stopped { .. } | JobEnd::Failed { .. } => Said::Nothing,
@@ -427,7 +427,7 @@ mod tests {
         failed.message = "Test timed out in 5000ms.".into();
         let tests = vec![failed.clone()];
         let unreached = JobEnd::Done(result(tests.clone(), false));
-        assert_eq!(Said::of(&unreached), Said::OtherCause);
+        assert!(matches!(Said::of(&unreached), Said::OtherCause(Some(_))));
         let end = JobEnd::Done(result(tests, true));
         let Said::Noticed(by) = Said::of(&end) else {
             panic!("{end:?}");

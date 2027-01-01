@@ -49,7 +49,12 @@ impl<'a, P: Listen> Round<'a, P> {
         Ok(match Said::of(&ran.end) {
             Said::Survived(tests_run) => Outcome::Survived { tests_run },
             Said::Passed { .. } => not_measured(reason::NOT_REACHED_AGAIN),
-            Said::OtherCause => not_measured(reason::OTHER_CAUSE),
+            Said::OtherCause(by) => {
+                if let Some(by) = by {
+                    (self.odd.lock().unwrap()).is_not_confirmed(task.id, &by);
+                }
+                not_measured(reason::OTHER_CAUSE)
+            }
             Said::Nothing => not_measured(reason::NO_JOB),
             Said::Noticed(by) => {
                 let starved = match (&by, &ran.end) {

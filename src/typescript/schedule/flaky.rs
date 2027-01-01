@@ -24,8 +24,9 @@ pub struct Odd {
     failed: HashMap<TestId, Selection>,
     /// What noticed each mutant.
     caught: BTreeMap<u32, (Selection, By)>,
-    /// The tests that failed with a mutant and without it in the last try.
-    with: BTreeMap<u32, TestId>,
+    /// The tests that failed in the last try of a mutant, and also without it or before they
+    /// reached it.
+    with: BTreeMap<u32, BTreeSet<TestId>>,
 }
 
 impl Odd {
@@ -47,7 +48,7 @@ impl Odd {
 
     pub fn is_not_confirmed(&mut self, id: u32, by: &By) {
         if let By::Test { id: test, .. } = by {
-            self.with.insert(id, test.clone());
+            self.with.entry(id).or_default().insert(test.clone());
         }
     }
 }
@@ -60,7 +61,6 @@ impl<'a, P: Listen> Round<'a, P> {
         lane: &mut Lane<'a>,
         ids: &BTreeSet<u32>,
     ) -> Result<(bool, BTreeSet<String>), Failure> {
-        let first = self.known.first;
         let failed = self.odd.lock().unwrap().failed.clone();
         let mut odd = self.fail_now_and_then(lane, &failed).await?;
         let caught = self.odd.lock().unwrap().caught.clone();
@@ -84,18 +84,49 @@ impl<'a, P: Listen> Round<'a, P> {
             odd.extend(in_doubt);
             again.insert(id);
         }
-        let with = self.odd.lock().unwrap().with.clone();
         let is_unconfirmed = |id: &u32| {
             let tally = self.tally.lock().unwrap();
             matches!(
                 tally.get(*id),
                 Some(Outcome::NotMeasured {
-                    reason: reason::NOT_CONFIRMED
+                    reason: reason::NOT_CONFIRMED | reason::OTHER_CAUSE
                 })
             )
         };
-        again.extend(with.keys().copied().filter(is_unconfirmed));
+        // How many tests of each mutant were left out because of it. Each time there are more, the
+        // others are asked again, so that nothing is said for them.
+        let mut without: BTreeMap<u32, usize> = BTreeMap::new();
+        let (mut in_time, mut is_told) = (true, false);
+        loop {
+            let with = self.odd.lock().unwrap().with.clone();
+            let has_more = |id: &u32| with[id].len() > without.get(id).copied().unwrap_or(0);
+            let unconfirmed = with.keys().copied().filter(is_unconfirmed);
+            again.extend(unconfirmed.filter(has_more));
+            if !in_time || (again.is_empty() && is_told) {
+                break;
+            }
+            is_told = true;
+            without.extend(with.iter().map(|(&id, tests)| (id, tests.len())));
+            in_time = self
+                .ask_others(lane, ids, std::mem::take(&mut again), &odd)
+                .await?;
+        }
+        self.name_those_without_answer(ids, &odd);
+        Ok((in_time, odd.iter().map(ToString::to_string).collect()))
+    }
 
+    /// Leaves the tests in doubt out, and tests the mutants of `again` with the others. False when
+    /// there was no time.
+    async fn ask_others(
+        &self,
+        lane: &mut Lane<'a>,
+        ids: &BTreeSet<u32>,
+        again: BTreeSet<u32>,
+        odd: &HashSet<TestId>,
+    ) -> Result<bool, Failure> {
+        let first = self.known.first;
+        let with = self.odd.lock().unwrap().with.clone();
+        let is_with = |id: u32, test: &TestId| with.get(&id).is_some_and(|all| all.contains(test));
         let mut left_out = LeftOutTests::default();
         let plans: BTreeMap<u32, Plan> = match odd.is_empty() && again.is_empty() {
             true => BTreeMap::new(),
@@ -105,7 +136,8 @@ impl<'a, P: Listen> Round<'a, P> {
             for test in plan.reaching.iter().filter(|test| odd.contains(*test)) {
                 left_out.add(&test.to_string(), [id], false);
             }
-            if let Some(test) = with.get(&id).filter(|_| again.contains(&id)) {
+            let more = with.get(&id).filter(|_| again.contains(&id));
+            for test in more.into_iter().flatten() {
                 left_out.add(&test.to_string(), [id], false);
             }
         }
@@ -113,7 +145,7 @@ impl<'a, P: Listen> Round<'a, P> {
         let mut tasks = Vec::new();
         for id in again {
             let Some(plan) = plans.get(&id) else { continue };
-            let is_good = |test: &&TestId| !odd.contains(*test) && with.get(&id) != Some(*test);
+            let is_good = |test: &&TestId| !odd.contains(*test) && !is_with(id, test);
             let good = |tests: &[TestId]| tests.iter().filter(is_good).cloned().collect();
             let plan = Plan {
                 reaching: good(&plan.reaching),
@@ -132,9 +164,7 @@ impl<'a, P: Listen> Round<'a, P> {
             });
         }
         tasks.sort_by_key(|task| task.plan.from_start);
-        let in_time = tasks.is_empty() || self.test_all(lane, tasks).await?;
-        self.name_those_without_answer(ids, &odd);
-        Ok((in_time, odd.iter().map(ToString::to_string).collect()))
+        Ok(tasks.is_empty() || self.test_all(lane, tasks).await?)
     }
 
     /// Those of `failed` that do not do the same in two runs without a mutant. The others can have
@@ -225,11 +255,13 @@ impl<'a, P: Listen> Round<'a, P> {
                 continue;
             }
             let reaching = self.known.first.plan(id).reaching;
-            let is_silent = |test: &&TestId| odd.contains(*test) || with.get(&id) == Some(*test);
+            let is_silent = |test: &&TestId| {
+                odd.contains(*test) || with.get(&id).is_some_and(|all| all.contains(*test))
+            };
             let mut names: BTreeSet<String> = (reaching.iter().filter(is_silent))
                 .map(ToString::to_string)
                 .collect();
-            names.extend(with.get(&id).map(ToString::to_string));
+            names.extend(with.get(&id).into_iter().flatten().map(ToString::to_string));
             let all: BTreeSet<String> = reaching.iter().map(ToString::to_string).collect();
             if names.is_empty() {
                 names.clone_from(&all);

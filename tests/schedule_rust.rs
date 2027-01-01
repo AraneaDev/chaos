@@ -260,10 +260,7 @@ async fn the_first_run_is_no_proof() {
     let audit = world.audit(&[MINUS, ("a + b", "a * b"), DIVIDED]).await;
     for (id, outcome) in &audit.results.outcomes {
         assert!(
-            matches!(
-                outcome,
-                Outcome::NotMeasured { .. } | Outcome::Possible { .. }
-            ),
+            matches!(outcome, Outcome::Possible { .. }),
             "{id}: {outcome:?}"
         );
     }
@@ -789,11 +786,8 @@ async fn a_test_that_fails(when: &str, others: &str) {
     let mut world = World::with(SUMS, &test).await.workers(4);
     let audit = world.audit(&[]).await;
     for (id, outcome) in &audit.results.outcomes {
-        let is_open = matches!(
-            outcome,
-            Outcome::NotMeasured { .. } | Outcome::Possible { .. }
-        );
-        assert!(is_open, "{id}: {outcome:?}");
+        let is_possible = matches!(outcome, Outcome::Possible { .. });
+        assert!(is_possible, "{id}: {outcome:?}");
     }
 }
 

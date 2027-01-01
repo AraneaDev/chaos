@@ -661,6 +661,36 @@ test("calls", () => {
     }
 }
 
+/// It fails in some runs before it gets to the code. The good test notices each change, and is asked.
+#[tokio::test]
+async fn a_test_that_fails_before_a_change_does_not_keep_the_others_from_answering() {
+    for major in VERSIONS {
+        for every in [2, 3] {
+            let early = format!(
+                "import {{ appendFileSync, statSync }} from 'node:fs';\n\
+                 import {{ expect, test }} from 'vitest';\n\
+                 import {{ discount, total }} from '../src/price';\n\
+                 test('early', () => {{\n\
+                   appendFileSync('OUTSIDE/runs', '.');\n\
+                   expect(statSync('OUTSIDE/runs').size % {every}).not.toBe(0);\n\
+                   total(1, 2); discount(200);\n}});\n"
+            );
+            let files = [("tests/a.test.ts", &*early), ("tests/b.test.ts", TESTS)];
+            let changes = [
+                ("a + b", "a - b"),
+                ("amount > 100", "amount <= 100"),
+                ("amount - 10", "amount + 10"),
+            ];
+            let mut world = World::new(major, &files).await.only(&changes);
+            let results = world.audit().await.unwrap();
+            for (from, to) in changes {
+                let outcome = world.outcome(&results, from, to);
+                assert_eq!(letter(outcome), 'K', "vitest {major}, {every}: {outcome:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn what_a_mutant_breaks_outside_of_the_project_kills_no_other() {
     // Once `a - b` has run, `shared` fails for good.
@@ -1221,9 +1251,7 @@ async fn every_note_and_the_message_of_vitest_reach_the_user() {
         let (code, out, err) = chaos_reusing(&world, &args, |_| {});
         assert_eq!(code, 0, "{err}");
         let again: Value = serde_json::from_str(&out).unwrap();
-        if again["reused"] != 0 {
-            assert_eq!(again["reused"], json["killed"], "{again}");
-        }
+        assert_eq!(again["reused"], json["killed"], "{again}");
         assert_eq!(again["notes"], json["notes"], "{again}");
     }
 }
