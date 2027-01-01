@@ -1821,7 +1821,7 @@ impl Kept {
         let outside = world.repo.parent().unwrap().to_path_buf();
         let test = test.replace("OUTSIDE", outside.to_str().unwrap());
         fs::write(world.put("tests/ATest.php"), test).unwrap();
-        let find = "find \"$0\" -exec touch -h -d '1 hour ago' {} +";
+        let find = "find \"$0\" -exec touch -h -t 202001010000 {} +";
         let mut touch = Command::new("sh");
         touch.args(["-c", find]).arg(world.sandbox.root());
         assert!(touch.status().unwrap().success());
