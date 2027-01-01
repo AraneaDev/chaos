@@ -810,12 +810,26 @@ fn list_of(built: &Path) -> Option<PathBuf> {
     for package in entries(&folder.join("build")) {
         folders.extend(entries(&package).into_iter().map(|unit| unit.join("out")));
     }
-    let mut files = folders.iter().flat_map(|folder| entries(folder));
-    // Without the plain name as a second one of the same file, only the list of cargo is left.
-    let first = files
-        .find(|file| is_same(file))
-        .and_then(|file| beside(&file));
-    first.or_else(|| beside(built))
+    let files: Vec<PathBuf> = folders.iter().flat_map(|folder| entries(folder)).collect();
+    // On macOS, and where no second name can be made, cargo copies the file.
+    let first = (files.iter().find(|file| is_same(file)))
+        .or_else(|| files.iter().find(|file| is_copy(built, file)));
+    // Without the file that it comes from, only the list of cargo is left.
+    (first.and_then(|file| beside(file))).or_else(|| beside(built))
+}
+
+/// Whether cargo can have copied this file, with or without a hash in its name, to the plain name.
+fn is_copy(plain: &Path, file: &Path) -> bool {
+    let stem = |path: &Path| path.file_stem()?.to_str().map(String::from);
+    let (Some(name), Some(of)) = (stem(plain), stem(file)) else {
+        return false;
+    };
+    let rest = of.strip_prefix(&name);
+    let length = |path: &Path| fs::metadata(path).ok().map(|meta| meta.len());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        && plain.extension() == file.extension()
+        && length(plain) == length(file)
+        && matches!((fs::read(plain), fs::read(file)), (Ok(one), Ok(other)) if one == other)
 }
 
 fn entries(folder: &Path) -> Vec<PathBuf> {
@@ -1099,8 +1113,15 @@ mod tests {
         assert_eq!(list("deps/liba-01.rmeta").as_deref(), Some("deps/a-01.d"));
         assert_eq!(list("liba.rlib").as_deref(), Some("deps/a-01.d"));
         assert_eq!(list("b").as_deref(), Some("build/a/01/out/b.d"));
-        // Copied and not linked.
-        fs::write(debug.join("a"), "").unwrap();
+        // Copied and not linked, as on macOS.
+        fs::write(debug.join("deps/a-01"), "one").unwrap();
+        fs::write(debug.join("a"), "one").unwrap();
+        assert_eq!(list("a").as_deref(), Some("deps/a-01.d"));
+        fs::remove_file(debug.join("liba.rlib")).unwrap();
+        fs::write(debug.join("liba.rlib"), "").unwrap();
+        assert_eq!(list("liba.rlib").as_deref(), Some("deps/a-01.d"));
+        // Of another build.
+        fs::write(debug.join("a"), "two").unwrap();
         assert_eq!(list("a").as_deref(), Some("a.d"));
         assert_eq!(list("c"), None);
     }
