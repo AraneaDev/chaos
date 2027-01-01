@@ -514,7 +514,8 @@ async fn it_ends_when_it_is_cancelled() {
     assert!(!pids.iter().any(|pid| runs(pid)));
 }
 
-/// Linux only: macOS does not show the environment of a process, which is all that leads to it.
+/// Linux only: macOS does not show the environment of its own programs such as `sleep`, and that is
+/// all that leads to it.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_child_in_its_own_session_is_not_left() {
