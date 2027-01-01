@@ -97,6 +97,8 @@ jobs:
       - uses: shivammathur/setup-php@2.41.0
         with:
           php-version: ${{ matrix.php }}
+          # The config that PHPUnit 13 writes fails a run with any other PHP settings.
+          ini-file: development
           extensions: mbstring, pcntl
           coverage: none
           tools: composer:v2
