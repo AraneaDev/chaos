@@ -188,12 +188,25 @@ This is what each outcome means:
 | timed out | The tests take far longer than without the change | caught |
 | survived | Tests run the changed code, and all of them pass | missed |
 | not reached | No test runs the changed code | missed |
+| possible weak spot | No test that works notices the change, and a test that was left out could | not counted, and always shown beside the score |
 | not measured | Nothing certain can be said, for example because a test file fails before it loads your file | not counted |
 | not run | There was no time or memory left for it | not counted |
 | could not be switched | Chaos cannot put the change in the file, see below for such places | not counted |
 | ignored | Set aside with `chaos ignore`, with a reason | not counted |
 
 The score is caught divided by caught plus missed, rounded down, so 100 means nothing was missed. It counts every change by itself, also where the report shows several as one entry, but not the ones that [another change covers](#changes-that-another-one-covers). Caught is killed plus timed out. Missed is survived plus not reached by any test. Mutants that could not be switched, were not measured, were not run or are ignored are not scored, and the report counts them. A file with nothing to score has no score. A file that no test loads scores 0 and the report says so. A project without any test file gets a message and no report, since nothing can be said about its tests. `--list` works there too.
+
+#### Possible weak spots
+
+A test that fails without any change to your code can say nothing about a change. Chaos leaves it out, warns about it by name, and goes on with the others. The same happens to a test that only passes after another one, and to one that Chaos cannot use for another reason. The audit only stops when no test is left that works, or when the project or its tests cannot load at all.
+
+What such a test would have noticed, nobody knows. So a change that no other test notices is a possible weak spot when a test that was left out runs that code too, when only such a test does, or when such a test failed maybe before it got there. What a test that works notices stays caught.
+
+Possible weak spots are not in the score, and the score never stands alone while there are any: `score 100, 7 possible weak spots open`. Each is in a list of its own under the survivors, with its place, the change, and the tests to repair first. The JSON has them in `possible_weak_spots`, how many there are in `possible`, and a sentence about it in `score_note`. Tests that fail are in `failing_tests`. All of these are absent when there is nothing to tell.
+
+Repair the tests, and run `chaos verify` with the id of the run. Each change then turns out to be caught or missed. `chaos ignore` refuses a possible weak spot until then. A test that passes in your project and fails in the audit needs something that the copy does not have, such as `.git`.
+
+#### What the report claims
 
 The report only claims what was measured. The line under a place says what no test notices, and not that nothing is checked there: the tests may well catch the other changes at that place. When some test files were not tried, it says how many instead of saying "not reached by any test". When the time limit stops the audit, the report is marked partial and the score covers only what ran.
 
@@ -261,10 +274,11 @@ When there is no reuse for one of the reasons below, or a run is not saved for r
 
 ### `chaos verify`
 
-After you have added tests, `chaos verify 9390a4` tests again every change that survived or was not reached in that run, also those that the report did not show, and nothing else. It finds each change by what the code says, not by its line, so code that moved or was reformatted is still checked. Each change keeps its number and is in one list:
+After you have added tests, `chaos verify 9390a4` tests again every change that survived, was not reached or was a possible weak spot in that run, also those that the report did not show, and nothing else. It finds each change by what the code says, not by its line, so code that moved or was reformatted is still checked. Each change keeps its number and is in one list:
 
 - now caught: a test notices it now;
 - still missed: it was tested again and survived or was not reached, with the same hints as in an audit;
+- still a possible weak spot: no test that works notices it, and a test that was left out could. This list is only there when it has something, and the work is not finished then;
 - gone: the code it changed is not there any more, or is written otherwise, so it was not tested;
 - unknown: the change can still be made but has no result, with the reason, for example when there was no time left or Chaos now skips that place.
 
@@ -286,7 +300,7 @@ Still missed, worst first:
           No test tells this number from the changed one.
 ```
 
-`verify` uses the `strings` and `mutations_off` of the run, and `chaos.toml` for the rest, such as the tests and the time limit. So it makes the changes that the run made, also when `strings` or `mutations_off` in `chaos.toml` changed since. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When the tests fail without any change, it stops with the same message as an audit.
+`verify` uses the `strings` and `mutations_off` of the run, and `chaos.toml` for the rest, such as the tests and the time limit. So it makes the changes that the run made, also when `strings` or `mutations_off` in `chaos.toml` changed since. It saves no run of its own and leaves the one it checked as it is, so you can run it again after more tests. When no test is left that passes without any change, it stops with the same message as an audit.
 
 ### `chaos ignore`
 
@@ -348,7 +362,7 @@ After adding tests: verify d8f2ac
 
 ### `chaos triage`
 
-`chaos triage src` audits the source files below `src`, one after another, and lists them weakest first: the lowest score first, and with equal scores the file with the most changes missed. A file that no test loads scores 0, so it stands among the first. Files without a score stand last. Each file gets the same audit as `chaos audit` would give it, with its own run, so `verify` and `ignore` work with the run of each row. A row that uses results of an earlier audit says how many, as `N reused`, and the JSON has them in `reused`. Changes that could not be measured stand behind them as `N not measured`, and in the JSON in `not_measured`. On a project with that `price.py`, a `tax.py` that no test uses and a `broken.py` with a syntax error:
+`chaos triage src` audits the source files below `src`, one after another, and lists them weakest first: the lowest score first, and with equal scores the file with the most changes missed. A file that no test loads scores 0, so it stands among the first. A file with [possible weak spots](#possible-weak-spots) says so right behind its score, with the worst of them. Files without a score stand last, unless they have such spots. Each file gets the same audit as `chaos audit` would give it, with its own run, so `verify` and `ignore` work with the run of each row. A row that uses results of an earlier audit says how many, as `N reused`, and the JSON has them in `reused`. Changes that could not be measured stand behind them as `N not measured`, and in the JSON in `not_measured`. On a project with that `price.py`, a `tax.py` that no test uses and a `broken.py` with a syntax error:
 
 ```text
 $ chaos triage .
@@ -610,7 +624,7 @@ A package that Composer has linked into `vendor` from a folder in the same repos
 
 A change is reported as not measured, and does not count for the score, when the tests that reach it give no answer that Chaos can rely on. The report counts these changes by their reason. In PHP it is mostly one of these:
 
-- **A test needs others.** Chaos runs only the tests that reach a change. A test that passes only after another one, because that one has filled something or left it behind, is tried again with its whole file. When it still fails, or needs a test in another file, it cannot say anything about the change, and the report names it as unreliable. Let the test make what it needs in `setUp`, or name the test it needs with `#[Depends]`, which Chaos follows.
+- **A test needs others.** Chaos runs only the tests that reach a change. A test that passes only after another one, because that one has filled something or left it behind, is tried again with its whole file. When it still fails, or needs a test in another file, it cannot say anything about the change, and the report names it as unreliable. The change is then a [possible weak spot](#possible-weak-spots), unless another test notices it. Let the test make what it needs in `setUp`, or name the test it needs with `#[Depends]`, which Chaos follows.
 - **A test does something else from run to run.** It skips itself now and then, or only sometimes reaches the change. The report names such a test. When it catches a change, that counts. When it does not, nobody knows whether it would have the next time. Give random input a fixed seed, and do not let the test depend on the clock, a server or a lock.
 - **A test starts PHP with an environment of its own.** That process then does not know which change is switched on. Give it the variables of the test as well, such as `[...getenv(), 'APP_ENV' => 'test']`.
 
@@ -703,7 +717,7 @@ These changes do not count for the score. The report counts them by their reason
 - **A switch does not compile there.** The edit by hand compiles, except where only one of those lints refuses it, or Chaos had no time left to find out. This is mostly the borrow checker, which looks at the old code and the new code together. The other case is the whole body of a function that gives an `impl Iterator` or another `impl`: all that it gives has to be of one type. cargo-mutants does try such a body.
 - **It is in code that would be there too many times.** For a number in a table such as `&[1, 2, 3]`, and for a change in an `assert!`, the copy has all of that code once more for each change. Chaos writes at most 250 kB for one such place and 1 MB for a file, and leaves out the changes behind that.
 - **It is not compiled here.** The code is for another system, or behind a feature that is off. Turn the feature on with `features`. When the whole file is not in the build, because no `mod` names it or for one of these reasons, Chaos refuses the audit and says so.
-- **A test needs others.** A test that only passes after another one in the same program fails when it runs alone. It then decides nothing, the report names it as unreliable, and what only that test reaches is not measured.
+- **A test needs others.** A test that only passes after another one in the same program fails when it runs alone. It then decides nothing, the report names it as unreliable, and what it reaches is a [possible weak spot](#possible-weak-spots) unless another test notices it.
 - **A test does something else from run to run**, or passes on your file and not on the one with the changes in it, for example because it reads the source. The report names such a test. The other way around Chaos cannot see: a test that fails on your file and passes on the one with the changes in it. In that copy something temporary, such as the guard of a lock, can go away a little earlier or later than in your file. So run `cargo test` first.
 - **A test starts a program with an environment of its own.** That program does not know which change is switched on. Give it the variables of the test as well, so no `env_clear()`.
 - **A doc test could have noticed it, and Chaos could not use that doc test.** It does not build or work with the changes in the file, it cannot be listed, or it shares its name with another one and only one of them works. A note says which it was.
@@ -857,7 +871,7 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - With vitest on Linux, a test that writes to a file of the project through a hard link outside the project can give a wrong "survived", because Chaos does not see that change and can use what was compiled before it.
 - Within one audit, two changes are never tested at the same time. So a test cannot get its answer from a server that a test of another change is running at that moment, and tests that use a fixed port or a fixed file outside of the project need no setting in Python, TypeScript, JavaScript and PHP.
 - For Rust, tests of the same change run side by side, each in a process of its own. Two tests that use the same fixed port, or the same fixed file outside of the project, can then get in each other's way. A lock inside the test program, such as a `Mutex`, does not keep them apart, though it does with `cargo test`. When Chaos may use more than one worker, it first runs the tests side by side without a change. When a test fails there and passes alone, one worker does the whole audit, and the report says so. The tests can also pass then and fail later. A test that fails beside others runs again with nothing beside it, and the change is only caught when it fails there too. When it passes there, the change can end as not measured. Set `workers = 1` for such tests.
-- The tests see the paths of the copy. For PHP, a test that expects the full path of your project fails without any change, and that stops the audit. For TypeScript and JavaScript such a test is left out, and a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
+- The tests see the paths of the copy. A test that expects the full path of your project fails without any change, so it is left out. For TypeScript and JavaScript a transformer, resolver or plugin of your own that looks at full paths gets those of the copy.
 - A TypeScript or JavaScript project with a global setup can take several times longer to audit, because each change then gets a new session of the runner. The same can happen with a test that always fails, when other tests pass only after it.
 - In a vitest workspace, tests are compared by name to choose the config. A test whose name is another one each time, with a random part or a full path, counts as lost there, and then the config of the package is used. Of two cases of `test.each` whose names only differ in digits, one can stand in for another that is lost. The same test on random data can make the choice differ between two audits. When the system stops the process that loads the config above, that config is not used, and the report says so. Set `runner_config` in such a project.
 - The copies live in `$XDG_CACHE_HOME/chaos/sandboxes`, else `~/.cache/chaos/sandboxes`, and are deleted at the end. Each audit has one copy, however many workers there are. So a 1 GB project needs about 1 GB there, and less on a file system that can share blocks between a file and its copy.
@@ -881,8 +895,8 @@ Some folders hold far more than one project, so Chaos never copies everything be
 - For Rust, some config files of cargo work in the project and not in its copy. A `runner` with a relative path that leads out of the project does not start, and a `[source]` with such a `directory` is not found. Two config files above the project that include the same file can stop the build with cargo 1.100. Each stops the audit with a message.
 - For Rust, a script of a version manager that stands in front of a rustup older than 1.28 hides that version from Chaos. Such a rustup can then download a toolchain that is missing.
 - For TypeScript and JavaScript only the tests of the nearest package run, unless a vitest config above it lists the package as a project and runs all of its tests too. Otherwise the tests of other packages in a workspace do not run, and the report says so. Tests that run in a browser or only check types are left out too.
-- Tests that fail without any change are left out for TypeScript and JavaScript, and the report names them. A change that only they would notice survives or is not measured. For Python and PHP such a test stops the audit, and for Rust too, unless it is a doc test.
-- The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file. For Rust such a test, or a `build.rs` that needs git, stops the audit, and the message says that the copy has no `.git`.
+- Tests that fail without any change are left out, and the report names them. A change that only they would notice is a [possible weak spot](#possible-weak-spots), as far as Chaos can see what they run. A test that stops early can hide that it would have got to a change which another test runs without noticing it, and then that change counts as survived.
+- The copy of the project has no `.git`. A vitest test that asks git for the history or the status of the project fails there without any change, so it is not used, and the report names the file. The same goes for a test in another language. A `build.rs` that needs git stops the audit.
 - With vitest and jest, the tests of a change get three times what they usually take and 2 seconds more, or one and a half times and 5 seconds more when that is longer. After that the change counts as timed out.
 - When a process that runs the tests is stopped from outside, as the system does when memory runs out, the tests run again, and the report says how often that happened. If it keeps happening, the change is not measured, and the report names the signal.
 - A process of the tests that crashes leaves no core dump, because a change can crash one many times.

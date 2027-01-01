@@ -39,7 +39,7 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
 
 1. **Find the weakest files.** Call `triage` with `paths` (files or folders) or with `diffBase`.
    It audits each file and lists them weakest first: lowest `score`, then most missed. Start with
-   the first row. Each row has its own `run`, so `verify` and `ignore` work on it directly. A long
+   the first row. A row with `possible` is not finished, also with a score of 100. Each row has its own `run`, so `verify` and `ignore` work on it directly. A long
    triage can stop at its `timeLimit`; then `partial` is true and `not_run` names the files it did
    not reach. Call it again on those, or raise `timeLimit`.
 2. **Audit one file.** Call `audit` with `file`. Start with only that input. Use `lines` or
@@ -47,27 +47,41 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
    reason to distrust earlier results. An audit runs the real tests and can take minutes.
 3. **Read the answer.** See "What each answer means" below. Note the run id on the first line,
    the `runId` you give `verify` and `ignore`.
-4. **Write or improve tests** for each survivor and for each change that was not reached. A test
+4. **Repair the tests that were left out.** When the answer has `failing_tests`, `score_note` or
+   `possible_weak_spots`, do this before anything else. Those tests were not used, so nobody knows
+   what they would notice. Run each by itself in the project, and repair the test or what it needs.
+   When it found a real bug in the code, tell the user. Never delete or skip it to get rid of
+   the line. Then call `verify`.
+5. **Write or improve tests** for each survivor and for each change that was not reached. A test
    that catches a change fails with the change and passes without it. Assert on the value or
    behaviour that the change breaks: the boundary, the branch, the returned value. A test that
    only runs the code catches nothing.
-5. **Verify.** Call `verify` with the `runId`. It tests only what survived or was not reached in
-   that run, so it is faster than a new audit. For Rust it builds the project again, so write the
-   tests for several survivors before you call it. Repeat steps 4 and 5 until `still_missed` holds
-   only what no test should catch.
-6. **Ignore with a reason** what no test can or should notice. Call `ignore` with the `runId`,
+6. **Verify.** Call `verify` with the `runId`. It tests only what survived, was not reached or was
+   a possible weak spot in that run, so it is faster than a new audit. For Rust it builds the
+   project again, so write the tests for several survivors before you call it. Repeat steps 4 to 6
+   until `still_possible` is gone and `still_missed` holds only what no test should catch.
+7. **Ignore with a reason** what no test can or should notice. Call `ignore` with the `runId`,
    the numbers in `mutants`, and one line in `reason` that says why. See "When to ignore".
-7. **Check your own change before you say you are done.** After you change code, call `audit`
+8. **Check your own change before you say you are done.** After you change code, call `audit`
    on each changed source file with `diffBase` set to the commit you started from (such as
    main, or the hash of HEAD before your work). It audits only the lines you changed. Or call
    `triage` with `diffBase` to cover every changed file at once. Any survivor there is a test you
-   still owe. Say what is left, and why, when you report.
+   still owe, and any possible weak spot a test you still have to repair. Say what is left, and why, when you report.
 
 ## What each answer means
 
 - **`score`**: the share of scored changes that the tests notice. Killed and timed out count as
   noticed; survived and not reached count as missed. Changes that are not scored say nothing
   about the tests, and the score leaves them out. There is no score when nothing could be scored.
+  A score never counts possible weak spots, so a score of 100 is not the end while there are any.
+- **`possible`**, with **`possible_weak_spots`** and **`score_note`**: changes that no test that works
+  notices, while a test that was left out runs that code or could get there. Each can be a real weak
+  spot, and nobody knows until that test works. Each entry has the change, `why`, and the
+  `left_out_tests` to repair. They are as important as survivors. Report how many are open next to
+  the score, always. `ignore` refuses them.
+- **`failing_tests`**: tests that fail without any change to the code. Chaos left them out and went on.
+  Repair them first. A test that passes in the project and fails here needs something that the copy
+  does not have: the notes say what was not copied.
 - **`killed`**: a test failed with the change. Good. Nothing to do.
 - **`timed_out`**: the tests ran far longer with the change, which usually means a loop that no
   longer ends. It counts as noticed. Nothing to do, unless many changes time out on a slow
@@ -82,7 +96,7 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   `"a" | "b"` that no test uses, while a test does get to that pattern. Write a test with that value.
 - **`not_scored`**: not measured, not run, or could not be switched, each with its reason. These
   say nothing about the tests. In Rust that includes a change that does not compile. Read the
-  reason; if it points at the setup (a missing package, a test that fails without any change), tell
+  reason; if it points at the setup (a missing package), tell
   the user.
 - **`covered`**: changes that were not tested, because another change on the same line covers them. A
   test that catches that one mostly catches these too. In a loop, and in a function written out
@@ -100,8 +114,7 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
 
   They come on top of `mutants` and are not in the score, so do not compare a score with one from an
   older Chaos that still counted them.
-- **`notes`**: what you should know about the project and its tests, such as tests that fail
-  without any change, or which config of a workspace was used. Read every note. A note can mean
+- **`notes`**: what you should know about the project and its tests, such as which config of a workspace was used. Read every note. A note can mean
   the score is not what it seems. When it says that tests were skipped, look at the reasons before
   you write a test for what is not reached: the test can be there and miss a program or a package.
   Tell the user what is missing, and use `fresh` once it is installed. A short note that this can be
@@ -116,7 +129,8 @@ results builds nothing. Chaos downloads nothing, so when a crate is missing, ask
   reason it gives. Do not report a partial score as the file's score. Audit again with a larger
   `timeLimit`, or with `lines` to cover the rest.
 - **`verify` answers**: `now_caught` means your new tests notice the change. `still_missed` means
-  they do not yet. `gone` means that code changed since the audit, so it says nothing; audit
+  they do not yet. `still_possible` means that no test that works notices the change, and that a test
+  which was left out could: the work is not done, repair the tests in its `hint`. `gone` means that code changed since the audit, so it says nothing; audit
   again. `unknown` has no result, with the reason.
 
 ## When to ignore
@@ -138,6 +152,8 @@ Stop when you notice yourself doing any of these:
   wrong. Change the code only for a real bug that a survivor showed you, and say so.
 - Calling `ignore` without a reason, with a vague reason, or for a change you could catch.
 - Writing a test that runs the code but asserts nothing about what the change breaks.
+- Reporting a score without the possible weak spots beside it, or stopping at a score of 100 while
+  `possible` is there.
 - Reporting a score from a `partial` result, or saying the work is done without the
   `diffBase` audit of your own change.
 - Using `fresh` on every call. It throws away valid results and only makes the run slower.
@@ -145,7 +161,8 @@ Stop when you notice yourself doing any of these:
 ## Common Mistakes
 
 - Auditing a test file. Audit the source file that the tests test.
-- Treating a not scored change as missed. It says nothing about the tests.
+- Treating a not scored change as missed. It says nothing about the tests. A possible weak spot is
+  something else: that one you have to settle, by repairing the test that was left out.
 - Starting a second audit while one runs. Calls run one after the other, so wait for the answer.
 - Forgetting that the server only audits files under the folders the user allowed. When an audit
   is refused for that reason, tell the user which folder to allow.
