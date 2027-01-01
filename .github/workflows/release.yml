@@ -72,7 +72,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          scripts/ci-toolchain.sh
           rustup target add "$TARGET"
 
       - name: Build

@@ -73,7 +73,7 @@ jobs:
 
       # rust-toolchain.toml names the version and components. rustup installs them.
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
       - uses: Swatinem/rust-cache@v2.9.3
 
@@ -134,7 +134,7 @@ jobs:
           tools: composer:v2
 
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
       - uses: Swatinem/rust-cache@v2.9.3
 
@@ -157,7 +157,7 @@ jobs:
 
       - name: Install the pinned Rust toolchain and the audited one
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          scripts/ci-toolchain.sh
           rustup toolchain install ${{ matrix.rust }} --profile minimal
 
       - uses: Swatinem/rust-cache@v2.9.3
@@ -195,7 +195,7 @@ jobs:
           echo "CHAOS_TEST_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
 
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
       - uses: Swatinem/rust-cache@v2.9.3
 
@@ -215,7 +215,7 @@ jobs:
 
       - name: Install the pinned Rust toolchain and the musl target
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          scripts/ci-toolchain.sh
           rustup target add x86_64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2.9.3
