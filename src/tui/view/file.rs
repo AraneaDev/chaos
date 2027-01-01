@@ -68,7 +68,7 @@ pub fn draw(state: &State, view: &FileView, c: &mut Canvas) -> Hints {
     };
     let room = Rect::new(0, y, area.width, c.bottom().saturating_sub(y));
     if is_big {
-        let wide = (area.width * 47 / 114).clamp(40, 62);
+        let wide = (area.width * 47 / 114).clamp(40, 84);
         list(
             state,
             view,
@@ -466,7 +466,7 @@ fn the_test<'a>(
     let mut y = inside.y + 1 + u16::from(is_big);
     let mut write = |number: &'static str, parts: Vec<(Shown, Ink)>| {
         let x = inside.x + if number.is_empty() { 0 } else { 3 };
-        for (at, line) in wrapped(parts, (inside.right() - x).min(60))
+        for (at, line) in wrapped(parts, (inside.right() - x).min(90))
             .into_iter()
             .enumerate()
         {

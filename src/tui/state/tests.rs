@@ -956,3 +956,59 @@ fn who_has_not_moved_stays_at_the_top_when_empty_files_go_down() {
     assert_eq!(state.files.row, 0);
     assert_ne!(state.row().unwrap().file, first);
 }
+
+#[test]
+fn a_filter_shows_only_one_kind_of_file() {
+    let mut state = with_files();
+    let all = state.rows().len();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        press(&mut state, KeyCode::Char('f'));
+        seen.push((state.files.only, state.rows().len()));
+        assert_eq!(state.files.row, 0);
+        press(&mut state, KeyCode::Down);
+    }
+    // The one that cannot be audited is not a file that waits for an audit.
+    let wanted = [
+        (Only::Weak, 10),
+        (Only::Edited, 1),
+        (Only::NoAudit, 3),
+        (Only::All, all),
+    ];
+    assert_eq!(seen, wanted);
+    press(&mut state, KeyCode::Char('f'));
+    press(&mut state, KeyCode::Esc);
+    assert_eq!((state.files.only, state.rows().len()), (Only::All, all));
+    // Kinds without a file are not stops.
+    let mut none = listing();
+    none.rows.drain(..11);
+    state.update(Event::Listed(none));
+    press(&mut state, KeyCode::Char('f'));
+    assert_eq!(state.files.only, Only::NoAudit);
+    press(&mut state, KeyCode::Char('f'));
+    assert_eq!(state.files.only, Only::All);
+}
+
+#[test]
+fn a_search_finds_words_in_any_order() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('/'));
+    type_in(&mut state, "php Cart ");
+    assert_eq!(state.rows().len(), 3);
+    type_in(&mut state, "disc");
+    assert_eq!(state.row().unwrap().name.as_str(), "src/Cart/Discount.php");
+}
+
+#[test]
+fn a_page_is_what_shows() {
+    let mut state = with_files();
+    state.files.page.set(4);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(state.files.row, 4);
+    press(&mut state, KeyCode::PageDown);
+    press(&mut state, KeyCode::PageUp);
+    assert_eq!(state.files.row, 4);
+    press(&mut state, KeyCode::End);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(state.files.row, state.rows().len() - 1);
+}

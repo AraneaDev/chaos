@@ -1,0 +1,60 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Coupon.php                                                                                                                                                                                   audited 2h ago
+
+   ▀█  █▀█ █▀█   The tests of this file notice 34 of 34, or of 36 with the possible ones
+    █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
+
+
+
+      WHAT THE TESTS MAY MISS                                                               THE MISTAKE                                                                                                      line 43, in Discount.refund()
+
+      POSSIBLE WEAK SPOTS                                                          2        20        /** Lower price for older customers. */
+   ▌  ?   43  - can be +                                                                    21        public function discount(int $age, float $sum): float
+                                                                                            22        {
+                                                                                            23            if ($age > 65) {
+                                                                                            24                return $sum * 0.9;
+                                                                                            25            }
+                                                                                            26
+                                                                                            27            return $sum;
+                                                                                            28        }
+                                                                                            29
+                                                                                            30        /** Steps of ten, for the price list. */
+                                                                                            31        public function steps(): array
+                                                                                            32        {
+                                                                                            33            return range(0, 100, 10);
+                                                                                            34        }
+                                                                                            35
+                                                                                            36        public function isMember(User $user): bool
+                                                                                            37        {
+                                                                                            38            return $user->since() && $user->active();
+                                                                                            39        }
+                                                                                            40
+                                                                                            41        public function refund(float $sum): float
+                                                                                            42        {
+                                                                                            43  -         return $sum - 5;                                                                                                       your code
+                                                                                                +         return $sum + 5;                                                                                                     the mistake
+                                                                                            44        }
+                                                                                            45    }
+
+                                                                                            Mistake 1 of 2 here. ← → shows the others.
+                                                                                            Only a test that was left out runs this code: DiscountTest::testRefund.
+
+
+                                                                                         ▌
+                                                                                         ▌  REPAIR THE TEST THAT WAS LEFT OUT
+                                                                                         ▌
+                                                                                         ▌  1  Repair DiscountTest::testRefund first.
+                                                                                         ▌
+                                                                                         ▌  2  Press v here. Only the 2 mistakes that are not caught are tried again.
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+
+
+     v verify with a new test     a audit again   esc back                                                                                                                                                                         ? all keys
+

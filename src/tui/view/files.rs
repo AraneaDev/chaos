@@ -1,13 +1,13 @@
 //! The files of the folder, the weakest first.
 
-use super::super::canvas::{BOLD, Canvas, Ink, KEY, LOOK, QUIET, TEXT, TITLE, WRONG, quiet};
+use super::super::canvas::{BOLD, Canvas, GOOD, Ink, KEY, LOOK, QUIET, TEXT, TITLE, WRONG, quiet};
 use super::super::data::Row;
 use super::super::look::Role;
-use super::super::state::State;
-use super::super::text::{Shown, ago, many, shown};
+use super::super::state::{Only, State};
+use super::super::text::{Shown, ago, grouped, many, shown};
 use super::next::{self, Next};
 use super::score::{self, sign};
-use super::{Hints, is_big, scroll, top};
+use super::{Hints, is_big, top};
 use crate::reopen::Count;
 use ratatui::layout::Rect;
 
@@ -22,7 +22,10 @@ pub fn draw(state: &State, c: &mut Canvas) -> Hints {
     // What the block says already does not need saying again.
     let others = [("a", "audit"), ("/", "search"), ("q", "quit")];
     let others = others.into_iter().filter(|(key, _)| *key != first.0);
-    std::iter::once(first).chain(others).collect()
+    let filter = is_big(c.area()).then_some(("f", "filter"));
+    let mut hints: Hints = std::iter::once(first).chain(others).collect();
+    hints.splice(hints.len() - 1..hints.len() - 1, filter);
+    hints
 }
 
 /// Draws the screen, and says what there is to do next.
@@ -59,27 +62,38 @@ fn show(state: &State, c: &mut Canvas) -> Option<Next> {
         text(c, "No files", &lines);
         return None;
     }
-    let is_big = is_big(area);
-    let y = 2 + u16::from(is_big);
-    summary(state, c, y, is_big, &sum);
-    let y = y + if is_big {
+    let below = below(state, is_big(area));
+    // A note right below a file looks like one.
+    let gap = u16::from(is_big(area) && below.rows(false) > 0);
+    // When not all files fit, the rows are for them and not for air. That does not go by what is
+    // searched, or the list would jump with each letter.
+    let high = 3 + score::HIGH + 2 + next::HIGH + 2;
+    let room = c.bottom().saturating_sub(below.rows(true) + gap + high + 2);
+    let has_air = is_big(area) && sum.listed <= usize::from(room);
+    let y = 2 + u16::from(has_air);
+    summary(state, c, y, has_air, &sum);
+    let y = y + if has_air {
         score::HIGH + 2
     } else {
         score::LOW + 1
     };
     let next = next::of(state, &sum);
-    let y = next::draw(c, y, is_big, &next) + if is_big { 2 } else { 1 };
-    let below = below(state, is_big);
-    let bottom = c.bottom() - below.rows(is_big);
-    let end = table(
-        state,
-        c,
-        Rect::new(0, y, area.width, bottom.saturating_sub(y)),
-        is_big,
-    );
+    let y = next::draw(c, y, has_air, &next) + if has_air { 2 } else { 1 };
+    let last = c.bottom() - below.rows(has_air);
+    let bottom = last - gap;
+    let form = Form {
+        longest: sum.longest,
+        has_air,
+        step: match has_air && sum.listed * 2 <= usize::from(room) + 1 {
+            true => 2,
+            false => 1,
+        },
+    };
+    let at = Rect::new(0, y, area.width, bottom.saturating_sub(y));
+    let end = table(state, c, at, form);
     // With air above it, when there is room.
-    let y = (end + if is_big { 2 } else { 1 }).min(c.bottom() - below.rows(is_big));
-    below.draw(c, y.max(end), is_big);
+    let y = (end + if has_air { 2 } else { 1 }).min(last);
+    below.draw(c, y.max(end), has_air);
     Some(next)
 }
 
@@ -93,7 +107,7 @@ fn about(state: &State, sum: &Sum) -> Shown {
     match saved.map(|known| known.saved_at).max() {
         Some(at) => shown(format!(
             "{} of {files} audited · {}",
-            sum.with,
+            grouped(sum.with),
             ago(state.now.saturating_sub(at))
         )),
         None if listing.is_early => shown(format!("{files} · reading their results")),
@@ -120,6 +134,10 @@ pub struct Sum {
     unread: usize,
     /// With code that is not what was audited.
     pub edited: usize,
+    /// How many files there are with code to test.
+    listed: usize,
+    /// How many cells nine of ten names take at most.
+    longest: u16,
 }
 
 impl Sum {
@@ -130,8 +148,15 @@ impl Sum {
             without: 0,
             unread: 0,
             edited: 0,
+            listed: 0,
+            longest: 0,
         };
+        let mut lengths = Vec::new();
         for row in state.listing.iter().flat_map(|listing| &listing.rows) {
+            if !row.is_bare {
+                // Close enough, and quicker than counting cells.
+                lengths.push(row.name.as_str().len());
+            }
             sum.edited += usize::from(row.known.as_ref().is_some_and(|known| known.is_edited));
             match row.whole() {
                 Some(known) => {
@@ -144,6 +169,12 @@ impl Sum {
                 }
                 None => sum.without += 1,
             }
+        }
+        sum.listed = lengths.len();
+        if !lengths.is_empty() {
+            let at = (lengths.len() - 1) * 9 / 10;
+            let (_, longest, _) = lengths.select_nth_unstable(at);
+            sum.longest = u16::try_from(*longest).unwrap_or(u16::MAX);
         }
         sum
     }
@@ -192,7 +223,10 @@ fn below(state: &State, is_big: bool) -> Below {
     let bare = match state.bare() {
         0 => None,
         1 => Some("1 more file has no code to test".into()),
-        count => Some(shown(format!("{count} more files have no code to test"))),
+        count => Some(shown(format!(
+            "{} more files have no code to test",
+            grouped(count)
+        ))),
     };
     let listing = state.listing.as_ref();
     let problem = listing.and_then(|l| l.problems.first());
@@ -203,8 +237,11 @@ fn below(state: &State, is_big: bool) -> Below {
                 _ if l.notes.is_empty() => return None,
                 0 => "Some of this folder is left out".into(),
                 1 => "1 file is left out".into(),
-                count if is_big => shown(format!("{count} files are left out, such as tests")),
-                count => shown(format!("{count} files are left out")),
+                count if is_big => shown(format!(
+                    "{} files are left out, such as tests",
+                    grouped(count)
+                )),
+                count => shown(format!("{} files are left out", grouped(count))),
             };
             Some((text, QUIET))
         }),
@@ -217,7 +254,7 @@ impl Below {
         let lines = u16::from(self.bare.is_some()) + u16::from(self.note.is_some());
         match (lines, is_big) {
             (0, _) => 0,
-            (_, true) => 2 * lines,
+            (_, true) => 2 * lines - 1,
             (_, false) => 1,
         }
     }
@@ -240,64 +277,121 @@ impl Below {
     }
 }
 
-/// Where the columns of the table are.
+/// Where the columns of the table are: the cell after each, or the first one of `sign` and `bar`.
 struct Columns {
     name: u16,
     sign: u16,
     score: u16,
     /// Where the bar starts and how wide it is, when there is room for it.
     bar: Option<(u16, u16)>,
+    /// These three only show where the names keep enough room.
+    mistakes: Option<u16>,
+    caught: Option<u16>,
     missed: u16,
     not_run: u16,
+    audited: Option<u16>,
 }
 
 impl Columns {
-    fn of(width: u16) -> Columns {
-        let is_wide = width >= 94;
-        let not_run = width - if is_wide { 7 } else { 3 };
-        let missed = not_run - if is_wide { 18 } else { 10 };
-        let bar = (width >= 70).then(|| {
-            let wide = (width / 8).clamp(8, 20);
-            (missed - wide - if is_wide { 10 } else { 9 }, wide)
-        });
-        let score = bar.map_or(missed - 9, |(x, _)| x - 2);
-        let sign = score - if is_wide { 8 } else { 5 };
+    /// `longest` is how many cells most names take.
+    fn of(width: u16, longest: u16) -> Columns {
+        if width < 94 {
+            let not_run = width - 3;
+            let missed = not_run - 10;
+            let bar = (width >= 70).then(|| {
+                let wide = (width / 8).clamp(8, 20);
+                (missed - wide - 9, wide)
+            });
+            let score = bar.map_or(missed - 9, |(x, _)| x - 2);
+            return Columns {
+                name: score - 7,
+                sign: score - 5,
+                score,
+                bar,
+                mistakes: None,
+                caught: None,
+                missed,
+                not_run,
+                audited: None,
+            };
+        }
+        const BAR: u16 = 14;
+        // Without the fact that can stand behind a name, as few have one.
+        let name = 3 + longest.clamp(28, 60) + 2;
+        let score = 10;
+        let mut left = (width - 3).saturating_sub(name + score + 2 + BAR + 10 + 10);
+        let mut room_for = |wide: u16| {
+            let fits = left >= wide;
+            left -= if fits { wide } else { 0 };
+            fits
+        };
+        let (has_audited, has_mistakes, has_caught) = (room_for(11), room_for(11), room_for(9));
+        let extra = [has_audited, has_mistakes, has_caught];
+        let columns = 2 + extra.into_iter().filter(|has| *has).count() as u16;
+        // What is left goes to the numbers first, then to the bar and the names.
+        let air = (left / (2 * columns)).min(5);
+        left -= air * columns;
+        let bar = BAR + (left / 2).min(46);
+        let mut at = width - 3;
+        let mut column = |has: bool, wide: u16| {
+            let end = at;
+            at -= if has { wide + air } else { 0 };
+            has.then_some(end)
+        };
+        let audited = column(has_audited, 11);
+        let not_run = column(true, 10).unwrap_or(width);
+        let missed = column(true, 10).unwrap_or(width);
+        let caught = column(has_caught, 9);
+        let mistakes = column(has_mistakes, 11);
+        let from = at - bar;
         Columns {
-            name: sign - 2,
-            sign,
-            score,
-            bar,
+            name: from - 2 - score,
+            sign: from - score,
+            score: from - 2,
+            bar: Some((from, bar)),
+            mistakes,
+            caught,
             missed,
             not_run,
+            audited,
         }
     }
 }
 
+/// How the list is drawn.
+#[derive(Clone, Copy)]
+struct Form {
+    /// The cells that most names take.
+    longest: u16,
+    /// A row between the title and the files.
+    has_air: bool,
+    /// Rows from one file to the next.
+    step: usize,
+}
+
 /// Draws as many files as fit and says where the list ends.
-fn table(state: &State, c: &mut Canvas, area: Rect, is_big: bool) -> u16 {
-    let at = Columns::of(area.width);
+fn table(state: &State, c: &mut Canvas, area: Rect, form: Form) -> u16 {
+    let at = Columns::of(area.width, form.longest);
     let rows = state.rows();
-    let first = area.y + 1 + u16::from(is_big);
-    let room = usize::from(area.bottom().saturating_sub(first));
-    // A row of air after each file, when all of them then still show.
-    let step = if is_big && rows.len() * 2 <= room + 1 {
-        2
-    } else {
-        1
-    };
+    let first = area.y + 1 + u16::from(form.has_air);
+    let step = form.step;
+    let room = usize::from(area.bottom().saturating_sub(first)).div_ceil(step);
+    state.files.page.set(room);
     let selected = state.files.row.min(rows.len().saturating_sub(1));
-    let from = scroll(selected, rows.len(), room / step);
-    title(state, c, area.y, &at, (from, room / step, rows.len()));
+    let from = first_shown(state.files.from.get(), selected, rows.len(), room);
+    state.files.from.set(from);
+    title(state, c, area.y, &at, (from, room, rows.len()));
     if rows.is_empty() {
-        let text = match state.files.search.is_empty() {
-            true => "No file here has code to test.",
-            false => "No file has this in its name. Press esc to see all.",
+        let text = match (state.files.search.is_empty(), state.files.only) {
+            (false, _) => "No file has this in its name. Press esc to see all.",
+            (true, Only::All) => "No file here has code to test.",
+            (true, _) => "There are no such files here. Press esc to see all.",
         };
         c.put(3, first, area.width - 3, text, QUIET);
         return first + 1;
     }
     let mut y = first;
-    for (index, row) in rows.iter().enumerate().skip(from).take(room / step) {
+    for (index, row) in rows.iter().enumerate().skip(from).take(room) {
         y = first + ((index - from) * step) as u16;
         let is_selected = index == selected;
         if is_selected {
@@ -308,6 +402,16 @@ fn table(state: &State, c: &mut Canvas, area: Rect, is_big: bool) -> u16 {
     y + 1
 }
 
+/// The first file that shows. It stays where it was for as long as the selected one is in view, so
+/// the list only moves when it has to.
+fn first_shown(before: usize, selected: usize, rows: usize, room: usize) -> usize {
+    let least = (selected + 1).saturating_sub(room);
+    before
+        .clamp(least.min(selected), selected)
+        .min(rows.saturating_sub(room))
+}
+
+/// What the list has, and which part of it shows.
 fn title(
     state: &State,
     c: &mut Canvas,
@@ -316,21 +420,50 @@ fn title(
     (from, room, count): (usize, usize, usize),
 ) {
     let files = &state.files;
-    if files.is_searching || !files.search.is_empty() {
-        let x = c.put(3, y, at.name, "/ ", KEY);
-        c.parts(x, y, at.name, &files.search.parts(files.is_searching));
+    let end = at.score - 7;
+    let is_search = files.is_searching || !files.search.is_empty();
+    let (long, short) = match files.only {
+        Only::All => ("WEAKEST FILES FIRST", "WEAKEST"),
+        Only::Weak => ("FILES WITH MISSED MISTAKES", "MISSED"),
+        Only::Edited => ("FILES CHANGED SINCE THEIR AUDIT", "CHANGED"),
+        Only::NoAudit => ("FILES WITHOUT AN AUDIT", "NO AUDIT"),
+    };
+    let part = match count > room {
+        true => format!(
+            "{} to {} of {}",
+            grouped(from + 1),
+            grouped(from + room),
+            grouped(count)
+        ),
+        false if is_search || files.only != Only::All => many(count, "file"),
+        false => String::new(),
+    };
+    let wide = part.len() as u16;
+    let x = if is_search {
+        let x = c.put(3, y, end, "/ ", KEY);
+        c.parts(x, y, end, &files.search.parts(files.is_searching)) + 3
+    } else if part.is_empty() || 3 + long.len() as u16 + 3 + wide <= end {
+        c.put(3, y, end, long, TITLE) + 3
+    } else if 3 + short.len() as u16 + 1 + wide <= end {
+        c.put(3, y, end, short, TITLE) + 1
     } else {
-        let x = c.put(3, y, at.name, "WEAKEST FILES FIRST", TITLE) + 3;
-        if count > room {
-            let part = format!("{} to {} of {count}", from + 1, from + room);
-            if x + (part.len() as u16) < at.name {
-                c.put(x, y, at.name, shown(part), QUIET);
-            }
-        }
+        // Where you are is worth more than what you look at.
+        3
+    };
+    if x + wide <= end || x == 3 {
+        c.put(x, y, end, shown(part), QUIET);
     }
-    c.right(at.name, y, at.score, "SCORE", QUIET);
-    c.right(at.score, y, at.missed, "MISSED", QUIET);
-    c.right(at.missed, y, at.not_run, "NOT RUN", QUIET);
+    c.right(end, y, at.score, "SCORE", QUIET);
+    let mut column = |end: Option<u16>, name: &'static str| {
+        if let Some(end) = end {
+            c.right(end.saturating_sub(9), y, end, name, QUIET);
+        }
+    };
+    column(at.mistakes, "MISTAKES");
+    column(at.caught, "CAUGHT");
+    column(Some(at.missed), "MISSED");
+    column(Some(at.not_run), "NOT RUN");
+    column(at.audited, "AUDITED");
 }
 
 fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selected: bool) {
@@ -351,6 +484,10 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
     };
     let x = c.path_with(3, y, room, &row.name, (quiet(is_selected), BOLD));
     c.put(x + 2, y, at.name, fact, LOOK);
+    if let (Some(end), Some(known)) = (at.audited, &row.known) {
+        let ago = shown(ago(state.now.saturating_sub(known.saved_at)));
+        c.right(at.not_run, y, end, ago, quiet(is_selected));
+    }
     let Some(known) = row.whole() else {
         let what = match row {
             Row { off: Some(_), .. } => "cannot be audited",
@@ -362,7 +499,11 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
             _ if state.listing.as_ref().is_some_and(|l| l.is_early) => "",
             _ => "no audit yet",
         };
-        return c.right(at.sign, y, at.missed, what, quiet(is_selected));
+        let ink = quiet(is_selected);
+        return match (at.bar, at.audited) {
+            (Some((x, _)), Some(_)) => _ = c.put(x, y, at.missed, what, ink),
+            _ => c.right(at.sign, y, at.missed, what, ink),
+        };
     };
     let number = |c: &mut Canvas, end: u16, number: usize, role: Role| match number {
         0 => c.right(0, y, end, "-", quiet(is_selected)),
@@ -377,7 +518,16 @@ fn file(state: &State, c: &mut Canvas, row: &Row, y: u16, at: &Columns, is_selec
                 c.bar(x, y, width, score.into(), 100, ink);
             }
         }
-        None => c.right(at.sign, y, at.missed - 8, "no result", quiet(is_selected)),
+        None => match at.bar {
+            Some((x, _)) => _ = c.put(x, y, at.missed - 8, "no result", quiet(is_selected)),
+            None => c.right(at.sign, y, at.missed - 8, "no result", quiet(is_selected)),
+        },
+    }
+    if let Some(end) = at.mistakes {
+        number(c, end, known.count.scored(), Role::Text);
+    }
+    if let Some(end) = at.caught {
+        number(c, end, known.count.caught + known.count.timed_out, GOOD.0);
     }
     number(c, at.missed, known.count.survived, WRONG.0);
     number(c, at.not_run, known.count.not_reached, LOOK.0);

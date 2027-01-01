@@ -1,24 +1,21 @@
 
-                    乱 chaos  ›  shop                                                                                                                   1 of 1 file audited · 2h ago
+   乱 chaos  ›  shop                                                                                                                                                     1 of 1 file audited · 2h ago
 
 
-                    ▀█  █▀█ █▀█   Your tests notice 34 of 34, or of 36 with the possible ones
-                     █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-                    ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
+   ▀█  █▀█ █▀█   Your tests notice 34 of 34, or of 36 with the possible ones
+    █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
 
 
-                    ▌
-                    ▌  NEXT       src/Cart/Coupon.php is not finished: 2 possible weak spots open.
-                    ▌             Press enter to see which tests to repair. Until then nobody knows.
-                    ▌
+   ▌
+   ▌  NEXT       src/Cart/Coupon.php is not finished: 2 possible weak spots open.
+   ▌             Press enter to see which tests to repair. Until then nobody knows.
+   ▌
 
 
-                       WEAKEST FILES FIRST                                                                            SCORE                          MISSED           NOT RUN
+      WEAKEST FILES FIRST                                            SCORE                                                    MISTAKES        CAUGHT         MISSED        NOT RUN         AUDITED
 
-                    ▌  src/Cart/Coupon.php  2 possible                                                             ?    100  ━━━━━━━━━━━━━━━━━━━━         -                 -
-
-
-
+   ▌  src/Cart/Coupon.php  2 possible                             ?    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              34            34              -              -          2h ago
 
 
 
@@ -46,5 +43,8 @@
 
 
 
-                      enter see which tests to repair     a audit   / search   q quit                                                                                     ? all keys
+
+
+
+     enter see which tests to repair     a audit   / search   f filter   q quit                                                                                                            ? all keys
 

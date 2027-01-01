@@ -38,14 +38,12 @@ pub struct Canvas<'a> {
     page: Rect,
 }
 
-/// Wider than this a row of text and its number are too far apart.
-const WIDEST: u16 = 160;
 /// Empty cells at the left and the right.
 const MARGIN: u16 = 3;
 
 /// The page in a terminal of this size: not against its edges when there is room.
 pub fn page(all: Rect) -> Rect {
-    let width = (all.width.saturating_sub(2 * MARGIN)).clamp(1, WIDEST);
+    let width = all.width.saturating_sub(2 * MARGIN).max(1);
     let above = u16::from(all.height >= 20);
     let below = u16::from(is_high(all.height));
     Rect::new(

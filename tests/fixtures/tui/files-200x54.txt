@@ -1,0 +1,54 @@
+
+   乱 chaos  ›  shop                                                                                                                                                  11 of 15 files audited · 2h ago
+
+
+   ▀▀█ ▀▀█   Your tests notice 357 of 463 small mistakes in this project
+     █   █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     ▀   ▀   357 caught    79 missed by the tests    27 in code that no test runs    1 ignored
+
+
+   ▌
+   ▌  NEXT       src/Cart/Discount.php can do better: 34 of 43 mistakes are caught.
+   ▌             Press enter to see what its tests miss, and what to test.
+   ▌
+
+
+      WEAKEST FILES FIRST                                            SCORE                                                    MISTAKES        CAUGHT         MISSED        NOT RUN         AUDITED
+
+      src/Cart/Coupon.php                                         ×      0  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              14             -              -             14          2h ago
+
+      src/Invoice/Round.php                                       ×     44  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              38            17             17              4          2h ago
+
+   ▌  src/Cart/Discount.php                                       ▲     79  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              43            34              6              3          2h ago
+
+      src/Stock/Reserve.php                                       ▲     72  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              61            44             14              3          2h ago
+
+      web/table/sort.ts                                           ▲     78  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              57            45             12              -          1d ago
+
+      src/Invoice/Total.php  edited                               ●     80  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              52            42              9              1          1d ago
+
+      web/forms/address.ts                                        ●     81  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              44            36              6              2          1d ago
+
+      src/Tax/Rates.php                                           ●     85  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              27            23              4              -          3d ago
+
+      src/Cart/Basket.php                                         ●     89  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              73            65              8              -          3d ago
+
+      src/Stock/Level.php                                         ●     90  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              33            30              3              -          3d ago
+
+      web/forms/check.ts                                          ●    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              21            21              -              -          3d ago
+
+      src/Mail/Send.php                                                     older audit
+
+      src/index.php                                                         no audit yet
+
+      web/table/very/long/path/to/a/folder/that/goes…/columns.ts            no audit yet
+
+      tools/label.py                                                        cannot be audited
+
+
+
+
+
+
+     enter see what the tests miss     a audit   / search   f filter   q quit                                                                                                              ? all keys
+

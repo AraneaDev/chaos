@@ -30,7 +30,7 @@ type Hint = (&'static str, &'static str);
 type Hints = Vec<Hint>;
 
 /// More than these are in the help.
-const MOST_HINTS: usize = 4;
+const MOST_HINTS: usize = 5;
 
 pub fn draw(state: &State, frame: &mut Frame) {
     let buffer = frame.buffer_mut();

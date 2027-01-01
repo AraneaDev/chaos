@@ -1,0 +1,50 @@
+
+   乱 chaos  ›  shop                                                                                                                                               11 of 3,214 files audited · 2h ago
+
+   ▲ 77  Your tests notice 357 of 463 small mistakes in this project
+         357 caught    79 missed by the tests    27 in code that no test runs    1 ignored
+
+   ▌  NEXT       src/Cart/Coupon.php is the weakest file: none of its 14 mistakes is caught.
+   ▌             Press enter to see what its tests miss, and what to test.
+
+      WEAKEST FILES FIRST   1 to 36 of 3,214                         SCORE                                                    MISTAKES        CAUGHT         MISSED        NOT RUN         AUDITED
+   ▌  src/Cart/Coupon.php                                         ×      0  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              14             -              -             14          2h ago
+      src/Invoice/Round.php                                       ×     44  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              38            17             17              4          2h ago
+      src/Cart/Discount.php                                       ▲     79  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              43            34              6              3          2h ago
+      src/Stock/Reserve.php                                       ▲     72  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              61            44             14              3          2h ago
+      web/table/sort.ts                                           ▲     78  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              57            45             12              -          1d ago
+      src/Invoice/Total.php  edited                               ●     80  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              52            42              9              1          1d ago
+      web/forms/address.ts                                        ●     81  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              44            36              6              2          1d ago
+      src/Tax/Rates.php                                           ●     85  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              27            23              4              -          3d ago
+      src/Cart/Basket.php                                         ●     89  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              73            65              8              -          3d ago
+      src/Stock/Level.php                                         ●     90  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              33            30              3              -          3d ago
+      web/forms/check.ts                                          ●    100  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━              21            21              -              -          3d ago
+      src/Mail/Send.php                                                     older audit
+      src/index.php                                                         no audit yet
+      web/table/very/long/path/to/a/folder/that/goes…/columns.ts            no audit yet
+      tools/label.py                                                        cannot be audited
+      src/part15/file0015.ts                                                no audit yet
+      src/part16/file0016.ts                                                no audit yet
+      src/part17/file0017.ts                                                no audit yet
+      src/part18/file0018.ts                                                no audit yet
+      src/part19/file0019.ts                                                no audit yet
+      src/part20/file0020.ts                                                no audit yet
+      src/part21/file0021.ts                                                no audit yet
+      src/part22/file0022.ts                                                no audit yet
+      src/part23/file0023.ts                                                no audit yet
+      src/part24/file0024.ts                                                no audit yet
+      src/part25/file0025.ts                                                no audit yet
+      src/part26/file0026.ts                                                no audit yet
+      src/part27/file0027.ts                                                no audit yet
+      src/part28/file0028.ts                                                no audit yet
+      src/part29/file0029.ts                                                no audit yet
+      src/part30/file0030.ts                                                no audit yet
+      src/part31/file0031.ts                                                no audit yet
+      src/part32/file0032.ts                                                no audit yet
+      src/part33/file0033.ts                                                no audit yet
+      src/part34/file0034.ts                                                no audit yet
+      src/part35/file0035.ts                                                no audit yet
+
+
+     enter see what the tests miss     a audit   / search   f filter   q quit                                                                                                              ? all keys
+

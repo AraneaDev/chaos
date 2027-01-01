@@ -1,0 +1,60 @@
+
+   乱 chaos  ›  shop
+
+      Looking for source files.
+
+
+
+
+
+
+
+
+
+
+                                                                          ▌
+                                                                          ▌  KEYS                                                          the same on every screen
+                                                                          ▌
+                                                                          ▌  MOVE                                       WORDS
+                                                                          ▌  ↑ ↓  j k   one row                         mistake    a small change in a copy
+                                                                          ▌  pgup pgdn  one page                        caught     a test failed because of it
+                                                                          ▌  home end   first and last                  missed     tests ran it and still passed
+                                                                          ▌  ← →        each mistake of a row           not run    no test gets to that code
+                                                                          ▌  tab        next part, or next folder       possible   a broken test may see it
+                                                                          ▌  enter      open, or change
+                                                                          ▌  esc        back, or close                  TEST
+                                                                          ▌  /          search by folder or name        a          audit this file
+                                                                          ▌  f          only weak, or without audit     A          audit all files in the list
+                                                                          ▌                                             o          audit with options
+                                                                          ▌  APP                                        v          try what was missed again
+                                                                          ▌  s          settings                        x          stop what runs
+                                                                          ▌  m          connect to Claude and others
+                                                                          ▌  p          progress of the audit           IGNORE
+                                                                          ▌  r          read the results again          i          ignore, with a reason
+                                                                          ▌  n          which files are left out        u          bring it back
+                                                                          ▌  t          dark or light                   space      choose more than one
+                                                                          ▌  ?          this help
+                                                                          ▌  q          quit                            SETTINGS
+                                                                          ▌  ctrl+c     quit at once                    d          back to the default
+                                                                          ▌  ctrl+z     back to the shell for now       w          write the file
+                                                                          ▌                                             z          undo what is not written
+                                                                          ▌
+                                                                          ▌  With an audit running, q asks first. ctrl+c stops it, cleans up and quits.
+                                                                          ▌
+                                                                          ▌
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     esc close     ↑↓ move
+

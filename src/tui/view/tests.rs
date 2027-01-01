@@ -9,7 +9,7 @@ use super::super::samples::{
     with_settings,
 };
 use super::super::state::Event;
-use super::super::text::shown;
+use super::super::text::{many, shown};
 use super::*;
 use crate::mutant::{Mutant, Mutator};
 use crate::setup::Outcome;
@@ -53,7 +53,7 @@ fn same_as_saved(name: &str, state: &State, size: (u16, u16)) {
     assert!(text == saved, "{file} is now:\n{text}");
 }
 
-const SIZES: [(u16, u16); 3] = [(120, 36), (80, 24), (200, 50)];
+const SIZES: [(u16, u16); 5] = [(120, 36), (80, 24), (200, 50), (200, 54), (240, 60)];
 
 #[test]
 fn the_help_shows_every_key() {
@@ -91,6 +91,90 @@ fn the_files_are_listed_weakest_first() {
     for size in SIZES {
         same_as_saved("files", &state, size);
     }
+}
+
+/// The list of a large project, with the sample files first and then files without an audit.
+fn with_many(count: usize) -> State {
+    let mut state = with_files();
+    let mut listing = listing();
+    for at in listing.rows.len()..count {
+        let name = format!("src/part{:02}/file{at:04}.ts", at % 40);
+        listing.rows.push(super::super::samples::row(&name, None));
+    }
+    state.update(Event::Listed(listing));
+    state
+}
+
+#[test]
+fn a_long_list_has_the_rows_and_says_where_it_is() {
+    let mut state = with_many(3214);
+    for size in SIZES {
+        same_as_saved("files-many", &state, size);
+    }
+    for size in SIZES {
+        press(&mut state, KeyCode::Home);
+        let mut before = 0;
+        for (key, last) in [
+            (KeyCode::Home, None),
+            (KeyCode::PageDown, None),
+            (KeyCode::End, Some(3214)),
+            (KeyCode::PageUp, None),
+        ] {
+            press(&mut state, key);
+            let text = rows(&drawn(&state, size));
+            let ends = [".ts ", ".php ", ".py "];
+            let files = (text.iter()).filter(|row| ends.iter().any(|end| row.contains(end)));
+            let is_title = |row: &&String| row.contains(" to ") && row.contains(" of 3,214 ");
+            let title = text.iter().find(is_title).unwrap();
+            let words: Vec<&str> = title.split_whitespace().collect();
+            let at = words.iter().position(|word| *word == "to").unwrap();
+            let number = |word: &str| word.replace(',', "").parse::<usize>().unwrap();
+            let (from, to) = (number(words[at - 1]), number(words[at + 1]));
+            let selected = state.files.row + 1;
+            assert!((from..=to).contains(&selected), "{selected} in {title}");
+            assert_eq!(to - from + 1, state.files.page.get(), "{title}");
+            assert!(files.count() >= to - from, "{title}");
+            assert!(last.is_none_or(|last| to == last), "{title}");
+            // Nearly all rows are for files.
+            assert!(to - from + 1 + 15 >= usize::from(size.1), "{title}");
+            assert!(key != KeyCode::PageDown || selected > before + 1);
+            before = selected;
+        }
+    }
+    // A page goes on where the last one ended, and a step moves only the cursor.
+    let part = |state: &State| {
+        let text = rows(&drawn(state, SIZES[3]));
+        let title = { text.into_iter() }.find(|row| row.contains("WEAKEST"));
+        let title = title.unwrap();
+        let end = title.find(" of ").unwrap();
+        title[..end].split_whitespace().skip(3).collect::<String>()
+    };
+    press(&mut state, KeyCode::Home);
+    let first = part(&state);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::Home);
+    assert_eq!(part(&state), first);
+    press(&mut state, KeyCode::Down);
+    assert_eq!((first.as_str(), part(&state)), ("1to40", first.clone()));
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::Down);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::PageUp);
+    assert_eq!(part(&state), first);
+    // While searching the list stays where it is, also when what is left would fit with air.
+    let title = |state: &State| {
+        let text = rows(&drawn(state, SIZES[3]));
+        text.iter().position(|row| row.contains("AUDITED")).unwrap()
+    };
+    let before = title(&state);
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "part07 99");
+    assert_eq!(title(&state), before);
+    let text = rows(&drawn(&state, SIZES[3]));
+    let count = many(state.rows().len(), "file");
+    assert!(text[before].contains(&count), "{count}: {}", text[before]);
 }
 
 /// Everything else in it is caught, and still no screen says that it is finished.
