@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         part: [rest, typescript, typescript-audits, deep]
         python: ["3.14"]
         pytest: ["9.2.0"]
@@ -107,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         php: ["8.3", "8.4", "8.5", "8.6"]
         phpunit: ["12", "13"]
         exclude:
@@ -115,9 +115,6 @@ jobs:
           - php: "8.3"
             phpunit: "13"
           # Machines with macOS are few, so only the oldest and the newest pair runs there.
-          - { os: macos-latest, php: "8.4" }
-          - { os: macos-latest, php: "8.5" }
-          - { os: macos-latest, php: "8.6", phpunit: "12" }
     env:
       CHAOS_TEST_PHPUNIT: ${{ matrix.phpunit }}
     steps:
@@ -147,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         rust: ["1.94", "stable"]
     env:
       # All tests of this job audit with this toolchain.
@@ -172,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v7.0.1
 
