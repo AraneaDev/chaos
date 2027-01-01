@@ -81,10 +81,15 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
+
+      # A mistake in the form of the code does not hide what the tests say.
+      - if: ${{ !cancelled() && matrix.part == 'rest' }}
+        run: |
           cargo test --no-fail-fast --lib --bins
           cargo test --doc
 
       - name: Run the tests of this part
+        if: ${{ !cancelled() }}
         env:
           PART: ${{ matrix.part }}
         run: |
