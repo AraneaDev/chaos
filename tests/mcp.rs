@@ -187,7 +187,10 @@ fn processes_in(base: &Path, except: u32) -> Vec<String> {
     for line in folders.lines() {
         if let Some(id) = line.strip_prefix('p') {
             pid = id.parse().unwrap();
-        } else if line.strip_prefix('n').is_some_and(|it| it.starts_with(base)) {
+        } else if line
+            .strip_prefix('n')
+            .is_some_and(|it| it.starts_with(base))
+        {
             inside.insert(pid);
         }
     }
