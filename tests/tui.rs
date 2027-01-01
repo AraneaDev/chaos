@@ -150,24 +150,103 @@ impl App {
     /// Waits for a text after the first `from` bytes, and says where the output ends then.
     #[track_caller]
     fn wait_for(&self, from: usize, text: &str) -> usize {
-        let until = Instant::now() + PATIENCE;
+        let end = self.comes(from, text, PATIENCE);
+        end.unwrap_or_else(|| panic!("no {text:?} in {:?}", self.output().get(from..)))
+    }
+
+    /// As `wait_for`, and nothing when it does not come in time.
+    fn comes(&self, from: usize, text: &str, time: Duration) -> Option<usize> {
+        let until = Instant::now() + time;
         loop {
             let output = self.output();
             if output.get(from..).is_some_and(|new| new.contains(text)) {
-                return output.len();
+                return Some(output.len());
             }
-            assert!(
-                Instant::now() < until,
-                "no {text:?} in {:?}",
-                output.get(from..)
-            );
+            if Instant::now() >= until {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Presses these keys until the text comes, as a person does. An open audit can be read again
+    /// at any moment, and then it takes no keys. So a second time has to do the same as one.
+    #[track_caller]
+    fn press_until(&mut self, keys: &str, from: usize, text: &str) -> usize {
+        for _ in 0..PATIENCE.as_secs() {
+            self.press(keys);
+            if let Some(end) = self.comes(from, text, Duration::from_secs(1)) {
+                return end;
+            }
+        }
+        panic!("no {text:?} in {:?}", self.output().get(from..));
     }
 
     fn press(&mut self, keys: &str) {
         let ours = self.keys.as_mut().unwrap();
         ours.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// The shell and what it has started: the ids, the group that has the terminal, and the state.
+    fn processes(&self) -> Vec<(i32, String)> {
+        let mut ps = Command::new("ps");
+        ps.args(["-A", "-o", "pid=,ppid=,pgid=,tpgid=,stat=,wchan=,command="]);
+        let text = String::from_utf8_lossy(&ps.output().unwrap().stdout).into_owned();
+        let mut found: Vec<(i32, String)> = Vec::new();
+        let shell = self.child.id() as i32;
+        // More than once, since a child can be listed before its parent.
+        for _ in 0..3 {
+            for line in text.lines() {
+                let mut ids = line.split_whitespace().map_while(|id| id.parse().ok());
+                let (Some(pid), Some(parent)) = (ids.next(), ids.next()) else {
+                    continue;
+                };
+                let is_known = |id| found.iter().any(|(known, _)| *known == id);
+                if !is_known(pid) && (pid == shell || is_known(parent)) {
+                    found.push((pid, line.trim().to_string()));
+                }
+            }
+        }
+        found
+    }
+
+    /// For when an app that went to sleep does not give its shell the turn. Tells whether the app
+    /// has stopped, and whether it or the shell goes on when it is woken.
+    fn why_the_shell_waits(&self) -> String {
+        let mut told = format!("no AWAY in {:?}", self.output());
+        let before = self.processes();
+        told += &format!("\npid ppid pgid tpgid stat wchan command: {before:#?}");
+        let shell = self.child.id() as i32;
+        let app = before.iter().map(|(pid, _)| *pid).find(|pid| *pid != shell);
+        if let (true, Some(app)) = (cfg!(target_os = "macos"), app) {
+            let sample = Command::new("sample")
+                .args([&app.to_string(), "1", "-mayDie"])
+                .output();
+            let sample = sample.map(|it| String::from_utf8_lossy(&it.stdout).into_owned());
+            let start = |text: String| text.chars().take(12_000).collect::<String>();
+            told += &format!(
+                "\nthe stacks of the app: {}",
+                sample.map_or_else(|error| error.to_string(), start)
+            );
+        }
+        for (what, pid, signal) in [
+            ("SIGCHLD to the shell", Some(shell), libc::SIGCHLD),
+            ("SIGCONT to the shell", Some(shell), libc::SIGCONT),
+            ("SIGCONT to the app", app, libc::SIGCONT),
+        ] {
+            let Some(pid) = pid else { continue };
+            let seen = self.output().len();
+            // SAFETY: a plain system call. The shell has not been waited for, and it has the app.
+            let sent = unsafe { libc::kill(pid, signal) };
+            std::thread::sleep(Duration::from_secs(2));
+            let output = self.output();
+            let after = self.processes();
+            told += &format!(
+                "\nafter {what} ({sent}): {:?}, {after:#?}",
+                output.get(seen..)
+            );
+        }
+        told
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -286,7 +365,17 @@ fn the_shell_has_the_terminal_while_the_app_sleeps() {
     let mut app = App::start_by(&project, &[], Some(script));
     app.wait_for(0, "quit");
     app.press("\x1a");
-    app.wait_for(0, "AWAY");
+    if app.comes(0, "AWAY", PATIENCE).is_none() {
+        let why = app.why_the_shell_waits();
+        // Without Chaos, to see whether it is the shell and this terminal.
+        let script = "sh -c 'kill -TSTP 0'; echo AWAY";
+        let other = App::start_by(&project, &[], Some(script));
+        let comes = other.comes(0, "AWAY", Duration::from_secs(5)).is_some();
+        panic!(
+            "{why}\na shell that stops gives AWAY: {comes}, {:#?}",
+            other.processes()
+        );
+    }
     app.is_given_back();
     app.wait_for(0, "AGAIN");
     let seen = app.output().find("AGAIN").unwrap();
@@ -361,9 +450,7 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     // The question is open when the other one is written.
     let seen = app.output().len();
     // The cursor went on, and the same change is the first again.
-    app.press("\x1b[H");
-    app.press("i");
-    app.wait_for(seen, ".chaos/ignored.json");
+    app.press_until("\x1b[Hi", seen, ".chaos/ignored.json");
     std::fs::write(&file, mine.replace("Mine.", "Theirs.")).unwrap();
     app.press("Mine.\r");
     app.wait_for(seen, "Theirs.");
@@ -376,9 +463,7 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     // And what is written elsewhere shows without a key. Below the ignored one is a note.
     let seen = app.wait_for(seen, "READING THE AUDIT");
     let seen = app.wait_for(seen, "WHAT THE TESTS MISS");
-    app.press("\x1b[F");
-    app.press("\x1b[A");
-    app.wait_for(seen, "Mine.");
+    app.press_until("\x1b[F\x1b[A", seen, "Mine.");
     let seen = app.output().len();
     std::fs::write(&file, mine.replace("Mine.", "Somebody else.")).unwrap();
     app.wait_for(seen, "Somebody else.");
@@ -440,10 +525,7 @@ fn a_change_is_ignored_and_comes_back() {
     assert!(text.contains("Nobody orders for exactly 100."), "{text}");
     app.wait_for(seen, "IGNORED");
     // Below the ignored one is a note about the changes that were left out.
-    app.press("\x1b[F");
-    app.press("\x1b[A");
-    app.press("u");
-    app.wait_for(seen, "BRING BACK");
+    app.press_until("\x1b[F\x1b[Au", seen, "BRING BACK");
     app.press("y");
     app.wait_for(seen, "Brought back 1 mistake");
     let text = std::fs::read_to_string(&file).unwrap_or_default();
