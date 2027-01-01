@@ -2,6 +2,7 @@
 
 use crate::php::session::{End, Job, JobEnd, TestResult};
 use crate::schedule::reason;
+use crate::schedule::repeats::way_in;
 use crate::schedule::trial::speed;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -514,6 +515,12 @@ impl Known {
         by_tests.chain(loading).copied().collect()
     }
 
+    /// Whether a run has reached this mutant outside of a test.
+    pub fn is_loading(&self, mutant: u32) -> bool {
+        let mut runs = self.runs.iter();
+        runs.any(|run| run.end.loading.contains(&mutant))
+    }
+
     /// All tests that can notice a mutant, in the order in which to run them: all of a run in which
     /// it was reached outside of a test, and the others that reached it, the quickest file first.
     pub fn for_mutant(&self, mutant: u32) -> Vec<Tests> {
@@ -718,21 +725,27 @@ pub struct Defect {
     pub place: Option<String>,
     /// There was no end to it.
     pub is_hang: bool,
+    /// What PHPUnit says about it, when it does.
+    pub message: String,
 }
 
 impl Defect {
     fn of(end: &JobEnd) -> Option<Defect> {
-        let at = |place: Option<&String>, is_hang| {
-            let place = place.cloned();
-            Some(Defect { place, is_hang })
+        let saying = |place: Option<&String>, is_hang, message: &str| {
+            Some(Defect {
+                place: place.cloned(),
+                is_hang,
+                message: message.to_string(),
+            })
         };
+        let at = |place, is_hang| saying(place, is_hang, "");
         let failed = end.tests.iter().filter(|test| !test.passed);
         // One that is blocked has not failed itself.
         if let Some(test) = failed.min_by_key(|test| test.blocked) {
-            return at(Some(&test.id), false);
+            return saying(Some(&test.id), false, &test.message);
         }
         if let Some(problem) = end.problems.first() {
-            return at(Some(&problem.place), false);
+            return saying(Some(&problem.place), false, &problem.message);
         }
         let running = end.unfinished.as_ref().and_then(|test| test.id.as_ref());
         match &end.end {
@@ -748,6 +761,11 @@ impl Defect {
     fn is_of(&self, method: &str) -> bool {
         let rest = self.place.as_ref().and_then(|id| id.strip_prefix(method));
         rest.is_some_and(|rest| rest.starts_with('#'))
+    }
+
+    /// The way in which it failed, which is mostly the line of the test.
+    pub fn way(&self) -> String {
+        way_in(&self.message)
     }
 
     /// What the report calls it.

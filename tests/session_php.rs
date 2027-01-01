@@ -295,6 +295,21 @@ async fn a_run_tells_what_each_test_reached() {
 }
 
 #[tokio::test]
+async fn each_test_can_have_a_mutant_of_its_own() {
+    let world = World::new(USUAL).await;
+    let each = [
+        ("ATest::testTotal".to_string(), world.net()),
+        ("ATest::testNetTwice".to_string(), world.net()),
+    ];
+    let job = Job {
+        each: each.into(),
+        ..Job::default()
+    };
+    let end = world.run(&job).await;
+    assert_eq!(failed(&end), ["ATest::testNetTwice"]);
+}
+
+#[tokio::test]
 async fn a_mutant_is_on_and_only_that_one() {
     let world = World::new(USUAL).await;
     let end = world.run(&with(world.total())).await;

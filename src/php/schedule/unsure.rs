@@ -10,6 +10,7 @@ use super::{Round, Task, Without};
 use crate::listen::Listen;
 use crate::mutant::Outcome;
 use crate::schedule::bounds::Halt;
+use crate::schedule::repeats::Repeats;
 use crate::schedule::{Failure, reason};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -17,8 +18,8 @@ use std::sync::Mutex;
 /// What was seen of tests that may fail by themselves.
 #[derive(Default)]
 pub struct Unsure {
-    /// The tests that noticed each mutant.
-    caught: Mutex<BTreeMap<u32, Tests>>,
+    /// The tests that noticed each mutant, and the way in which they failed.
+    caught: Mutex<BTreeMap<u32, (Tests, String)>>,
     /// Tests that failed with a mutant, when nothing tells whether that is its work.
     failed: Mutex<BTreeMap<u32, BTreeSet<String>>>,
     /// Tests that do less with a mutant beside them than they should.
@@ -30,8 +31,8 @@ pub struct Unsure {
 }
 
 impl Unsure {
-    pub fn is_caught(&self, id: u32, by: &Tests) {
-        self.caught.lock().unwrap().insert(id, by.clone());
+    pub fn is_caught(&self, id: u32, by: &Tests, way: String) {
+        self.caught.lock().unwrap().insert(id, (by.clone(), way));
     }
 
     pub fn has_failed(&self, id: u32, tests: BTreeSet<String>) {
@@ -71,6 +72,8 @@ pub struct Found {
     pub tests: BTreeSet<String>,
     /// The mutants to test with the other tests only.
     pub again: BTreeSet<u32>,
+    /// There was no time to repeat what every test has noticed.
+    pub is_late: bool,
 }
 
 impl<'a, P: Listen> Round<'a, P> {
@@ -81,18 +84,23 @@ impl<'a, P: Listen> Round<'a, P> {
         lane: &mut Lane<'a>,
         doubts: &mut Doubts,
         found: &mut Found,
+        repeats: &mut Repeats<Tests>,
     ) -> Result<(), Failure> {
         let failed = self.unsure.failed.lock().unwrap().clone();
         let without = self.unsure.failed_since.lock().unwrap().clone();
         let proven: BTreeSet<String> = (doubts.unsteady.keys().cloned()).chain(without).collect();
         found.tests.extend(proven.iter().cloned());
         found.tests.extend(failed.into_values().flatten());
-        let caught = self.unsure.caught.lock().unwrap().clone();
-        for (id, by) in caught {
-            let outcome = self.tally.lock().unwrap().get(id).cloned();
-            if !matches!(outcome, Some(Outcome::Killed { .. } | Outcome::TimedOut)) {
-                continue;
-            }
+        let mut caught = self.unsure.caught.lock().unwrap().clone();
+        caught.retain(|&id, _| {
+            let tally = self.tally.lock().unwrap();
+            let outcome = tally.get(id);
+            matches!(outcome, Some(Outcome::Killed { .. } | Outcome::TimedOut))
+        });
+        let (in_time, passed) = self.repeat(lane, &caught, repeats).await?;
+        found.is_late |= !in_time;
+        found.tests.extend(passed);
+        for (id, (by, _)) in caught {
             let names = self.known.names_of(&by);
             let in_doubt: BTreeSet<String> = names.intersection(&found.tests).cloned().collect();
             if in_doubt.is_empty() || self.is_noticed_twice(lane, id, &by).await? {

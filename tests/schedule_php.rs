@@ -2587,6 +2587,40 @@ async fn a_test_that_fails_now_and_then_hides_no_weak_spot_and_catches_nothing()
     }
 }
 
+/// Fails in one run only. When that is one with a change that no test checks, the change is still no
+/// more than a possible weak spot, and what the same test does check stays caught.
+#[tokio::test]
+async fn a_test_that_fails_very_rarely_hides_no_weak_spot() {
+    let mut doubted = 0;
+    for run in 2..9 {
+        let body = format!(
+            "
+    public function testRare(): void {{
+        Price::net(3);
+        Price::unused(4);
+        self::assertSame(3, Price::total(1, 2));
+        file_put_contents('OUTSIDE/runs', '.', FILE_APPEND);
+        clearstatcache();
+        self::assertNotSame({run}, filesize('OUTSIDE/runs'), 'by chance');
+    }}"
+        );
+        let mut world = World::with(&body, &[]).await;
+        let results = world.audit().await;
+        let of = |line| -> String {
+            let on = world.mutants.iter().filter(|m| m.line == line);
+            on.filter_map(|m| results.outcomes.get(&m.id).map(letter))
+                .collect()
+        };
+        let weak = of(NET) + &of(UNUSED);
+        assert!(!weak.contains('K'), "{run}: {weak}");
+        if results.unreliable_tests.is_empty() {
+            assert!(of(TOTAL).chars().all(|c| c == 'K'), "{run}: {}", of(TOTAL));
+        }
+        doubted += usize::from(weak.contains('P'));
+    }
+    assert!(doubted > 0, "no run with a change was the one that failed");
+}
+
 /// Twice in a row on the copy and never on the original, which is no more than chance.
 #[tokio::test]
 async fn a_test_that_fails_twice_by_chance_does_not_stop_the_audit() {

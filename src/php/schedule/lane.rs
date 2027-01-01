@@ -11,6 +11,7 @@ use crate::schedule::Failure;
 use crate::schedule::bounds::Halt;
 use crate::schedule::signals::{Judge, Verdict};
 use crate::schedule::trial::limit;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -155,6 +156,19 @@ impl<'a> Lane<'a> {
         }
     }
 
+    /// Runs tests that are chosen by name, each with a mutant of its own. They all run, also when one
+    /// fails.
+    pub async fn run_each(
+        &mut self,
+        tests: &Tests,
+        each: &BTreeMap<String, u32>,
+    ) -> Result<JobEnd, Halt> {
+        let limit = (self.millis(tests)).map_or_else(|| self.half_of_the_time(), limit);
+        let mut job = tests.job(None);
+        job.each.clone_from(each);
+        self.run_once(&job, Source::Changed(None), limit).await
+    }
+
     /// Runs all tests of these files without a mutant, for at most `limit`. When a signal stops it,
     /// it runs again, and the answer has that signal.
     pub async fn run_all(
@@ -217,7 +231,7 @@ impl<'a> Lane<'a> {
         if let Some(halt) = run.halt {
             return Err(halt);
         }
-        if job.mutant.is_none() {
+        if job.has_no_mutant() {
             self.work.bounds.watch.note_peak(run.used);
         }
         Ok(run.result)

@@ -117,7 +117,9 @@ impl<'a, P: Listen> Round<'a, P> {
                 Err(Halt::Memory) => left.has_no_memory = true,
                 Ok(Some(Tested::Outcome(outcome))) => self.set(id, outcome),
                 Ok(Some(Tested::Unsure(reason))) => self.set(id, Outcome::NotMeasured { reason }),
-                Ok(Some(Tested::Killed { outcome: now, by })) => {
+                Ok(Some(Tested::Killed {
+                    outcome: now, by, ..
+                })) => {
                     self.set(id, now);
                     self.keep_time_for(lane, &by);
                     self.kills.lock().unwrap().push((by, task));

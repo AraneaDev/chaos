@@ -33,6 +33,7 @@
 //!   mutant has still survived, and the report is partial.
 //! - One mutant is tested at a time. A test can get its answer from what another one has started,
 //!   such as a server, and with another mutant beside it that would hide what its own does.
+//! - Each test that killed has to do so again with one or more of its mutants, see `repeat`.
 //! - At the end the tests that killed run once more without a mutant. What went wrong since is the
 //!   work of something outside of the project, and those mutants are tested again.
 
@@ -42,6 +43,7 @@ mod doubts;
 mod first_run;
 mod known;
 mod lane;
+mod repeat;
 mod steady;
 mod unsure;
 mod whole;
@@ -59,6 +61,7 @@ use crate::project::Project;
 use crate::sandbox::Sandbox;
 use crate::schedule::bounds::{Bounds, Halt};
 use crate::schedule::queue::Task;
+use crate::schedule::repeats::Repeats;
 use crate::schedule::{
     Failure, Results, Tally, reason, said_by_failing, stopped_later_note, why_one_worker,
 };
@@ -232,6 +235,7 @@ async fn audit<'a, P: Listen>(
     let known = Known::new(&seen.runs, &seen.unusable());
     let tests_used = known.count();
     let round = Round::new(work, known, tally);
+    let mut repeats = Repeats::default();
     let reached = round.known.reached();
     let not_reached = written.difference(&reached).copied();
     let not_reached = not_reached.filter(|&id| seen.unreached(id) == Outcome::NotReached);
@@ -287,21 +291,28 @@ async fn audit<'a, P: Listen>(
     }
     let mut unsure = FoundUnsure::default();
     for round in &rounds {
-        round.look_at_kills(lane, &mut doubts, &mut unsure).await?;
+        (round.look_at_kills(lane, &mut doubts, &mut unsure, &mut repeats)).await?;
     }
-    if !unsure.again.is_empty() {
+    // The others that are asked then can turn out to fail by themselves too.
+    while !unsure.again.is_empty() {
+        let (again, out) = (std::mem::take(&mut unsure.again), unsure.tests.len());
         let unusable = seen.unusable().into_iter().chain(unsure.tests.clone());
         let known = Known::new(&seen.runs, &unusable.collect());
         let others = Round::new(work, known, tally);
         let reached = others.known.reached();
-        let tasks = unsure.again.intersection(&reached).map(|&id| Task::new(id));
+        let tasks = again.intersection(&reached).map(|&id| Task::new(id));
         checked &= others.test_all(lane, tasks.collect()).await?;
-        for &id in unsure.again.difference(&reached) {
+        for &id in again.difference(&reached) {
             let reason = reason::UNRELIABLE;
             set(id, Outcome::NotMeasured { reason });
         }
+        (others.look_at_kills(lane, &mut doubts, &mut unsure, &mut repeats)).await?;
         rounds.push(others);
+        if unsure.tests.len() == out {
+            break;
+        }
     }
+    checked &= !unsure.is_late;
     // This can take the longest, and only looks for more than is known already.
     let known = Known::new(&seen.runs, &seen.unusable());
     let whole = Round::after(rounds, known);
@@ -393,6 +404,8 @@ enum Tested {
         outcome: Outcome,
         /// What noticed it.
         by: Tests,
+        /// As `Defect::way`.
+        way: String,
     },
     /// Something else can be the reason of what happened. It is tested again at the end, and when
     /// that is so already this is why it is not measured.
@@ -459,9 +472,9 @@ impl<'a, P: Listen> Round<'a, P> {
         for task in tasks {
             match self.test(lane, &task, false).await {
                 Ok(Tested::Outcome(outcome)) => self.set(task.id, outcome),
-                Ok(Tested::Killed { outcome, by }) => {
+                Ok(Tested::Killed { outcome, by, way }) => {
                     self.set(task.id, outcome);
-                    self.unsure.is_caught(task.id, &by);
+                    self.unsure.is_caught(task.id, &by, way);
                     self.keep_time_for(lane, &by);
                     self.kills.lock().unwrap().push((by, task));
                 }
@@ -486,8 +499,8 @@ impl<'a, P: Listen> Round<'a, P> {
     async fn last_try(&self, lane: &mut Lane<'a>, task: &Task) -> Result<Outcome, Failure> {
         Ok(match self.test(lane, task, true).await {
             Ok(Tested::Outcome(outcome)) => outcome,
-            Ok(Tested::Killed { outcome, by }) => {
-                self.unsure.is_caught(task.id, &by);
+            Ok(Tested::Killed { outcome, by, way }) => {
+                self.unsure.is_caught(task.id, &by, way);
                 outcome
             }
             Ok(Tested::Unsure(reason)) => Outcome::NotMeasured { reason },
@@ -838,7 +851,8 @@ impl<'a, P: Listen> Round<'a, P> {
 /// `by` has noticed a mutant.
 fn killed(defect: &Defect, is_hang: bool, by: Tests) -> Tested {
     let outcome = noticed(defect, is_hang);
-    Tested::Killed { outcome, by }
+    let way = defect.way();
+    Tested::Killed { outcome, by, way }
 }
 
 fn noticed(defect: &Defect, is_hang: bool) -> Outcome {

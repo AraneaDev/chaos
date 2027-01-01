@@ -52,6 +52,12 @@ final class ChaosRuntime
         }
     }
 
+    /** Only in this process: one that a test starts has none on then. */
+    public static function turnOn(int $mutant): void
+    {
+        self::state()->active = $mutant;
+    }
+
     /** Writes down that the switch of this mutant was reached, and says if it is on. */
     public static function on(int $id): bool
     {

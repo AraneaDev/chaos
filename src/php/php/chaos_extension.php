@@ -138,6 +138,9 @@ final class ChaosExtension implements Extension, Tracer
     /** @var list<string> The settings that make PHPUnit stop before the end, as in its config. */
     private array $stopsOn = [];
 
+    /** @var array<string, int>|null The mutant that is on in each test, when that is not the same one. */
+    private ?array $each = null;
+
     /** The test that runs. */
     private ?string $test = null;
 
@@ -187,6 +190,8 @@ final class ChaosExtension implements Extension, Tracer
                 $this->stopsOn[] = $setting;
             }
         }
+        $each = dirname((string) getenv('CHAOS_EVENTS')) . '/each';
+        $this->each = is_file($each) ? json_decode((string) file_get_contents($each), true) : null;
         $facade->registerTracer($this);
         ChaosRuntime::event(['event' => 'ready', 'fails_on' => array_keys(array_filter($this->failsOn))]);
     }
@@ -462,6 +467,9 @@ final class ChaosExtension implements Extension, Tracer
             if (class_exists($test->className(), false)) {
                 $told['file'] = (string) (new ReflectionClass($test->className()))->getFileName();
             }
+        }
+        if ($this->each !== null) {
+            ChaosRuntime::turnOn($this->each[$told['method'] ?? ''] ?? 0);
         }
         ChaosRuntime::event($told);
         ChaosRuntime::turn();

@@ -55,6 +55,8 @@ const EXTENSION: &str = "ChaosExtension";
 const EVENTS: &str = "events";
 /// The file in the folder of a run by which the helper knows that it has to tell every file.
 const TELL_FILES: &str = "tell_files";
+/// The file in the folder of a run with `Job::each`, for the extension.
+const EACH: &str = "each";
 /// The folder in the folder of a run where PHPUnit keeps what it wants to know the next time.
 const CACHE: &str = "cache";
 /// How often to look whether others keep the run from going on.
@@ -85,6 +87,15 @@ pub struct Job {
     pub stop_on_defect: bool,
     /// Fill `JobEnd::files`.
     pub tells_files: bool,
+    /// The mutant that is on while each of these methods runs, instead of `mutant`. Not one that the
+    /// loading of a file reaches, and not in a process that the test starts.
+    pub each: BTreeMap<String, u32>,
+}
+
+impl Job {
+    pub fn has_no_mutant(&self) -> bool {
+        self.mutant.is_none() && self.each.is_empty()
+    }
 }
 
 /// How a run ended, and all that is known about it by then.
@@ -574,7 +585,7 @@ impl Session {
         let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         end.startup_millis = elapsed.saturating_sub(time_of_tests(&end.tests));
         end.not_run = self.not_run(job, &end.tests);
-        if job.mutant.is_none() && matches!(end.end, End::Finished { .. }) {
+        if job.has_no_mutant() && matches!(end.end, End::Finished { .. }) {
             self.known.learn(&end);
         }
         end
@@ -631,6 +642,10 @@ impl Session {
         }
         if job.tells_files {
             fs::write(folder.join(TELL_FILES), "").map_err(prepare)?;
+        }
+        if !job.each.is_empty() {
+            let each = serde_json::to_vec(&job.each).map_err(io::Error::from);
+            fs::write(folder.join(EACH), each.map_err(prepare)?).map_err(prepare)?;
         }
         let mut command = Command::new(&self.php);
         command
