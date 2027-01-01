@@ -153,7 +153,8 @@ pub fn diff(
 /// `-c` options that leave every filter of the config without a command. A name that cannot
 /// be written in a `-c` option is an error rather than a filter that runs.
 fn no_filters(top: &Path) -> Result<Vec<OsString>, GitFailed> {
-    let args = ["config", "-z", "--name-only", "--get-regexp", r"^filter\."];
+    // All of them, since a pattern of git passes over a name that is not UTF-8 on macOS.
+    let args = ["config", "-z", "--name-only", "--list"];
     let (_, out) = run_git_with(top, &args, None, &[0, 1])?;
     // As bytes: a name that is not UTF-8 is a filter too, and has to be switched off as it is.
     let mut names: BTreeSet<&[u8]> = BTreeSet::new();
