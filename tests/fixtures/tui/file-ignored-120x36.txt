@@ -2,7 +2,7 @@
    乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                         audited 2h ago
 
    ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
-     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
      ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
 
 

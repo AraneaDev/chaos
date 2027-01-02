@@ -1,13 +1,24 @@
 name: ci
+# A run for a pull request tests the merge of its head with main, and GitHub names that commit
+# nowhere else. scripts/ci-scope.mjs reads it at the end of this name.
+run-name: ${{ github.event.pull_request.title || github.ref_name }} (${{ github.sha }})
 
 on:
   push:
     branches: [main]
+  # Only for main: a green check stays with a commit when its pull request moves to another branch.
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a pull request stops the older run of that pull request. Any other run has a group
+# of its own, so nothing stops it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pull-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,24 +27,133 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Decides how much has to run: everything, one job for docs or for a new version, or nothing when
+  # this exact tree has passed before. scripts/ci-scope.mjs has the rules. A new job with tests needs
+  # the same `needs` and `if` as the others, and a place in the `needs` of `all-checks`.
+  what:
+    name: what to run
+    runs-on: ubuntu-latest
+    # It can wait for the run of the commit before it on main.
+    timeout-minutes: 210
+    permissions:
+      contents: read
+      actions: read # the runs that passed before
+      pull-requests: read # the pull request that a commit on main came from
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit and its parents.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: decide
+        # For a pull request the script of main decides, so that a change to it has no say in its own
+        # checks. Without that script, or when it fails, everything runs.
+        run: |
+          script=scripts/ci-scope.mjs
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            script="$RUNNER_TEMP/ci-scope.mjs"
+            git show HEAD^1:scripts/ci-scope.mjs > "$script" || echo 'process.exit(1)' > "$script"
+          fi
+          node "$script" decide || {
+            echo "Mode full: the script of main is not there or failed."
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          }
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The tests of the scripts for these workflows, and the site and its writing rules if they are there.
+  small:
+    name: scripts and pages
+    needs: what
+    if: needs.what.outputs.mode != 'same'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - run: node --test scripts/*.test.mjs
+      - if: hashFiles('scripts/check-doc-kit.mjs') != ''
+        run: node scripts/check-doc-kit.mjs
+      - if: hashFiles('website/package-lock.json') != ''
+        run: |
+          npm --prefix website ci --ignore-scripts
+          npm --prefix website run build
+
+  # Instead of the whole suite, when only docs or only the version changed.
+  light:
+    name: docs or release
+    needs: what
+    if: needs.what.outputs.mode == 'docs' || needs.what.outputs.mode == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Prepare the test interpreter
+        run: |
+          python -m venv "$RUNNER_TEMP/chaos-py"
+          "$RUNNER_TEMP/chaos-py/bin/python" -m pip install \
+            pytest==9.2.0 pytest-asyncio==1.5.0 pytest-cov==7.1.0 \
+            pytest-randomly==5.1.0 pytest-xdist==3.9.0
+          echo "CHAOS_TEST_PYTHON=$RUNNER_TEMP/chaos-py/bin/python" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/chaos-py/bin" >> "$GITHUB_PATH"
+
+      - name: Install the pinned Rust toolchain
+        run: scripts/ci-toolchain.sh
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The only test file that reads README.md and docs/. scripts/ci-scope.test.mjs looks for others.
+      - name: Run the tests that read the docs
+        if: needs.what.outputs.mode == 'docs'
+        run: cargo test --locked --no-fail-fast --test samples
+
+      # `--locked` refuses a lock file that does not fit. The tests are those that use the version.
+      - name: Build it and run the tests that use the version
+        if: needs.what.outputs.mode == 'release'
+        run: |
+          cargo build --locked
+          cargo test --locked --no-fail-fast --test plugin --test release_script \
+            --test install --test install_path --test update
+          cargo test --locked --lib update
+
+  # The whole test suite takes hours in one job, so it is in parts that run side by side.
+  # scripts/ci-tests.sh says which test file is in which part. The parts `php` and `rust` have jobs
+  # of their own below.
   check:
-    name: ${{ matrix.os }} / python ${{ matrix.python }} / pytest ${{ matrix.pytest }}
+    name: ${{ matrix.os }} / ${{ matrix.part }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.11", "3.14", "3.15"]
+        part: [rest, typescript, typescript-audits, deep]
+        python: ["3.14"]
         pytest: ["9.2.0"]
         include:
+          # The files that run Python, again with the other versions.
+          - { os: ubuntu-latest, part: python 3.11, python: "3.11", pytest: "9.2.0" }
+          - { os: ubuntu-latest, part: python 3.15, python: "3.15", pytest: "9.2.0" }
           # The oldest pytest that Chaos supports.
-          - os: ubuntu-latest
-            python: "3.14"
-            pytest: "9.0.3"
+          - { os: ubuntu-latest, part: pytest 9.0.3, python: "3.14", pytest: "9.0.3" }
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -51,7 +171,7 @@ jobs:
 
       # The tests for PHP run the real PHPUnit, which Composer installs. The job `php` runs them
       # with the other versions.
-      - uses: shivammathur/setup-php@2.41.0
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: "8.3"
           extensions: mbstring, pcntl
@@ -68,17 +188,38 @@ jobs:
 
       # rust-toolchain.toml names the version and components. rustup installs them.
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --no-fail-fast
+      - if: matrix.part == 'rest'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      # A mistake in the form of the code does not hide what the tests say.
+      - if: ${{ !cancelled() && matrix.part == 'rest' }}
+        run: |
+          cargo test --no-fail-fast --lib --bins
+          cargo test --doc
+
+      - name: Run the tests of this part
+        if: ${{ !cancelled() }}
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          case $PART in
+          python* | pytest*) PART=--python ;;
+          esac
+          tests=$(scripts/ci-tests.sh "$PART")
+          # shellcheck disable=SC2086
+          cargo test --no-fail-fast $tests
 
   # Every supported PHP with every PHPUnit that runs on it.
   php:
     name: ${{ matrix.os }} / php ${{ matrix.php }} / phpunit ${{ matrix.phpunit }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -90,13 +231,17 @@ jobs:
           # PHPUnit 13 needs PHP 8.4.
           - php: "8.3"
             phpunit: "13"
+          # Machines with macOS are few, so only the oldest and the newest pair runs there.
+          - { os: macos-latest, php: "8.4" }
+          - { os: macos-latest, php: "8.5" }
+          - { os: macos-latest, php: "8.6", phpunit: "12" }
     env:
       CHAOS_TEST_PHPUNIT: ${{ matrix.phpunit }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Some tests fork, which needs pcntl. Without it they pass and check nothing.
-      - uses: shivammathur/setup-php@2.41.0
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: ${{ matrix.php }}
           # The config that PHPUnit 13 writes fails a run with any other PHP settings.
@@ -106,15 +251,17 @@ jobs:
           tools: composer:v2
 
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo test --no-fail-fast --test instrument_php --test session_php --test schedule_php --test samples_php
+      - run: cargo test --no-fail-fast $(scripts/ci-tests.sh php)
 
   # The oldest Rust that Chaos supports, and the newest. Chaos itself is built with the pinned one.
   rust:
     name: ${{ matrix.os }} / rust ${{ matrix.rust }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -125,28 +272,30 @@ jobs:
       # All tests of this job audit with this toolchain.
       CHAOS_TEST_RUST: ${{ matrix.rust }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the pinned Rust toolchain and the audited one
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          scripts/ci-toolchain.sh
           rustup toolchain install ${{ matrix.rust }} --profile minimal
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo test --test instrument_rust --test build_rust --test session_rust --test schedule_rust --test doctests_rust --test samples_rust
+      - run: cargo test --no-fail-fast $(scripts/ci-tests.sh rust)
 
   # install.sh checks the signature with minisign when it is on the PATH, else with OpenSSL.
   # The other jobs have no minisign, so this one checks the minisign path for real.
   install-with-minisign:
     name: ${{ matrix.os }} / install.sh with minisign
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install minisign
         run: |
@@ -167,18 +316,20 @@ jobs:
           echo "CHAOS_TEST_OPENSSL=$(brew --prefix openssl@3)/bin/openssl" >> "$GITHUB_ENV"
 
       - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo test --test install
 
   # The Linux release binaries are static musl builds.
   musl:
     name: ubuntu-latest / musl build
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install musl tools
         run: |
@@ -187,11 +338,26 @@ jobs:
 
       - name: Install the pinned Rust toolchain and the musl target
         run: |
-          rustup show active-toolchain || rustup toolchain install
+          scripts/ci-toolchain.sh
           rustup target add x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo build --release --target x86_64-unknown-linux-musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
+
+  # The one check that main asks for. A skipped job is only fine when the first job said so.
+  all-checks:
+    name: all-checks
+    if: always()
+    needs: [what, small, light, check, php, rust, install-with-minisign, musl]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node scripts/ci-scope.mjs verdict
+        env:
+          NEEDS: ${{ toJSON(needs) }}

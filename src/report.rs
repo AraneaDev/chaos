@@ -273,14 +273,29 @@ pub(crate) fn rank(mutator: Mutator) -> usize {
 pub fn score(outcomes: &[Outcome]) -> Option<u8> {
     let mut caught = 0u64;
     let mut missed = 0u64;
+    let (mut has_run, mut has_no_start) = (false, false);
     for outcome in outcomes {
         match outcome {
             Outcome::Killed { .. } | Outcome::TimedOut => caught += 1,
             Outcome::Survived { .. } | Outcome::NotReached => missed += 1,
-            Outcome::Possible { .. } | Outcome::NotMeasured { .. } | Outcome::NotRun { .. } => {}
+            Outcome::Possible { .. } | Outcome::NotRun { .. } => {}
+            Outcome::NotMeasured { reason } => has_no_start |= reason::is_no_start(reason),
         }
+        has_run |= !matches!(
+            outcome,
+            Outcome::NotReached | Outcome::NotMeasured { .. } | Outcome::NotRun { .. }
+        );
+    }
+    if none_started(has_run, has_no_start) {
+        return None;
     }
     score_of(caught, missed)
+}
+
+/// Whether not one change could be tried because nothing could be started. What no test reaches is
+/// then all there is to count, and a score of 0 would blame the tests for what went wrong here.
+pub(crate) fn none_started(has_run: bool, has_no_start: bool) -> bool {
+    has_no_start && !has_run
 }
 
 /// What the score is when all possible weak spots are missed.
@@ -1066,6 +1081,10 @@ impl Report {
                 }
             } else if self.mutants == 0 {
                 out.push_str("No score: there was nothing to test.\n");
+            } else if self.not_reached > 0 {
+                out.push_str(
+                    "No score: no change in code that the tests reach could be tried, for the reasons above.\n",
+                );
             } else {
                 let _ = writeln!(
                     out,
@@ -1074,6 +1093,24 @@ impl Report {
                 );
             }
         }
+    }
+
+    /// What the score is when all possible weak spots are missed.
+    pub(crate) fn lowest_score(&self) -> Option<u8> {
+        let caught = self.killed + self.timed_out;
+        let ran = caught + self.survived + self.possible;
+        if none_started(ran > 0, self.not_started() > 0) {
+            return None;
+        }
+        let missed = self.survived + self.not_reached + self.possible;
+        score_of(caught as u64, missed as u64)
+    }
+
+    /// How many changes have no result because nothing could be started for them.
+    pub(crate) fn not_started(&self) -> usize {
+        let reasons = self.not_scored.reasons.iter();
+        let of_start = reasons.filter(|r| r.kind == NOT_MEASURED && reason::is_no_start(&r.reason));
+        of_start.map(|r| r.count).sum()
     }
 
     /// All of them by place, up to as many as survivors are shown. How many more there are is said.
@@ -2109,6 +2146,35 @@ pub(crate) mod tests {
         let with_one = [outcomes[0].clone(), killed(), Outcome::NotReached];
         assert_eq!(score(&with_one), Some(50));
         assert_eq!(score(&[Outcome::TimedOut, Outcome::NotReached]), Some(50));
+    }
+
+    #[test]
+    fn no_score_when_not_one_change_could_be_tried() {
+        for reason in [reason::NO_JOB, reason::NO_SESSION] {
+            let mut outcomes = vec![Outcome::NotMeasured { reason }, Outcome::NotReached];
+            assert_eq!(score(&outcomes), None);
+            assert_eq!(lowest_score(&outcomes), None);
+            outcomes.push(Outcome::Survived { tests_run: 1 });
+            assert_eq!(score(&outcomes), Some(0));
+        }
+        assert_eq!(score(&[Outcome::NotReached]), Some(0));
+        let other = Outcome::NotMeasured { reason: "r" };
+        assert_eq!(score(&[other, Outcome::NotReached]), Some(0));
+    }
+
+    #[test]
+    fn a_report_says_that_no_change_could_be_tried() {
+        let mut report = full();
+        (report.killed, report.timed_out, report.survived) = (0, 0, 0);
+        report.survivors.clear();
+        report.score = None;
+        report.not_reached = 4;
+        let text = report.text();
+        assert!(
+            text.contains("No score: no change in code that the tests reach could be tried"),
+            "{text}"
+        );
+        assert!(!text.contains("Nothing was caught."), "{text}");
     }
 
     #[test]

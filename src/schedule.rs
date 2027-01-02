@@ -70,6 +70,9 @@ pub struct Context<'a> {
     pub deadline: Instant,
     /// Asked for often. `Machine::now`, except in tests.
     pub machine: &'a (dyn Fn() -> Machine + Sync),
+    /// Gets all that was said when a start or a job went wrong by itself. Only for the tests of
+    /// Chaos, because it can hold what may not be in a report.
+    pub said_when_lost: Option<&'a Mutex<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -462,6 +465,8 @@ async fn audit<P: Listen>(
         || (rest.files_cut_short && !rest.unreached.is_empty())
         || !all_confirmed
         || (outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
+    let mut notes_of_file = said_by_failing(&seen.why_broken);
+    notes_of_file.extend(env.lost_notes());
     Ok(Results {
         outcomes,
         tests_used: seen.tests.len(),
@@ -479,7 +484,7 @@ async fn audit<P: Listen>(
         workers: 1,
         one_worker_reason: None,
         fewer_workers_reason: why_one_worker(env.ctx.settings),
-        notes_of_file: said_by_failing(&seen.why_broken),
+        notes_of_file,
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_off: env.warm.off_reason(),
@@ -886,6 +891,14 @@ pub(crate) mod reason {
     pub const NO_TIME_TO_CONFIRM: &str =
         "there was no time to see whether the test that noticed it still passes without it";
     pub const NO_SESSION: &str = "pytest could not be started";
+    pub const NO_START_WITHOUT: &str =
+        "pytest went wrong while it loaded the tests, with it and then without it too";
+    pub const TWO_WAYS: &str = "its tests went wrong in a different way the second time";
+
+    /// Whether a change has no result because nothing could be started for it.
+    pub fn is_no_start(reason: &str) -> bool {
+        [NO_JOB, NO_SESSION, NO_START_WITHOUT].contains(&reason)
+    }
     pub const LOST_PROCESS: &str =
         "the tests start a process in which Chaos cannot switch mutants on";
     pub const OTHER_TESTS: &str = "it changes which tests there are";
@@ -928,6 +941,7 @@ pub(crate) mod reason {
             DOES_LESS,
             SKIPPED_ONCE,
             FAILED_ONCE,
+            TWO_WAYS,
             NOT_CONFIRMED,
             NOT_REACHED_AGAIN,
             OTHER_CAUSE,

@@ -4,12 +4,15 @@ use super::super::canvas::{ACCENT, BOLD, Canvas, Ink, KEY, QUIET, TEXT};
 use super::super::data::Row;
 use super::super::job::{Phase, Task};
 use super::super::look::Ground;
-use super::super::state::State;
+use super::super::state::{Only, State};
 use super::super::text::{Shown, many, shown};
 use super::Hint;
 use super::files::Sum;
 use super::score::sign;
 use ratatui::layout::Rect;
+
+/// How many rows it takes with air.
+pub const HIGH: u16 = 4;
 
 pub struct Next {
     title: &'static str,
@@ -63,12 +66,20 @@ pub fn of(state: &State, sum: &Sum) -> Next {
         return next;
     }
     let Some(row) = state.row() else {
-        let hint = match state.files.search.is_empty() {
-            true => ("esc", "see all files"),
-            false => ("esc", "clear the search"),
+        // While typing, this key clears only what is typed.
+        let (hint, how) = match state.files.is_searching {
+            true => (
+                "clear the search",
+                &["Press ", "esc", " to clear the search."],
+            ),
+            false => ("see all files", &["Press ", "esc", " to see all files."]),
         };
-        let how = &["Press ", "esc", " to see all files."];
-        return Next::new(&nobody, "There is no file in this list.", how, hint);
+        return Next::new(
+            &nobody,
+            "There is no file in this list.",
+            how,
+            ("esc", hint),
+        );
     };
     if state.listing.as_ref().is_some_and(|l| l.is_early) {
         let how = &["This takes a moment."];
@@ -183,7 +194,8 @@ fn of_row(state: &State, sum: &Sum, row: &Row) -> Next {
             }
         };
     }
-    let is_weakest = state.files.row == 0 && state.files.search.is_empty();
+    let is_by_score = matches!(state.files.only, Only::All | Only::Weak);
+    let is_weakest = is_by_score && state.files.row == 0 && state.files.search.is_empty();
     let only = match sign(score, 0).0 {
         super::score::MISSED => "only ",
         _ => "",
@@ -212,10 +224,11 @@ fn many_have(count: usize) -> String {
     }
 }
 
-/// Returns the row after it.
-pub fn draw(c: &mut Canvas, y: u16, is_big: bool, next: &Next) -> u16 {
+/// With a row of air in it, or without. Returns the row after it.
+pub fn draw(c: &mut Canvas, y: u16, has_air: bool, next: &Next) -> u16 {
     let width = c.area().width;
-    let pad = u16::from(is_big);
+    let is_big = super::is_big(c.area());
+    let pad = u16::from(has_air);
     let area = Rect::new(0, y, width, 2 + 2 * pad);
     c.panel(area, Ground::Panel, Some(ACCENT));
     let (x, end) = (if is_big { 14 } else { 9 }, width - 3);

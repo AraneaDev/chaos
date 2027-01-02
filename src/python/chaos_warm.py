@@ -534,12 +534,12 @@ def _fork(waiting, request):
         pid = os.fork()
     except OSError as error:
         os.close(output)
-        waiting.send({"failed": str(error)})
+        waiting.send({"failed": f"fork: {error}"})
         return None
     if pid == 0:
         try:
-            os.setpgid(0, 0)
-            _die_with(parent)
+            own_group()
+            _die_with(parent, output)
             if seeded is not None:
                 random.setstate(seeded)
             os.dup2(output, 1)
@@ -549,9 +549,12 @@ def _fork(waiting, request):
                 os.close(handle)
             waiting.socket.close()
         except BaseException:
+            import traceback
+
+            _say_to(output, traceback.format_exc())
             os._exit(70)
         return 0
-    # Both sides do this, so that the group exists whoever comes first.
+    # Both sides do this, so that the group exists whoever comes first. The child makes sure.
     try:
         os.setpgid(pid, pid)
     except OSError:
@@ -560,6 +563,27 @@ def _fork(waiting, request):
     waiting.sessions.add(pid)
     waiting.send({"started": pid})
     return pid
+
+
+def own_group():
+    """Gives this forked child a process group of its own, which is killed as a whole later.
+
+    The parent asks for the same at the same moment. macOS then refuses one of the two now and
+    then. That is no error when the group is there, and otherwise it may be there a moment later.
+    A child that stays in the group of its parent may not go on.
+    """
+    import time
+
+    for wait in (0.001, 0.01, 0.1, None):
+        try:
+            os.setpgid(0, 0)
+            return
+        except PermissionError:
+            if os.getpgrp() == os.getpid():
+                return
+            if wait is None:
+                raise
+        time.sleep(wait)
 
 
 def _find_prctl():
@@ -578,12 +602,23 @@ def _find_prctl():
 _prctl = None
 
 
-def _die_with(parent):
+def _say_to(output, text):
+    """Writes to the output of a session, which has become that of the process or not yet."""
+    for file in (output, 2):
+        try:
+            os.write(file, text.encode("utf-8", "replace"))
+            return
+        except OSError:
+            pass
+
+
+def _die_with(parent, output):
     """As Chaos asks for its own children: ended by Linux when this parent ends. The plugin
     clears it once it has its connection."""
     set_parent_death_signal = 1
     _prctl(set_parent_death_signal, 9, 0, 0, 0)
     if os.getppid() != parent:
+        _say_to(output, "the waiting process was gone before the session had started\n")
         os._exit(1)
 
 
@@ -611,10 +646,27 @@ def _report_ended(waiting):
             waiting.send({"ended": {"pid": pid, "status": text}})
 
 
+# More than `_END_TIME` of the plugin, in which a session ends what it has started.
+_SESSION_END_TIME = 4
+
+
 def _stop(waiting):
     """Chaos is gone or done. Ends what is left of the sessions, then this process."""
     import signal
+    import time
 
+    # It gets here at the same moment as a session notices that Chaos is gone, and only the session
+    # can find what its jobs have started. Linux ends this process together with Chaos, but closes
+    # the connections before that, so there too it can come here first.
+    end = time.monotonic() + _SESSION_END_TIME
+    while waiting.sessions and time.monotonic() < end:
+        for pid in list(waiting.sessions):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    waiting.sessions.discard(pid)
+            except ChildProcessError:
+                waiting.sessions.discard(pid)
+        time.sleep(0.01)
     for pid in waiting.sessions:
         try:
             os.killpg(pid, signal.SIGKILL)

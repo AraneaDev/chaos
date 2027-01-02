@@ -282,6 +282,53 @@ struct Audit {
     /// `None` when another audit of the same sample comes after it.
     sandbox: Option<Sandbox>,
     took: Duration,
+    _unanswered: Unanswered,
+}
+
+/// The changes of an audit that were given up or ran out of time. When the test fails it tells why,
+/// also when the test itself only looks at the words.
+struct Unanswered {
+    audit: String,
+    changes: Vec<String>,
+}
+
+impl Unanswered {
+    fn of<F: Fn(Progress)>(
+        audit: String,
+        result: &Result<Results, Failure>,
+        mutants: &[Mutant],
+        told: &Told<F>,
+        said: Vec<String>,
+    ) -> Unanswered {
+        let outcomes = result.iter().flat_map(|results| &results.outcomes);
+        let changes = outcomes.filter_map(|(id, outcome)| {
+            let reason = match outcome {
+                Outcome::NotMeasured { reason } | Outcome::NotRun { reason } => reason,
+                Outcome::TimedOut => "it took too long",
+                _ => return None,
+            };
+            let name = mutants.iter().find(|m| m.id == *id).map(label);
+            let (tries, took) = told.tried(*id);
+            Some(format!(
+                "{id}, {}: {}, {reason} (tried {tries} times, the last time took {took:?})",
+                name.unwrap_or_default(),
+                word(outcome),
+            ))
+        });
+        Unanswered {
+            audit,
+            changes: changes.chain(said).collect(),
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.changes.is_empty() {
+            let changes = self.changes.join("\n  ");
+            eprintln!("given up or out of time in {}:\n  {changes}", self.audit);
+        }
+    }
 }
 
 impl Sample {
@@ -451,6 +498,7 @@ impl Sample {
         let sandboxes = self.sandboxes();
         let seen = RefCell::new(Vec::new());
         let began = Instant::now();
+        let said = std::sync::Mutex::new(Vec::new());
         let context = Context {
             project: &project,
             sandbox: &sandbox,
@@ -462,12 +510,15 @@ impl Sample {
             settings: &settings,
             deadline: began + settings.time_limit,
             machine: run.machine,
+            said_when_lost: Some(&said),
         };
         let told = Told::new(|progress| {
             seen.borrow_mut().push(progress);
             on_progress(progress);
         });
         let result = test_mutants(&context, stop, &told).await;
+        let name = format!("{file} with {:?} as warm start", run.warm);
+        let unanswered = Unanswered::of(name, &result, &mutants, &told, said.into_inner().unwrap());
         told.check(&result);
         drop(told);
         let took = began.elapsed();
@@ -493,6 +544,7 @@ impl Sample {
             progress,
             sandbox: Some(sandbox),
             took,
+            _unanswered: unanswered,
         }
     }
 
@@ -736,8 +788,8 @@ async fn files_that_fail_to_load_ever_after_kill_nothing() {
         ),
     );
     let audit = sample.audit("price.py").await;
-    assert_eq!(word(audit.of("1 > 2", "True")), "possible");
-    assert_eq!(word(audit.of("5 + 6", "5 - 6")), "possible");
+    assert_eq!(word(audit.of("1 > 2", "True")), "not measured");
+    assert_eq!(word(audit.of("5 + 6", "5 - 6")), "not measured");
 }
 
 #[tokio::test]
@@ -1193,12 +1245,17 @@ impl TheMachine {
             "machine.py",
             &format!(
                 "import itertools, os\n\n\
-                 def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
+                 def count(name):\n    \
                  for number in itertools.count(1):\n        try:\n            \
-                 open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            break\n        \
-                 except FileExistsError:\n            pass\n    \
-                 if number in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
+                 open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            \
+                 return number\n        \
+                 except FileExistsError:\n            pass\n\n\
+                 def has_been(name):\n    \
+                 return os.path.exists(os.path.join({:?}, f'{{name}}-1'))\n\n\
+                 def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
+                 if count(name) in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
                  __import__('time').sleep(wait)\n",
+                marks.path(),
                 marks.path()
             ),
         );
@@ -1269,6 +1326,178 @@ async fn mutant_that_stops_every_start_of_its_session_is_a_kill() {
         );
         let audit = audit_warm(&sample, warm).await;
         assert!(audit.all_are("killed"), "{:#?}", audit.words());
+    }
+}
+
+/// Each of these ends or keeps pytest without a word about what is broken.
+const WITHOUT_A_WORD: [&str; 3] = [
+    "os._exit(3)",
+    "os.kill(os.getpid(), 11)",
+    "__import__('time').sleep(600)",
+];
+
+#[tokio::test]
+async fn one_start_that_goes_wrong_without_a_word_is_not_a_kill() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        for end in WITHOUT_A_WORD {
+            let (sample, machine) = loading_sample(&format!(
+                "import machine, os, price\n\
+                 if price.LIMIT != 5 and machine.count('start') == 1:\n    {end}\n"
+            ));
+            let audit = audit_warm(&sample, warm).await;
+            assert!(audit.all_are("survived"), "{end}: {:#?}", audit.words());
+            assert_eq!(machine.calls("start"), audit.mutants.len() + 1, "{end}");
+            // What ended it is told, because it is not the change.
+            let notes = audit.results().notes_of_file.join("\n");
+            assert!(notes.contains("with a change of line 1"), "{end}: {notes}");
+            if end.contains("_exit") {
+                assert!(notes.contains("exit status: 3"), "{notes}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutant_that_ends_every_start_without_a_word_is_caught() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        for end in WITHOUT_A_WORD {
+            if end.contains("sleep") && warm == WarmStart::Always {
+                // Each start takes until its limit, and how it was started makes no difference.
+                continue;
+            }
+            let (sample, machine) = loading_sample(&format!(
+                "import machine, os, price\n\
+                 if price.LIMIT != 5:\n    machine.count('start')\n    {end}\n"
+            ));
+            let audit = audit_warm(&sample, warm).await;
+            let word = if end.contains("sleep") {
+                "timed out"
+            } else {
+                "killed"
+            };
+            assert!(audit.all_are(word), "{end}: {:#?}", audit.words());
+            assert_eq!(machine.calls("start"), 2 * audit.mutants.len(), "{end}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn starts_that_end_for_everybody_are_not_a_kill() {
+    // The first start is the first run. Then come one with the first mutant and one without it.
+    for end in ["os._exit(3)", "os.kill(os.getpid(), 9)"] {
+        for when in ["(2, 3)", "(2, 3, 4)"] {
+            let (sample, _machine) = loading_sample(&format!(
+                "import machine, os\nif machine.count('start') in {when}:\n    {end}\n"
+            ));
+            let audit = audit_warm(&sample, WarmStart::Never).await;
+            let words = audit.words();
+            let count = |word: &str| words.values().filter(|found| **found == word).count();
+            assert_eq!(count("not measured"), 1, "{end}, {when}: {words:#?}");
+            assert_eq!(
+                count("survived"),
+                words.len() - 1,
+                "{end}, {when}: {words:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn error_in_a_conftest_is_explained_unless_the_machine_was_short_of_something() {
+    for (error, starts, word) in [
+        ("ValueError('SECRET=abc')", 1, "killed"),
+        ("MemoryError('SECRET=abc')", 2, "killed"),
+        ("OSError(24, 'SECRET=abc')", 2, "killed"),
+    ] {
+        let (sample, machine) = loading_sample(&format!(
+            "import machine, price\n\
+             if price.LIMIT != 5:\n    machine.count('start')\n    raise {error}\n"
+        ));
+        let audit = audit_warm(&sample, WarmStart::Never).await;
+        assert!(audit.all_are(word), "{error}: {:#?}", audit.words());
+        assert_eq!(
+            machine.calls("start"),
+            starts * audit.mutants.len(),
+            "{error}"
+        );
+    }
+
+    let (sample, _machine) = loading_sample(
+        "import machine, price\nif price.LIMIT != 5 and machine.count('start') == 1:\n    \
+         raise MemoryError('SECRET=abc')\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+    // The note goes into reports.
+    let notes = audit.results().notes_of_file.join("\n");
+    assert!(notes.contains("(MemoryError)"), "{notes}");
+    assert!(!notes.contains("SECRET") && !notes.contains('/'), "{notes}");
+}
+
+#[tokio::test]
+async fn end_of_one_run_without_a_mutant_costs_at_most_one_kill() {
+    // Each mutant ends the process in the second test, and only after the first. So each asks
+    // whether these two pass in this order without it, and the first time that goes wrong.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b * 2\n",
+        "import machine, os\nfrom price import total\n\nran = []\n\n\
+         def test_a():\n    total(1, 0)\n    ran.append(1)\n\n\
+         def test_b():\n    is_wrong = total(1, 3) != 7\n    \
+         if ran and is_wrong:\n        machine.count('wrong')\n        os._exit(3)\n    \
+         if ran and machine.has_been('wrong') and machine.count('without') == 1:\n        \
+         os._exit(3)\n",
+    );
+    let machine = TheMachine::of(&sample);
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    let words = audit.words();
+    let killed = words.values().filter(|word| *word == "killed").count();
+    assert!(words.len() > 3 && killed >= words.len() - 1, "{words:#?}");
+    assert!(machine.calls("without") > 1);
+}
+
+#[tokio::test]
+async fn slow_tests_do_not_make_the_start_of_a_mutant_wait_longer() {
+    // All tests together may take over 14 seconds, and a start about 3.
+    let (sample, _machine) =
+        loading_sample("import price, time\nif price.LIMIT != 5:\n    time.sleep(600)\n");
+    sample.write(
+        "tests/test_price.py",
+        "import price, time\n\ndef test_limit():\n    time.sleep(4)\n    assert price.LIMIT\n",
+    );
+    let began = std::time::Instant::now();
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("timed out"), "{:#?}", audit.words());
+    let each = began.elapsed().as_secs_f64() / audit.mutants.len() as f64;
+    assert!(each < 2.0 * 14.0, "{each} seconds for each mutant");
+}
+
+#[tokio::test]
+async fn slow_import_leaves_the_start_and_the_first_job_their_time() {
+    let (sample, _machine) = loading_sample("import time\ntime.sleep(3)\n");
+    sample.write(
+        "tests/test_price.py",
+        "import price, time\n\ndef test_limit():\n    time.sleep(2)\n    assert price.LIMIT\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
+}
+
+#[tokio::test]
+async fn first_test_that_ends_the_process_once_is_not_a_kill() {
+    // Beside what runs while loading, for which nothing is tried again later.
+    for (when, word) in [("== 1", "survived"), ("> 0", "killed")] {
+        let (sample, machine) = loading_sample("");
+        sample.write(
+            "tests/test_price.py",
+            &format!(
+                "import machine, os, price\n\ndef test_limit():\n    \
+                 if price.LIMIT != 5 and machine.count('job') {when}:\n        os._exit(3)\n"
+            ),
+        );
+        let audit = audit_warm(&sample, WarmStart::Never).await;
+        assert!(audit.all_are(word), "{when}: {:#?}", audit.words());
+        let jobs = audit.mutants.len() * if word == "killed" { 2 } else { 1 };
+        assert_eq!(machine.calls("job"), jobs + usize::from(word == "survived"));
     }
 }
 
@@ -2403,7 +2632,8 @@ fn shares_a_server() -> Sample {
          answer = client.recv(20).decode()\n    \
          time.sleep(0.5)\n    \
          if server:\n        \
-         server.shutdown(socket.SHUT_RDWR)\n        \
+         try:\n            server.shutdown(socket.SHUT_RDWR)\n        \
+         except OSError:\n            pass  # macOS refuses it, and ends `accept` at the close.\n        \
          server.close()\n    \
          return answer\n\n\n\
          def test_total():\n    price.total(1, 1)\n    assert ask('total') == '8'\n\n\n\
@@ -2603,7 +2833,12 @@ fn small_machine(sample: &Sample) -> impl Fn() -> Machine + Sync + use<> {
     );
     move || {
         let files = fs::read_dir(&taken).unwrap().map(|file| file.unwrap());
-        let running = files.filter(|file| Path::new("/proc").join(file.file_name()).exists());
+        let is_there = |name: &str| {
+            let pid: i32 = name.parse().unwrap();
+            // SAFETY: signal 0 only asks whether the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        let running = files.filter(|file| is_there(file.file_name().to_str().unwrap()));
         let megabytes = running.map(|file| -> u64 {
             let text = fs::read_to_string(file.path()).unwrap_or_default();
             text.parse().unwrap_or(0)
@@ -3073,7 +3308,12 @@ async fn with_and_without_warm(sample: &Sample, file: &str) -> (Audit, Audit) {
     };
     let cold = sample.audit_as(file, without).await.without_sandbox();
     let warm = sample.audit_as(file, Run::default()).await;
-    assert_eq!(warm.words(), cold.words(), "{file}");
+    let (with, without) = (warm.words(), cold.words());
+    let differs: Vec<String> = (with.iter().zip(&without))
+        .filter(|(one, other)| one != other)
+        .map(|(one, other)| format!("{}: {} with, {} without", one.0, one.1, other.1))
+        .collect();
+    assert!(differs.is_empty(), "{file}: {differs:#?}");
     assert_eq!(cold.results().warm_sessions, 0);
     (warm, cold)
 }

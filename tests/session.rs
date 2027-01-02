@@ -237,11 +237,36 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// State, parent, group and command of a process. A `Z` has ended, and nobody has asked how.
+fn described(pid: i32) -> String {
+    let columns = "pid=,ppid=,pgid=,stat=,etime=,wchan=,command=";
+    let told = Command::new("ps")
+        .args(["-o", columns, "-p", &pid.to_string()])
+        .output();
+    let told = told.map(|told| String::from_utf8_lossy(&told.stdout).trim().to_string());
+    // The signals that wait and that are blocked, and what it waits for. Only on Linux.
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let names = ["Threads", "SigPnd", "ShdPnd", "SigBlk", "SigIgn", "SigCgt"];
+    let signals = status
+        .lines()
+        .filter(|line| names.iter().any(|name| line.starts_with(name)));
+    let signals: Vec<&str> = signals.collect();
+    format!(
+        "{} {}",
+        told.unwrap_or_default(),
+        signals.join(" ").replace('\t', " ")
+    )
+}
+
 /// The system has no event for the end of a process that is not a child, so this asks.
 async fn wait_until_gone(pids: &[i32]) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while pids.iter().any(|&pid| alive(pid)) {
-        assert!(Instant::now() < deadline, "still running: {pids:?}");
+        if Instant::now() >= deadline {
+            let left = pids.iter().filter(|&&pid| alive(pid));
+            let left: Vec<String> = left.map(|&pid| described(pid)).collect();
+            panic!("still running of {pids:?}:\n{}", left.join("\n"));
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -904,6 +929,96 @@ async fn project_that_hangs_while_loading_can_be_stopped() {
 }
 
 #[tokio::test]
+async fn job_that_cannot_reach_chaos_tells_which_step_went_wrong() {
+    // The process of the first job looks for the connection in the wrong place.
+    let world = Files::with_tests(
+        "import chaos_plugin, os, socket\n\ndone = []\n\n\
+         def wrong():\n    real = socket.socket.connect\n    \
+         def connect(self, place):\n        real(self, place + '-gone')\n    \
+         if not done:\n        socket.socket.connect = connect\n\n\
+         os.register_at_fork(after_in_child=wrong, after_in_parent=lambda: done.append(1))\n\n\
+         def test_fine():\n    pass\n",
+    )
+    .world();
+    let session = world.start().await;
+    let JobEnd::Failed { reason } = end_of(&session, 0, &["test_fine"]).await else {
+        panic!("it has no connection");
+    };
+    for part in ["exit code 70", "self.socket.connect", "FileNotFoundError"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    let end = end_of(&session, 0, &["test_fine"]).await;
+    assert!(matches!(end, JobEnd::Done(_)), "{end:?}");
+    session.close().await;
+}
+
+/// macOS can refuse `setpgid` when a parent and its child ask for the same at once.
+#[tokio::test]
+async fn refused_process_group_is_an_error_only_when_it_is_not_there() {
+    for (refusal, fine) in [
+        ("after it was made", true),
+        ("once", true),
+        ("always", false),
+    ] {
+        let (files, python) = with_environment(|packages, repo| {
+            install_path_file(packages, repo);
+            fs::write(packages.join("refuse.pth"), "import refuse\n").unwrap();
+            let code = REFUSED_GROUP.replace("REFUSAL", refusal);
+            fs::write(packages.join("refuse.py"), code).unwrap();
+        });
+        files.write(
+            "tests/test_group.py",
+            "import os\n\ndef test_group():\n    assert os.getpgrp() == os.getpid()\n    \
+             assert os.getpgid(os.getppid()) == os.getppid()\n",
+        );
+        let world = files.world_for("src/shop/cart.py", python);
+        let session = world.start().await;
+        let end = end_of(&session, 0, &[]).await;
+        session.close().await;
+        if !fine {
+            let JobEnd::Failed { reason } = end else {
+                panic!("it may not run in the group of its parent: {end:?}");
+            };
+            assert!(reason.contains("PermissionError"), "{reason}");
+            continue;
+        }
+        let JobEnd::Done(result) = end else {
+            panic!("refused {refusal}: {end:?}");
+        };
+        assert_eq!(failed(&result), [""; 0], "refused {refusal}: {result:#?}");
+
+        let warm = world.warm().await;
+        let session = world.fork(&warm, 0).await;
+        let result = run(&session, 0, &[]).await;
+        assert_eq!(failed(&result), [""; 0], "refused {refusal}: {result:#?}");
+        session.close().await;
+        warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+    }
+}
+
+/// Runs at the start of every Python process. The parent is always refused, so that only the
+/// child can make the group.
+const REFUSED_GROUP: &str = r#"
+import os
+
+real = os.setpgid
+refused = []
+
+def setpgid(pid, group):
+    if pid != 0:
+        raise PermissionError(1, "Operation not permitted")
+    if "REFUSAL" == "always" or not refused:
+        refused.append(1)
+        if "REFUSAL" == "after it was made":
+            real(pid, group)
+        raise PermissionError(1, "Operation not permitted")
+    real(pid, group)
+
+os.setpgid = setpgid
+os.register_at_fork(after_in_child=refused.clear)
+"#;
+
+#[tokio::test]
 async fn jobs_end_when_the_pytest_process_is_killed() {
     let world = Files::with_tests(ENDLESS).world();
     let session = world.start().await;
@@ -1176,7 +1291,15 @@ def test_chain():
     session.close().await;
 }
 
-/// Set to `job` or `loading` in the process that holds a session.
+/// Shuts every socket of this process, as its end would.
+fn close_connections() {
+    for file in 3..1024 {
+        // SAFETY: a plain system call, which refuses what is no socket.
+        unsafe { libc::shutdown(file, libc::SHUT_RDWR) };
+    }
+}
+
+/// Set to the `moment` of `kill_dash_nine` in the process that holds a session.
 const HOLDER: &str = "CHAOS_TEST_HOLDER";
 
 /// Not a test of its own: the process that `kill_dash_nine` kills.
@@ -1200,7 +1323,7 @@ async fn holds_a_session() {
     let world = files.world();
     println!("\nfolder {}", world.repo.parent().unwrap().display());
     let pids = world.sandboxed("pids");
-    let warm = if moment == "warm" {
+    let warm = if ["warm", "closed"].contains(&moment.as_str()) {
         Some(world.warm().await)
     } else {
         None
@@ -1216,6 +1339,11 @@ async fn holds_a_session() {
         },
         async {
             let pids = wait_for_file(&pids).await;
+            if moment == "closed" {
+                // Nothing else of this process runs meanwhile, because there is one thread.
+                close_connections();
+                std::thread::sleep(Duration::from_secs(1));
+            }
             println!("pids {}{}", pids.trim(), waiting.unwrap_or_default());
         }
     );
@@ -1230,6 +1358,13 @@ async fn kill_dash_nine_during_a_job_leaves_nothing_running() {
 async fn kill_dash_nine_with_a_waiting_process_leaves_nothing_running() {
     // The four of a job in a forked session, and the waiting process.
     kill_dash_nine("warm", 5).await;
+}
+
+/// The connections of a process that is killed are closed before Linux tells its children. A
+/// waiting process that saw this first killed the session, which then ended nothing itself.
+#[tokio::test]
+async fn kill_dash_nine_that_closes_the_connections_first_leaves_nothing_running() {
+    kill_dash_nine("closed", 5).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1329,6 +1464,31 @@ async fn job_whose_process_is_stopped_before_its_first_test_says_which_signal() 
         (at.signal, at.finished.len()),
         (Some(Signal::Number(libc::SIGTERM)), 0)
     );
+    session.close().await;
+}
+
+/// No test did anything yet, so the change did not make one of them hang.
+#[tokio::test]
+async fn job_that_is_cancelled_before_its_first_test_says_that_none_had_started() {
+    let files = Files::with_tests("def test_fine():\n    pass\n");
+    files.write(
+        "conftest.py",
+        "import os, time\n\n\
+         # As a machine that stands still right after the fork of a job.\n\
+         os.register_at_fork(after_in_child=lambda: time.sleep(60))\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let stop = CancellationToken::new();
+    let (end, ()) = tokio::join!(
+        session.run(job(&session, 0, &["test_fine"]), stop.clone()),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.cancel();
+        }
+    );
+    assert!(matches!(end, JobEnd::Stopped { at: None }), "{end:?}");
+    assert!(!session.ended());
     session.close().await;
 }
 

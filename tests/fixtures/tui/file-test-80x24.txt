@@ -5,10 +5,10 @@
          34 caught    6 missed    3 not run    1 ignored    1 gone
 
    ▌  WRITE THIS TEST
-   ▌  1  Write a test of discount() that fails when 0.9 is another
-   ▌     number.
-   ▌  2  Press v here. Only the 9 mistakes that are not caught are
-   ▌     tried again.
+   ▌  1  Write a test of discount() that fails when 0.9 is another number.
+   ▌  2  Press v here. Only the 9 mistakes that are not caught are tried
+   ▌     again.
+   ▌
    ▌
    ▌
    ▌

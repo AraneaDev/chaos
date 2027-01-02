@@ -149,7 +149,20 @@ pub fn cells(c: char) -> usize {
 /// `1 file`, `3 files`.
 pub fn many(count: usize, one: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
-    format!("{count} {one}{s}")
+    format!("{} {one}{s}", grouped(count))
+}
+
+/// `3,214`.
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// Seconds as `48s`, `3m 40s` or `2h 5m`.
@@ -182,6 +195,13 @@ pub fn ago(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_numbers_have_commas() {
+        let each = [0, 999, 1000, 52_340, 1_234_567].map(grouped);
+        assert_eq!(each, ["0", "999", "1,000", "52,340", "1,234,567"]);
+        assert_eq!(many(3214, "file"), "3,214 files");
+    }
 
     #[test]
     fn nothing_that_a_terminal_obeys_stays() {

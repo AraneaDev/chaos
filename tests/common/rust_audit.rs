@@ -212,7 +212,7 @@ pub fn files_in(folder: &Path) -> BTreeMap<PathBuf, SystemTime> {
 /// The commands of processes that have this folder in them.
 pub fn processes_in(base: &Path) -> Vec<String> {
     let output = std::process::Command::new("ps")
-        .args(["-axo", "args="])
+        .args(["-axwwo", "args="])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();

@@ -164,6 +164,34 @@ fn an_open_file_moves_by_its_panels() {
     assert_eq!(selected(&state), "src/Cart/Discount.php");
 }
 
+/// As right after something else has changed what is ignored.
+#[test]
+fn a_key_that_comes_while_the_audit_is_read_again_says_so_and_moves_nothing() {
+    let mut state = with_open("src/Cart/Discount.php");
+    press(&mut state, KeyCode::Down);
+    let at = |state: &State| state.open.as_ref().unwrap().place;
+    assert_eq!(at(&state), 1);
+    let details = std::mem::take(&mut state.details);
+    for key in [
+        KeyCode::Char('i'),
+        KeyCode::Char('u'),
+        KeyCode::Home,
+        KeyCode::Down,
+    ] {
+        press(&mut state, key);
+        assert_eq!(said(&state), STILL_READING, "{key:?}");
+        assert!(state.dialog.is_none(), "{key:?}");
+        assert_eq!(at(&state), 1, "{key:?}");
+    }
+    state.details = details;
+    press(&mut state, KeyCode::Char('i'));
+    assert!(matches!(state.dialog, Some(Dialog::Ignore(_))));
+    press(&mut state, KeyCode::Esc);
+    state.details.clear();
+    press(&mut state, KeyCode::Esc);
+    assert!(state.open.is_none(), "it can always be left");
+}
+
 #[test]
 fn a_key_without_a_use_says_so() {
     let mut state = with_files();
@@ -914,6 +942,30 @@ fn a_reason_that_was_not_on_the_screen_is_asked_about_first() {
     assert_eq!(seen[..], [(number, "Theirs".into())]);
 }
 
+/// The app looks at the file by itself. What the list behind a question says was not in the question.
+#[test]
+fn a_reason_that_is_read_behind_an_open_question_does_not_count_as_seen() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = run_of_row(&state);
+    let row = state.row().unwrap().clone();
+    press(&mut state, KeyCode::Char('i'));
+    state.update(Event::Fresh(Fresh {
+        rows: vec![(row.file, row.known, false)],
+        problems: Vec::new(),
+    }));
+    let mut detail = super::super::samples::detail();
+    detail.places[0].kind = super::super::data::Kind::Ignored;
+    detail.places[0].words = vec!["Theirs".into()];
+    state.update(Event::Opened(run, Ok(detail)));
+    assert_eq!(asked(&state), [17], "the question stays");
+    type_in(&mut state, "Mine");
+    let actions = press(&mut state, KeyCode::Enter);
+    let [Action::Order(Order::Ignore { seen, .. })] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(seen[..], []);
+}
+
 #[test]
 fn who_has_not_moved_stays_at_the_top_when_empty_files_go_down() {
     let mut state = with_files();
@@ -927,4 +979,75 @@ fn who_has_not_moved_stays_at_the_top_when_empty_files_go_down() {
     state.update(Event::Bare(vec![first.clone()]));
     assert_eq!(state.files.row, 0);
     assert_ne!(state.row().unwrap().file, first);
+}
+
+#[test]
+fn a_filter_shows_only_one_kind_of_file() {
+    let mut state = with_files();
+    let all = state.rows().len();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        press(&mut state, KeyCode::Char('f'));
+        seen.push((state.files.only, state.rows().len()));
+        assert_eq!(state.files.row, 0);
+        press(&mut state, KeyCode::Down);
+    }
+    // The one that cannot be audited is not a file that waits for an audit.
+    let wanted = [
+        (Only::Weak, 10),
+        (Only::Edited, 1),
+        (Only::NoAudit, 3),
+        (Only::All, all),
+    ];
+    assert_eq!(seen, wanted);
+    press(&mut state, KeyCode::Char('f'));
+    press(&mut state, KeyCode::Esc);
+    assert_eq!((state.files.only, state.rows().len()), (Only::All, all));
+    // Kinds without a file are not stops.
+    let mut none = listing();
+    none.rows.drain(..11);
+    state.update(Event::Listed(none));
+    press(&mut state, KeyCode::Char('f'));
+    assert_eq!(state.files.only, Only::NoAudit);
+    press(&mut state, KeyCode::Char('f'));
+    assert_eq!(state.files.only, Only::All);
+}
+
+#[test]
+fn leaving_the_search_keeps_the_selected_file() {
+    for key in [KeyCode::Enter, KeyCode::Tab] {
+        let mut state = with_files();
+        press(&mut state, KeyCode::Char('/'));
+        type_in(&mut state, "cart");
+        press(&mut state, KeyCode::Down);
+        let name = selected(&state).to_string();
+        assert_eq!(state.files.row, 1);
+        press(&mut state, key);
+        assert!(!state.files.is_searching);
+        assert_eq!(selected(&state), name);
+    }
+}
+
+#[test]
+fn a_search_finds_words_in_any_order() {
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('/'));
+    type_in(&mut state, "php Cart ");
+    assert_eq!(state.rows().len(), 3);
+    type_in(&mut state, "disc");
+    assert_eq!(state.row().unwrap().name.as_str(), "src/Cart/Discount.php");
+}
+
+#[test]
+fn a_page_is_what_shows() {
+    let mut state = with_files();
+    state.files.page.set(4);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(state.files.row, 4);
+    press(&mut state, KeyCode::PageDown);
+    press(&mut state, KeyCode::PageUp);
+    assert_eq!(state.files.row, 4);
+    press(&mut state, KeyCode::End);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(state.files.row, state.rows().len() - 1);
 }

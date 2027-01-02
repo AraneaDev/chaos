@@ -233,3 +233,30 @@ fn the_reason_of_an_ignored_test_is_read() {
     let ignored: Vec<_> = ignored_in(output).collect();
     assert_eq!(ignored, [("a::t", "needs a, b"), ("a::u", "")]);
 }
+
+#[test]
+fn a_peak_above_the_limit_counts_also_when_nobody_saw_it() {
+    let end = |end: End, own| within_limit(end, Some(500 * MB), own, End::Ended { code: None });
+    let passed = || End::Passed { tests: 1 };
+    assert_eq!(end(passed(), Some(500 * MB)), passed());
+    assert_eq!(end(passed(), Some(501 * MB)), End::Ended { code: None });
+    assert_eq!(end(passed(), None), End::Unclear);
+    assert_eq!(end(End::TimedOut, None), End::TimedOut);
+    let without = within_limit(passed(), None, None, End::Ended { code: None });
+    assert_eq!(without, passed());
+}
+
+#[tokio::test]
+async fn a_process_that_has_ended_stays_until_it_is_asked_for() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "sleep 0.1; exit 3"]);
+    let mut process = Started::start_apart(command, folder.path(), KEPT).unwrap();
+    for _ in 0..2 {
+        process.leave_until_ended().await.unwrap();
+        assert!(Process::with_id(process.id()).is_some());
+    }
+    assert_eq!(process.wait().await.unwrap().code(), Some(3));
+    assert!(process.leave_until_ended().await.is_err());
+    assert_eq!(process.end().await, []);
+}

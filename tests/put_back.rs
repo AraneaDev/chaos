@@ -715,6 +715,7 @@ mod mounts_of_tests {
             settings: &settings,
             deadline: Instant::now() + Duration::from_secs(60),
             machine: &chaos::limits::Machine::now,
+            said_when_lost: None,
         };
         test_mutants(&context, CancellationToken::new(), |_: Progress| {})
             .await

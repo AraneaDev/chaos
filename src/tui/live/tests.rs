@@ -167,3 +167,19 @@ class Order:
         assert!(words.iter().any(|row| row.contains(name)), "{words:#?}");
     }
 }
+
+#[test]
+fn there_is_no_score_when_nothing_could_be_started() {
+    let begun = begun();
+    let ids: Vec<u32> = begun.mutants.iter().map(|m| m.id).collect();
+    let mut live = Live::new(begun);
+    let reason = reason::NO_JOB;
+    let seen = Seen::from(&Outcome::NotMeasured { reason });
+    live.hear(&Heard::Outcome(ids[0], seen));
+    live.hear(&Heard::Outcome(ids[1], Seen::NotReached));
+    let count = live.count();
+    assert_eq!((count.no_result, count.not_started), (1, 1));
+    assert_eq!((count.score(), count.lowest_score()), (None, None));
+    live.hear(&Heard::Outcome(ids[0], Seen::Caught));
+    assert_eq!(live.count().score(), Some(50));
+}

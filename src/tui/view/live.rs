@@ -146,6 +146,25 @@ fn found(job: &Job, live: &Live, c: &mut Canvas, area: Rect) {
     }
 }
 
+/// What is found in the file of this name, where several are audited.
+pub fn newest(name: &Shown, live: &Live, c: &mut Canvas, area: Rect) {
+    c.panel(area, Ground::Panel, None);
+    let (x, end) = (area.x + 2, area.right() - 2);
+    let after = c.put(x, area.y + 1, end, "FOUND IN", TITLE) + 1;
+    let after = c.put(after, area.y + 1, end, name.cut_path(end - after), BOLD);
+    if after + 14 <= end {
+        c.right(after, area.y + 1, end, "newest first", QUIET);
+    }
+    let found = live.found();
+    if found.is_empty() {
+        let says = "Nothing was missed in it yet.";
+        c.put(x, area.y + 3, end, says, QUIET);
+    }
+    for (y, row) in (area.y + 3..area.bottom() - 1).zip(found) {
+        one(c, y, (x, end), 0, row, false);
+    }
+}
+
 fn one(c: &mut Canvas, y: u16, (x, end): (u16, u16), function: u16, row: &Found, is: bool) {
     let (sign, ink) = match row.kind {
         Kind::Survived => (score::MISSED, WRONG),

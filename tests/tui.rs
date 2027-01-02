@@ -34,28 +34,42 @@ struct App {
     keys: Option<File>,
     reader: Option<JoinHandle<()>>,
     is_lost: Arc<AtomicBool>,
-    /// Kept open, so that the mode can still be asked for when the app is gone.
-    terminal: OwnedFd,
+    /// The side of the app. Kept open, so that on Linux what it wrote last stays there to read.
+    terminal: Option<OwnedFd>,
     before: libc::termios,
     seen: Arc<Mutex<Vec<u8>>>,
 }
 
-fn mode(terminal: &OwnedFd) -> libc::termios {
+/// Asked through our side, which both share the mode with. When the app ends, macOS takes its side
+/// away from everybody who has it open, since the app leads the session.
+fn mode(ours: &File) -> libc::termios {
     let mut mode = MaybeUninit::uninit();
     // SAFETY: tcgetattr fills the struct when it returns 0, which is checked.
     unsafe {
-        assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()), 0);
+        assert_eq!(libc::tcgetattr(ours.as_raw_fd(), mode.as_mut_ptr()), 0);
         mode.assume_init()
     }
 }
 
+type Flags = (
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    [libc::cc_t; libc::NCCS],
+);
+
+fn flags(m: &libc::termios) -> Flags {
+    (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc)
+}
+
 impl App {
     fn start(project: &Project, vars: &[(&str, &str)]) -> App {
-        App::start_by(project, vars, None)
+        App::start_by(project, vars, &[env!("CARGO_BIN_EXE_chaos"), "tui"])
     }
 
-    /// With a script, a shell with job control runs that, and `$0` in it is the binary.
-    fn start_by(project: &Project, vars: &[(&str, &str)], script: Option<&str>) -> App {
+    /// With a shell, which has the path of the binary in `CHAOS`.
+    fn start_by(project: &Project, vars: &[(&str, &str)], program: &[&str]) -> App {
         let one_at_a_time = STARTS.lock().unwrap_or_else(|lock| lock.into_inner());
         let (mut ours, mut theirs) = (0, 0);
         let size = libc::winsize {
@@ -79,18 +93,14 @@ impl App {
             }
             (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
         };
-        let before = mode(&terminal);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_chaos"));
-        if let Some(script) = script {
-            command = Command::new("sh");
-            command.args(["-m", "-c", script, env!("CARGO_BIN_EXE_chaos")]);
-        } else {
-            command.arg("tui");
-        }
+        let before = mode(&ours);
+        let mut command = Command::new(program[0]);
+        command.args(&program[1..]);
         project.env(&mut command);
         command
             .env("TERM", "xterm-256color")
             .env("LANG", "C.UTF-8")
+            .env("CHAOS", env!("CARGO_BIN_EXE_chaos"))
             .env_remove("LC_ALL")
             .envs(vars.iter().copied())
             .stdin(terminal.try_clone().unwrap())
@@ -133,37 +143,150 @@ impl App {
             keys: Some(ours),
             reader: Some(reader),
             is_lost,
-            terminal,
+            terminal: Some(terminal),
             before,
             seen,
         }
     }
 
     fn output(&self) -> String {
-        String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+        let seen = self.seen.lock().unwrap();
+        // Without the first bytes of a letter that is still coming, or the length would change.
+        let end = match std::str::from_utf8(&seen) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => seen.len(),
+        };
+        String::from_utf8_lossy(&seen[..end]).into_owned()
     }
 
-    /// Waits for a text after the first `from` bytes, and says where the output ends then.
+    /// Waits for a text after the first `from` bytes, and says where it ends. What was drawn right
+    /// after it can have come at the same time, and a next wait must still find that.
     #[track_caller]
     fn wait_for(&self, from: usize, text: &str) -> usize {
-        let until = Instant::now() + PATIENCE;
+        // No closure: a failure has to name the line of the test.
+        match self.comes(from, text, PATIENCE) {
+            Some(end) => end,
+            None => self.misses(from, text),
+        }
+    }
+
+    /// Fails, and tells where it went wrong: whether the app is still there, whether it has read the
+    /// keys, and whether this test still hears what the app writes.
+    #[track_caller]
+    fn misses(&self, from: usize, text: &str) -> ! {
+        let id = self.child.id().to_string();
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "stat=,time=", "-p", &id]);
+        let app = ps.output().unwrap().stdout;
+        let unread = self.terminal.as_ref().map(|terminal| {
+            let mut count: libc::c_int = -1;
+            // SAFETY: the descriptor is open, and the call writes one number.
+            unsafe { libc::ioctl(terminal.as_raw_fd(), libc::FIONREAD as _, &raw mut count) };
+            count
+        });
+        // SAFETY: zeroes are valid for it, and the call only looks: the child stays to be waited for.
+        let end = unsafe {
+            let mut end = std::mem::zeroed::<libc::siginfo_t>();
+            let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, self.child.id(), &raw mut end, how);
+            (end.si_pid() != 0).then(|| (end.si_code, end.si_status()))
+        };
+        let hears = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished());
+        let output = self.output();
+        let before: Vec<char> = output.chars().rev().take(300).collect();
+        panic!(
+            "no {text:?} in {:?}\nthe app in ps: {:?}, its end: {end:?}, keys that it has not read: {unread:?}, \
+             its output is read: {hears}, the last it wrote: {:?}",
+            output.get(from..),
+            String::from_utf8_lossy(&app).trim(),
+            before.iter().rev().collect::<String>()
+        );
+    }
+
+    /// As `wait_for`, and nothing when it does not come in time.
+    fn comes(&self, from: usize, text: &str, time: Duration) -> Option<usize> {
+        let until = Instant::now() + time;
         loop {
             let output = self.output();
-            if output.get(from..).is_some_and(|new| new.contains(text)) {
-                return output.len();
+            if let Some(at) = output.get(from..).and_then(|new| new.find(text)) {
+                return Some(from + at + text.len());
             }
-            assert!(
-                Instant::now() < until,
-                "no {text:?} in {:?}",
-                output.get(from..)
-            );
+            if Instant::now() >= until {
+                return None;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Presses these keys until the text comes, as a person does. An open audit can be read again
+    /// at any moment, and then it takes no keys. So a second time has to do the same as one.
+    #[track_caller]
+    fn press_until(&mut self, keys: &str, from: usize, text: &str) -> usize {
+        for _ in 0..PATIENCE.as_secs() {
+            self.press(keys);
+            if let Some(end) = self.comes(from, text, Duration::from_secs(1)) {
+                return end;
+            }
+        }
+        self.misses(from, text);
+    }
+
+    /// Opens the question to ignore a mistake, and gives its title. When the
+    /// audit is read again between two keys, the first is refused and the second is not. Then the
+    /// question is about the mistake where the cursor was: no to that one, and once more.
+    #[track_caller]
+    fn ask_to_ignore(&mut self, keys: &str, from: usize, title: &str) -> String {
+        let mut from = from;
+        for _ in 0..PATIENCE.as_secs() {
+            let start = self.press_until(keys, from, "IGNORE MISTAKE #");
+            let end = self.wait_for(start, "\x1b");
+            let output = self.output();
+            let number = output[start..end].trim_end_matches('\x1b').trim();
+            let asked = format!("IGNORE MISTAKE #{number}");
+            if title.is_empty() || asked == title {
+                return asked;
+            }
+            self.press("\x1b");
+            // Two keys that come at once would be one with alt.
+            from = self.wait_for(end, "audit again");
+        }
+        self.misses(from, title);
+    }
+
+    /// Types it in the question, without what a second press has left there.
+    fn answer(&mut self, reason: &str) {
+        self.press(&format!("\x15{reason}\r"));
     }
 
     fn press(&mut self, keys: &str) {
         let ours = self.keys.as_mut().unwrap();
         ours.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// The shell and what it has started: the ids, the group that has the terminal, and the state.
+    fn processes(&self) -> Vec<(i32, String)> {
+        let mut ps = Command::new("ps");
+        ps.args(["-A", "-o", "pid=,ppid=,pgid=,tpgid=,stat=,wchan=,command="]);
+        let text = String::from_utf8_lossy(&ps.output().unwrap().stdout).into_owned();
+        let mut found: Vec<(i32, String)> = Vec::new();
+        let shell = self.child.id() as i32;
+        // More than once, since a child can be listed before its parent.
+        for _ in 0..3 {
+            for line in text.lines() {
+                let mut ids = line.split_whitespace().map_while(|id| id.parse().ok());
+                let (Some(pid), Some(parent)) = (ids.next(), ids.next()) else {
+                    continue;
+                };
+                let is_known = |id| found.iter().any(|(known, _)| *known == id);
+                if !is_known(pid) && (pid == shell || is_known(parent)) {
+                    found.push((pid, line.trim().to_string()));
+                }
+            }
+        }
+        found
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -196,14 +319,46 @@ impl App {
         let status = self.wait();
         let status = status.expect("the app did not end by itself");
         self.is_given_back();
+        // With nobody left on that side the reader gets to the end of what was written.
+        self.terminal = None;
+        let reader = self.reader.take().unwrap();
+        let until = Instant::now() + PATIENCE;
+        while !reader.is_finished() {
+            assert!(Instant::now() < until, "something still has the terminal");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reader.join().unwrap();
         (status, self.output())
     }
 
     #[track_caller]
     fn is_given_back(&self) {
-        let now = mode(&self.terminal);
-        let flags = |m: &libc::termios| (m.c_iflag, m.c_oflag, m.c_cflag, m.c_lflag, m.c_cc);
-        assert_eq!(flags(&now), flags(&self.before));
+        assert_eq!(flags(&self.mode()), flags(&self.before));
+        self.screen_is_given_back();
+    }
+
+    fn mode(&self) -> libc::termios {
+        mode(self.keys.as_ref().unwrap())
+    }
+
+    /// A shell that somebody types in has a mode of its own at its prompt, and may still be at it.
+    #[track_caller]
+    fn has_mode(&self, wanted: &libc::termios) {
+        // The system sets this one itself, when there is input from before a change of the mode.
+        let flags = |mode: &libc::termios| {
+            let mut mode = *mode;
+            mode.c_lflag &= !libc::PENDIN;
+            flags(&mode)
+        };
+        let until = Instant::now() + PATIENCE;
+        while flags(&self.mode()) != flags(wanted) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(flags(&self.mode()), flags(wanted));
+    }
+
+    #[track_caller]
+    fn screen_is_given_back(&self) {
         self.wait_for(0, LEAVES);
         let output = self.output();
         assert!(output.rfind(LEAVES) > output.rfind(ENTERS), "{output:?}");
@@ -240,11 +395,7 @@ fn the_app_opens_and_gives_the_terminal_back() {
     let project = Project::new();
     let mut app = App::start(&project, &[]);
     let seen = app.wait_for(0, "quit");
-    assert_ne!(
-        mode(&app.terminal).c_lflag,
-        app.before.c_lflag,
-        "no raw mode"
-    );
+    assert_ne!(app.mode().c_lflag, app.before.c_lflag, "no raw mode");
     app.press("?");
     app.wait_for(seen, "KEYS");
     app.press("\x1b");
@@ -266,11 +417,14 @@ fn a_signal_ends_it_as_the_keys_do() {
     }
 }
 
+/// Not on macOS: a shell there that runs a script does not see that a job has stopped, also when
+/// that is a small program without Chaos. The next test has the shells that people type in.
+#[cfg(not(target_os = "macos"))]
 #[test]
-fn the_shell_has_the_terminal_while_the_app_sleeps() {
+fn a_script_has_the_terminal_while_the_app_sleeps() {
     let project = Project::new();
-    let script = "\"$0\" tui; echo AWAY; sleep 1; echo AGAIN; fg";
-    let mut app = App::start_by(&project, &[], Some(script));
+    let script = "set -m; \"$CHAOS\" tui; echo AWAY; sleep 1; echo AGAIN; fg";
+    let mut app = App::start_by(&project, &[], &["sh", "-c", script]);
     app.wait_for(0, "quit");
     app.press("\x1a");
     app.wait_for(0, "AWAY");
@@ -281,6 +435,68 @@ fn the_shell_has_the_terminal_while_the_app_sleeps() {
     app.wait_for(seen, "quit");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
+}
+
+/// The shells that people type in, without their own settings, and what gives each a prompt that
+/// is known. What is typed is never the prompt itself. They must not turn on the paste mode, or it
+/// would hide whether the app has turned it off.
+const SHELLS: &[(&[&str], &str)] = &[
+    #[cfg(target_os = "macos")]
+    (
+        &["/bin/zsh", "-f", "-i"],
+        "unset zle_bracketed_paste; PS1='REA''DY> '\r",
+    ),
+    (
+        &["/bin/bash", "--norc", "--noprofile", "-i"],
+        "unset HISTFILE; bind 'set enable-bracketed-paste off'; PS1='REA''DY> '\r",
+    ),
+];
+const PROMPT: &str = "READY> ";
+
+#[test]
+fn the_shell_has_the_terminal_while_the_app_sleeps() {
+    for (shell, setup) in SHELLS {
+        let project = Project::new();
+        let mut app = App::start_by(&project, &[], shell);
+        app.press(setup);
+        app.wait_for(0, PROMPT);
+        let at_prompt = app.mode();
+        let seen = app.output().len();
+        app.press("\"$CHAOS\" tui\r");
+        let seen = app.wait_for(seen, "quit");
+        app.press("\x1a");
+        if app.comes(seen, PROMPT, PATIENCE).is_none() {
+            let (said, processes) = (app.output(), app.processes());
+            // Without Chaos, to see whether it is the shell and this terminal.
+            let mut other = App::start_by(&project, &[], shell);
+            other.press(setup);
+            let seen = other.wait_for(0, PROMPT);
+            other.press("sh -c 'kill -TSTP 0'\r");
+            let comes = other.comes(seen, PROMPT, Duration::from_secs(5)).is_some();
+            panic!(
+                "{shell:?}: no prompt in {said:?}\n\
+                 pid ppid pgid tpgid stat wchan command: {processes:#?}\n\
+                 a small program that stops gives the prompt: {comes}, {:#?}",
+                other.processes()
+            );
+        }
+        app.has_mode(&at_prompt);
+        app.screen_is_given_back();
+        let seen = app.output().len();
+        app.press("echo AW\"\"AY\r");
+        let seen = app.wait_for(seen, "AWAY");
+        app.press("fg\r");
+        // All of it is drawn again.
+        let seen = app.wait_for(seen, "quit");
+        app.press("q");
+        app.wait_for(seen, PROMPT);
+        app.has_mode(&at_prompt);
+        app.screen_is_given_back();
+        // It ends with the code of the app.
+        app.press("exit\r");
+        let status = app.wait().expect("the shell did not end");
+        assert_eq!(status.code(), Some(0), "{shell:?}: {status}");
+    }
 }
 
 /// Without a shell nothing could wake it, as when a terminal window starts it itself.
@@ -335,9 +551,8 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     app.wait_for(0, "no audit yet");
     app.press("a");
     app.wait_for(0, "WHAT THE TESTS MISS");
-    app.press("i");
-    app.wait_for(0, "IGNORE MISTAKE");
-    app.press("Mine.\r");
+    let title = app.ask_to_ignore("i", 0, "");
+    app.answer("Mine.");
     app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let mine = std::fs::read_to_string(&file).unwrap();
@@ -348,11 +563,11 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     // The question is open when the other one is written.
     let seen = app.output().len();
     // The cursor went on, and the same change is the first again.
-    app.press("\x1b[H");
-    app.press("i");
-    app.wait_for(seen, ".chaos/ignored.json");
+    app.ask_to_ignore("\x1b[Hi", seen, &title);
     std::fs::write(&file, mine.replace("Mine.", "Theirs.")).unwrap();
-    app.press("Mine.\r");
+    app.answer("Mine.");
+    // The list behind the question can show the other reason too, and that is not the answer.
+    app.wait_for(seen, "This is ignored already");
     app.wait_for(seen, "Theirs.");
     assert!(std::fs::read_to_string(&file).unwrap().contains("Theirs."));
     // Now it is known, so another enter replaces it.
@@ -363,9 +578,7 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     // And what is written elsewhere shows without a key. Below the ignored one is a note.
     let seen = app.wait_for(seen, "READING THE AUDIT");
     let seen = app.wait_for(seen, "WHAT THE TESTS MISS");
-    app.press("\x1b[F");
-    app.press("\x1b[A");
-    app.wait_for(seen, "Mine.");
+    app.press_until("\x1b[F\x1b[A", seen, "Mine.");
     let seen = app.output().len();
     std::fs::write(&file, mine.replace("Mine.", "Somebody else.")).unwrap();
     app.wait_for(seen, "Somebody else.");
@@ -418,19 +631,15 @@ fn a_change_is_ignored_and_comes_back() {
     app.press("a");
     // Its places are there once the run has been read.
     app.wait_for(0, "WHAT THE TESTS MISS");
-    app.press("i");
-    app.wait_for(0, "IGNORE MISTAKE");
-    app.press("Nobody orders for exactly 100.\r");
+    app.ask_to_ignore("i", 0, "");
+    app.answer("Nobody orders for exactly 100.");
     let seen = app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("Nobody orders for exactly 100."), "{text}");
     app.wait_for(seen, "IGNORED");
     // Below the ignored one is a note about the changes that were left out.
-    app.press("\x1b[F");
-    app.press("\x1b[A");
-    app.press("u");
-    app.wait_for(seen, "BRING BACK");
+    app.press_until("\x1b[F\x1b[Au", seen, "BRING BACK");
     app.press("y");
     app.wait_for(seen, "Brought back 1 mistake");
     let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -593,8 +802,8 @@ fn a_file_that_cannot_be_read_as_code_is_named_with_its_reason() {
     app.wait_for(0, "AUDIT 2 FILES?");
     app.press("y");
     let seen = app.wait_for(0, "could not be audited");
-    app.press("\x1b[F");
-    app.wait_for(seen, "WHY IT FAILED");
+    // The files can still get another order after the first press.
+    app.press_until("\x1b[F", seen, "WHY IT FAILED");
     app.wait_for(seen, "broken.py");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));
@@ -611,8 +820,9 @@ fn a_broken_settings_file_is_on_the_screen() {
     app.wait_for(0, "config.toml");
     app.wait_for(0, "press r");
     app.press("r");
-    std::fs::write(&file, good).unwrap();
+    // The first one can still read it, and then the second one has nothing new to draw.
     let seen = app.output().len();
+    std::fs::write(&file, good).unwrap();
     app.press("r");
     app.wait_for(seen, "price.py");
     app.press("q");

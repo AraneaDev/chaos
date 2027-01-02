@@ -5,6 +5,7 @@ use super::lane::{Halt, Lane, Start};
 use super::reason;
 use super::trial::{KnownTest, Step, Trial};
 use crate::mutant::Outcome;
+use crate::process::Signal;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
 use std::time::Instant;
@@ -61,6 +62,90 @@ pub async fn in_shared_session(
     }
 }
 
+/// Starts the session of a mutant, or gives the reason why that proves nothing.
+///
+/// A start that a signal ends, or that ends or hangs without a word about what is broken, can have a
+/// cause of its own on a busy machine. It is the work of the mutant when one without the mutant
+/// starts right after it, and the next one with it goes wrong in the same way. In that order, so that
+/// a cause that lasts for some time stops the one without it too. When the second one with the
+/// mutant starts, the tests tell.
+async fn start(
+    lane: &mut Lane<'_>,
+    mutant: u32,
+    reruns_left: &mut usize,
+) -> Result<Result<Start, &'static str>, Halt> {
+    let limit = lane.start_limit();
+    let first = lane.start_own(mutant, limit, &mut 0).await?;
+    let Some(how) = Wrong::of(&first) else {
+        return Ok(Ok(first));
+    };
+    if let Wrong::Signal(signal) = how {
+        if *reruns_left == 0 {
+            return Ok(Err(reason::stopped(signal)));
+        }
+        *reruns_left -= 1;
+    }
+    let lost = |lane: &Lane<'_>| {
+        let what = match how {
+            Wrong::Hung => "pytest took too long to load the tests",
+            _ => "pytest ended while it loaded the tests",
+        };
+        let (status, text) = match &first {
+            Start::Broken {
+                unexplained, text, ..
+            } => (unexplained.clone(), text.as_str()),
+            Start::Stopped(Signal::Number(signal)) => (Some(format!("signal {signal}")), ""),
+            _ => (None, ""),
+        };
+        lane.env().note_lost(mutant, what, status.as_deref(), text);
+    };
+    if !lane.starts_without_mutant().await? {
+        lost(lane);
+        return Ok(Err(match how {
+            Wrong::Signal(signal) => reason::stopped(signal),
+            _ => reason::NO_START_WITHOUT,
+        }));
+    }
+    let second = lane.start_own(mutant, limit, &mut 0).await?;
+    let again = Wrong::of(&second);
+    if again.as_ref() == Some(&how) && how != Wrong::Signal(Signal::Unknown) {
+        return Ok(Ok(match second {
+            Start::Stopped(signal) => Start::Broken {
+                text: String::new(),
+                places: Vec::new(),
+                signal: Some(signal),
+                unexplained: None,
+            },
+            second => second,
+        }));
+    }
+    lost(lane);
+    Ok(match again {
+        None => Ok(second),
+        Some(Wrong::Signal(signal)) => Err(reason::stopped(signal)),
+        Some(_) => Err(reason::TWO_WAYS),
+    })
+}
+
+/// How a start went wrong when nothing tells that the project is broken.
+#[derive(PartialEq, Eq)]
+enum Wrong {
+    Ended(String),
+    Signal(Signal),
+    Hung,
+}
+
+impl Wrong {
+    fn of(start: &Start) -> Option<Wrong> {
+        match start {
+            Start::Broken { unexplained, .. } => unexplained.clone().map(Wrong::Ended),
+            Start::Stopped(signal) => Some(Wrong::Signal(*signal)),
+            Start::TimedOut => Some(Wrong::Hung),
+            Start::Ready | Start::Failed(_) => None,
+        }
+    }
+}
+
 /// Tests a mutant that is reached while the project loads, so it has to be active from the
 /// start of a session.
 pub async fn in_own_session(
@@ -75,7 +160,11 @@ pub async fn in_own_session(
     // The start and the first job together.
     let limit = normal + 3 * lane.start_time();
     let end = Instant::now() + limit;
-    let outcome = match lane.start_own(mutant, limit, trial.reruns_left()).await? {
+    let started = match start(lane, mutant, trial.reruns_left()).await? {
+        Ok(started) => started,
+        Err(reason) => return Ok(Tested::not_measured(reason)),
+    };
+    let outcome = match started {
         Start::Ready => None,
         Start::Broken { places, .. } => {
             let test = places.into_iter().next();
@@ -87,7 +176,11 @@ pub async fn in_own_session(
             return Ok(Tested::not_measured(reason::stopped(signal)));
         }
         Start::TimedOut => Some(Outcome::TimedOut),
-        Start::Failed(_) => return Ok(Tested::not_measured(reason::NO_SESSION)),
+        Start::Failed(text) => {
+            let what = "pytest could not be started";
+            lane.env().note_lost(mutant, what, None, &text);
+            return Ok(Tested::not_measured(reason::NO_SESSION));
+        }
     };
     if let Some(outcome) = outcome {
         return Ok(Tested {

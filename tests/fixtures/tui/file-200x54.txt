@@ -1,0 +1,54 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                                                                                                         audited 2h ago
+
+   ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
+     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
+
+
+
+      WHAT THE TESTS MISS                                                              THE MISTAKE                                                                 line 23, in Discount.discount()
+
+      Discount.discount()                                                     3        16            private Clock $clock,
+   ▌  ×   23  exactly 65 goes unnoticed                                                17            private Prices $prices,
+      ×   24  0.9 can be another number                                                18        ) {}
+                                                                                       19
+      Discount.isMember()                                                     2        20        /** Lower price for older customers. */
+      ×   38  && can be ||                                                             21        public function discount(int $age, float $sum): float
+      ×   38  && $user->active() can be left out                                       22        {
+                                                                                       23  -         if ($age > 65) {                                                                    your code
+      Discount.refund()                                                       3            +         if ($age >= 65) {                                                                 the mistake
+      ○   43  no test calls this function                                              24                return $sum * 0.9;
+                                                                                       25            }
+      IGNORED                                                                 1        26
+      ·   33  100 can be another number                                                27            return $sum;
+                                                                                       28        }
+      GONE SINCE THE AUDIT                                                    1        29
+      ·   12  12 can be 13                                                             30        /** Steps of ten, for the price list. */
+                                                                                       31        public function steps(): array
+      NOTES                                                                   1        32        {
+      The folder `var` is not copied, because git ignores it.                          33            return range(0, 100, 10);
+                                                                                       34        }
+                                                                                       35
+                                                                                       36        public function isMember(User $user): bool
+
+                                                                                       With this mistake, 4 tests ran here and still passed.
+
+
+                                                                                    ▌
+                                                                                    ▌  WRITE THIS TEST
+                                                                                    ▌
+                                                                                    ▌  1  Call discount() so that $age is exactly 65, and check what it returns.
+                                                                                    ▌
+                                                                                    ▌  2  Press v here. Only the 9 mistakes that are not caught are tried again.
+                                                                                    ▌
+                                                                                    ▌
+                                                                                    ▌
+                                                                                    ▌
+                                                                                    ▌
+                                                                                    ▌
+                                                                                    ▌
+
+
+     v verify with a new test     a audit again   i ignore   esc back                                                                                                                      ? all keys
+

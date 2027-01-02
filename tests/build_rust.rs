@@ -629,7 +629,12 @@ fn a_killed_chaos_leaves_no_folder() {
     other.kill().unwrap();
     other.wait().unwrap();
     drop(BuildFolder::create(tmp.path()).unwrap());
-    assert_eq!(folders(), [own.path().parent().unwrap()]);
+    // On a Mac the folder for temporary files is a link.
+    let left: Vec<_> = (folders().iter())
+        .map(|folder| folder.canonicalize().unwrap())
+        .collect();
+    let own = own.path().parent().unwrap().canonicalize().unwrap();
+    assert_eq!(left, [own]);
 }
 
 #[tokio::test]
