@@ -534,12 +534,12 @@ def _fork(waiting, request):
         pid = os.fork()
     except OSError as error:
         os.close(output)
-        waiting.send({"failed": str(error)})
+        waiting.send({"failed": f"fork: {error}"})
         return None
     if pid == 0:
         try:
             os.setpgid(0, 0)
-            _die_with(parent)
+            _die_with(parent, output)
             if seeded is not None:
                 random.setstate(seeded)
             os.dup2(output, 1)
@@ -549,6 +549,9 @@ def _fork(waiting, request):
                 os.close(handle)
             waiting.socket.close()
         except BaseException:
+            import traceback
+
+            _say_to(output, traceback.format_exc())
             os._exit(70)
         return 0
     # Both sides do this, so that the group exists whoever comes first.
@@ -578,12 +581,23 @@ def _find_prctl():
 _prctl = None
 
 
-def _die_with(parent):
+def _say_to(output, text):
+    """Writes to the output of a session, which has become that of the process or not yet."""
+    for file in (output, 2):
+        try:
+            os.write(file, text.encode("utf-8", "replace"))
+            return
+        except OSError:
+            pass
+
+
+def _die_with(parent, output):
     """As Chaos asks for its own children: ended by Linux when this parent ends. The plugin
     clears it once it has its connection."""
     set_parent_death_signal = 1
     _prctl(set_parent_death_signal, 9, 0, 0, 0)
     if os.getppid() != parent:
+        _say_to(output, "the waiting process was gone before the session had started\n")
         os._exit(1)
 
 

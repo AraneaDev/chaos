@@ -123,6 +123,25 @@ struct Table {
     /// pytest is gone, so no job can start any more.
     ended: bool,
     orphans: Orphans,
+    /// What went wrong with the connections, for when a job fails.
+    errors: Vec<String>,
+}
+
+impl Table {
+    /// Why a job failed, with what went wrong before.
+    fn failed(&self, reason: &str) -> JobEnd {
+        let reason = std::iter::once(reason).chain(self.errors.iter().map(String::as_str));
+        JobEnd::Failed {
+            reason: reason.collect::<Vec<&str>>().join("\n"),
+        }
+    }
+
+    fn note(&mut self, error: String) {
+        self.errors.push(error);
+        // The last ones are about the job that fails.
+        let many = self.errors.len().saturating_sub(5);
+        self.errors.drain(..many);
+    }
 }
 
 /// What can still run when pytest is gone.
@@ -143,6 +162,9 @@ struct Entry {
     end: oneshot::Sender<JobEnd>,
 }
 
+/// How long to wait after a connection that could not be accepted.
+const AFTER_ERROR: std::time::Duration = std::time::Duration::from_millis(10);
+
 const PYTEST_GONE: &str = "the pytest process that runs the jobs has ended";
 
 impl Jobs {
@@ -162,19 +184,31 @@ impl Jobs {
             mut lines,
             mut write,
         } = main.0;
+        let table = Arc::clone(&jobs);
         tasks.spawn(async move {
             while let Some(line) = to_send.recv().await {
                 // When this fails the reader below sees the end of the connection too.
-                if write.write_all(line.as_bytes()).await.is_err() {
+                if let Err(error) = write.write_all(line.as_bytes()).await {
+                    table.note(format!("writing to pytest: {error}"));
                     break;
                 }
             }
         });
         let table = Arc::clone(&jobs);
         tasks.spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(MainMessage::Exit { job, status, left }) = serde_json::from_str(&line) {
-                    table.finish(job, status, left);
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        let message = serde_json::from_str(&line);
+                        if let Ok(MainMessage::Exit { job, status, left }) = message {
+                            table.finish(job, status, left);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        table.note(format!("reading from pytest: {error}"));
+                        break;
+                    }
                 }
             }
             table.pytest_gone();
@@ -183,11 +217,23 @@ impl Jobs {
         tasks.spawn(async move {
             // A set, so that the connections of the children close together with this task.
             let mut children = JoinSet::new();
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        // About one connection that broke off, or a shortage of files that
+                        // passes. The jobs after this one need the listener.
+                        table.note(format!("accepting the connection of a job: {error}"));
+                        tokio::time::sleep(AFTER_ERROR).await;
+                        continue;
+                    }
+                };
                 let table = Arc::clone(&table);
                 children.spawn(async move {
                     // A child that breaks off has an exit status, which says more.
-                    let _ = table.talk_to_child(Connection::new(stream)).await;
+                    if let Err(error) = table.talk_to_child(Connection::new(stream)).await {
+                        table.note(format!("the connection of a job: {error}"));
+                    }
                 });
                 while children.try_join_next().is_some() {}
             }
@@ -202,7 +248,7 @@ impl Jobs {
         table.last += 1;
         let number = table.last;
         if table.ended {
-            let _ = sender.send(failed(PYTEST_GONE));
+            let _ = sender.send(table.failed(PYTEST_GONE));
         } else {
             table.running.insert(
                 number,
@@ -227,6 +273,10 @@ impl Jobs {
             end,
             ended: false,
         }
+    }
+
+    fn note(&self, error: String) {
+        self.table.lock().unwrap().note(error);
     }
 
     /// Asks pytest to end in the usual way.
@@ -304,7 +354,10 @@ impl Jobs {
                     };
                     JobEnd::Died { status, at }
                 }
-                (None, None) => failed(&format!("the process of the job {status}")),
+                (None, None) => {
+                    let table = self.table.lock().unwrap();
+                    table.failed(&format!("the process of the job {status}"))
+                }
             };
             // Nobody listens when the future of `Session::run` was dropped.
             let _ = entry.end.send(end);
@@ -321,7 +374,8 @@ impl Jobs {
             if let Some(process) = entry.process {
                 self.table.lock().unwrap().orphans.jobs.push(process);
             }
-            let _ = entry.end.send(failed(PYTEST_GONE));
+            let end = self.table.lock().unwrap().failed(PYTEST_GONE);
+            let _ = entry.end.send(end);
         }
     }
 }

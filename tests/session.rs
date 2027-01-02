@@ -904,6 +904,30 @@ async fn project_that_hangs_while_loading_can_be_stopped() {
 }
 
 #[tokio::test]
+async fn job_that_cannot_reach_chaos_tells_which_step_went_wrong() {
+    // The process of the first job looks for the connection in the wrong place.
+    let world = Files::with_tests(
+        "import chaos_plugin, os, socket\n\ndone = []\n\n\
+         def wrong():\n    real = socket.socket.connect\n    \
+         def connect(self, place):\n        real(self, place + '-gone')\n    \
+         if not done:\n        socket.socket.connect = connect\n\n\
+         os.register_at_fork(after_in_child=wrong, after_in_parent=lambda: done.append(1))\n\n\
+         def test_fine():\n    pass\n",
+    )
+    .world();
+    let session = world.start().await;
+    let JobEnd::Failed { reason } = end_of(&session, 0, &["test_fine"]).await else {
+        panic!("it has no connection");
+    };
+    for part in ["exit code 70", "self.socket.connect", "FileNotFoundError"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    let end = end_of(&session, 0, &["test_fine"]).await;
+    assert!(matches!(end, JobEnd::Done(_)), "{end:?}");
+    session.close().await;
+}
+
+#[tokio::test]
 async fn jobs_end_when_the_pytest_process_is_killed() {
     let world = Files::with_tests(ENDLESS).world();
     let session = world.start().await;

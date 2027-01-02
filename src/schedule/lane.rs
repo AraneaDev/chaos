@@ -72,10 +72,10 @@ impl<'a> Env<'a> {
             false => format!(" ({})", known.join(", ")),
         };
         let lost = format!("{what}{place}{known}. That says nothing about the change.");
-        if cfg!(debug_assertions) {
-            SAID_WHEN_LOST.keep(format!("{lost}\n{text}"));
+        SAID_WHEN_LOST.keep(|| format!("{lost}\n{text}"));
+        if mutant != 0 {
+            self.lost.lock().unwrap().push(lost);
         }
-        self.lost.lock().unwrap().push(lost);
     }
 
     /// A note for each of the first of them.
@@ -131,10 +131,12 @@ pub static SAID_WHEN_LOST: Said = Said(Mutex::new(Vec::new()));
 pub struct Said(Mutex<Vec<String>>);
 
 impl Said {
-    fn keep(&self, text: String) {
-        let mut all = self.0.lock().unwrap();
-        all.truncate(20);
-        all.insert(0, text);
+    fn keep(&self, text: impl FnOnce() -> String) {
+        if cfg!(debug_assertions) {
+            let mut all = self.0.lock().unwrap();
+            all.truncate(40);
+            all.insert(0, text());
+        }
     }
 
     pub fn take(&self) -> Vec<String> {
@@ -387,6 +389,12 @@ impl<'a> Lane<'a> {
         let (result, halt) = (run.result, run.halt);
         let took = began.elapsed();
         let was_forked = warm.is_some();
+        if let Err(error) = &result {
+            let way = if was_forked { "forked" } else { "started anew" };
+            SAID_WHEN_LOST.keep(|| {
+                format!("a session with {active} on, {way}, did not start after {took:?}: {error}")
+            });
+        }
         if let Err(SessionError::NotForked(text)) = &result {
             let reason = if text == LEFT_FILES {
                 unusable::FILES
@@ -799,8 +807,12 @@ impl<'a> Lane<'a> {
                 }
                 Ended::Done(result)
             }
-            JobEnd::Died { mut at, .. } => {
+            JobEnd::Died { mut at, status } => {
                 self.env.only_tested(reached_by(&mut at.finished));
+                if at.before_first {
+                    let what = "A job ended before its first test";
+                    self.env.note_lost(active, what, Some(&status), "");
+                }
                 Ended::Died(at)
             }
             JobEnd::Failed { reason } => {
@@ -813,7 +825,7 @@ impl<'a> Lane<'a> {
                     self.env.warm.turn_off(Some(why::NOT_FORKED));
                     self.close_warm().await;
                 }
-                if active != 0 {
+                {
                     let (status, output) = match &mut self.session {
                         Some(opened) if opened.session.ended() => opened.session.last_words().await,
                         _ => (None, String::new()),

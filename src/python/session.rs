@@ -315,9 +315,13 @@ impl Session {
 
         let answer = {
             let first = async {
-                let (stream, _) = listener.accept().await?;
+                let step = |step: &str, error: io::Error| {
+                    io::Error::new(error.kind(), format!("{step}: {error}"))
+                };
+                let accepted = listener.accept().await;
+                let (stream, _) = accepted.map_err(|e| step("accepting its connection", e))?;
                 let mut main = MainConnection::new(stream);
-                let message = main.next().await;
+                let message = main.next().await.map_err(|e| step("reading", e));
                 io::Result::Ok((main, message))
             };
             tokio::pin!(first);
