@@ -7,7 +7,7 @@ use crate::process::Signal;
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::schedule::Failure;
 use crate::schedule::bounds::{Halt, Run};
-use crate::schedule::signals::{Judge, Verdict};
+use crate::schedule::signals::{Judge, Verdict, short_of};
 use crate::typescript::instrument::Instrumented;
 use crate::typescript::session::{
     EXTRA_TIME, FirstRun, JobEnd, Options, Session, SessionError, State, TestFiles, TestId,
@@ -91,6 +91,8 @@ pub struct Ran {
     /// The signal that stopped it, when it could not run again. Then `end` says nothing about a
     /// mutant or about the tests.
     pub stopped_by: Option<Signal>,
+    /// The session of a mutant ended or hung while it started, and nothing said why.
+    is_lost_start: bool,
 }
 
 impl Ran {
@@ -99,6 +101,14 @@ impl Ran {
             end,
             took,
             stopped_by: None,
+            is_lost_start: false,
+        }
+    }
+
+    fn lost_start(end: JobEnd) -> Ran {
+        Ran {
+            is_lost_start: true,
+            ..Ran::new(end, Duration::ZERO)
         }
     }
 }
@@ -378,7 +388,9 @@ impl<'a> Lane<'a> {
     /// stopped twice: `Ran::stopped_by` says so.
     ///
     /// When its time is up before a test has ended and before the mutant was reached, something
-    /// else can have kept the tests waiting, so that runs again once too.
+    /// else can have kept the tests waiting, so that runs again once too. So does a session that
+    /// ends or hangs while it starts with a mutant, and says nothing about it: only when one without
+    /// the mutant starts right after it and the next one with it does the same, it is the mutant.
     pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
         let mut judge = match job.reruns_left {
             Some(left) => Judge::of_a_mutant(left.load(Ordering::Relaxed)),
@@ -386,6 +398,7 @@ impl<'a> Lane<'a> {
         };
         let mut stops = Vec::new();
         let mut has_hung = job.mutant.is_none();
+        let mut lost: Option<JobEnd> = None;
         let ran = loop {
             let mut ran = self.run_to_failure(job).await?;
             if let JobEnd::TimedOut {
@@ -400,6 +413,26 @@ impl<'a> Lane<'a> {
                 continue;
             }
             let signal = ran.end.signal();
+            if ran.is_lost_start && signal.is_none() {
+                match &lost {
+                    None => {
+                        lost = Some(ran.end);
+                        if !self.starts_without_mutant().await? {
+                            break failed(
+                                "no session starts without the mutant either".to_string(),
+                            );
+                        }
+                        self.in_new_session(&mut job);
+                        continue;
+                    }
+                    Some(first) if *first != ran.end => {
+                        let text =
+                            format!("a session went wrong in two ways: {first:?}, {:?}", ran.end);
+                        break failed(text);
+                    }
+                    Some(_) => {}
+                }
+            }
             match judge.judge(signal) {
                 Verdict::Stands => {
                     let is_met = matches!(ran.end, JobEnd::Died { met: true, .. });
@@ -417,6 +450,10 @@ impl<'a> Lane<'a> {
                 }
                 Verdict::RunAgain => {
                     stops.extend(signal);
+                    if ran.is_lost_start && !self.starts_without_mutant().await? {
+                        ran.stopped_by = signal;
+                        break ran;
+                    }
                     if let Some(left) = job.reruns_left {
                         left.store(*judge.reruns_left(), Ordering::Relaxed);
                     }
@@ -432,6 +469,11 @@ impl<'a> Lane<'a> {
             }
         }
         Ok(ran)
+    }
+
+    /// Whether a session without a mutant starts now.
+    async fn starts_without_mutant(&mut self) -> Result<bool, Halt> {
+        Ok(matches!(self.open_for(0, Where::New).await?, Start::Ready))
     }
 
     /// There everything has to be compiled again, which takes longer.
@@ -464,12 +506,24 @@ impl<'a> Lane<'a> {
                     finished,
                     met,
                 };
-                return Ok(Ran::new(end, Duration::ZERO));
+                return Ok(Ran {
+                    is_lost_start: active != 0,
+                    ..Ran::new(end, Duration::ZERO)
+                });
             }
-            // With a mutant that the config loads this is what the mutant does.
-            Start::Broken(
-                SessionError::Load(..) | SessionError::Ended { .. } | SessionError::Run(..),
-            ) if active != 0 => {
+            Start::Broken(SessionError::Ended { status, .. }) if active != 0 => {
+                let (finished, met) = (Vec::new(), true);
+                return Ok(Ran::lost_start(JobEnd::Died {
+                    status,
+                    finished,
+                    met,
+                }));
+            }
+            // With a mutant that the config loads this is what the mutant does, unless the machine
+            // was short of something.
+            Start::Broken(SessionError::Load(_, text) | SessionError::Run(_, text))
+                if active != 0 =>
+            {
                 let status = "the config does not load".to_string();
                 let (finished, met) = (Vec::new(), true);
                 let end = JobEnd::Died {
@@ -477,12 +531,14 @@ impl<'a> Lane<'a> {
                     finished,
                     met,
                 };
-                return Ok(Ran::new(end, Duration::ZERO));
+                return Ok(Ran {
+                    is_lost_start: short_of(&text).is_some(),
+                    ..Ran::new(end, Duration::ZERO)
+                });
             }
             Start::TimedOut if active != 0 => {
                 let (finished, met) = (Vec::new(), true);
-                let end = JobEnd::TimedOut { finished, met };
-                return Ok(Ran::new(end, Duration::ZERO));
+                return Ok(Ran::lost_start(JobEnd::TimedOut { finished, met }));
             }
             Start::Broken(error) => return Ok(failed(error.to_string())),
             Start::TimedOut => return Ok(failed("Node took too long to start".to_string())),

@@ -1861,7 +1861,71 @@ async fn stops_at(moment: &str, signal: &str, when: &str) -> World {
     World::new(5, &files).await.only(&TWO)
 }
 
-/// How many sessions of `stops_at` have started.
+/// A project whose config loads the source, and ends Node or keeps it with `end` in the sessions of
+/// the one mutant whose `number` from 1 `when` is about. With `too` also in the first session without
+/// it after that.
+async fn lost_in_the_config(major: u32, end: &str, when: &str, too: bool) -> World {
+    let config = format!(
+        "import {{ existsSync, writeFileSync }} from 'node:fs';\n\
+         import {{ discount }} from './src/price';\n\
+         if (discount(100) !== 100) {{\n\
+           let number = 1;\n\
+           while (existsSync(`OUTSIDE/start-${{number}}`)) number += 1;\n\
+           writeFileSync(`OUTSIDE/start-${{number}}`, '');\n\
+           if ({when}) {end};\n\
+         }} else if (existsSync('OUTSIDE/start-1') && !existsSync('OUTSIDE/without')) {{\n\
+           writeFileSync('OUTSIDE/without', '');\n\
+           if ({too}) process.reallyExit(3);\n\
+         }}\n\
+         export default {{}};\n"
+    );
+    let files = [
+        ("tests/price.test.ts", TESTS),
+        ("vitest.config.ts", config.as_str()),
+    ];
+    World::new(major, &files).await.only(&TWO[..1])
+}
+
+#[tokio::test]
+async fn a_mutant_is_caught_by_the_end_of_its_session_only_when_it_ends_again() {
+    let (from, to) = TWO[0];
+    for major in VERSIONS {
+        for (end, caught) in [
+            ("process.reallyExit(3)", 'K'),
+            ("process.kill(process.pid, 'SIGSEGV')", 'K'),
+            ("for (;;);", 'T'),
+        ] {
+            if caught == 'T' && major != 5 {
+                // Each of these takes until its limit.
+                continue;
+            }
+            for (when, expected, count) in [("number === 1", 'S', 2), ("true", caught, 2)] {
+                let what = format!("vitest {major}: {end} when {when}");
+                let mut world = lost_in_the_config(major, end, when, false).await;
+                let results = world.audit().await.unwrap();
+                let outcome = world.outcome(&results, from, to);
+                assert_eq!(letter(outcome), expected, "{what}: {outcome:?}");
+                assert_eq!(starts(&world), count, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_ends_without_the_mutant_too_is_not_a_kill() {
+    let (from, to) = TWO[0];
+    for end in [
+        "process.reallyExit(3)",
+        "process.kill(process.pid, 'SIGKILL')",
+    ] {
+        let mut world = lost_in_the_config(5, end, "number === 1", true).await;
+        let results = world.audit().await.unwrap();
+        let outcome = world.outcome(&results, from, to);
+        assert!(!"KT".contains(letter(outcome)), "{end}: {outcome:?}");
+    }
+}
+
+/// How many sessions of `stops_at` or `lost_in_the_config` have started.
 fn starts(world: &World) -> usize {
     (1..)
         .take_while(|number| world.base().join(format!("start-{number}")).exists())
