@@ -299,6 +299,7 @@ impl Jobs {
                 (None, None) if signal_of(&status).is_some() => {
                     let at = Unfinished {
                         signal: signal_of(&status),
+                        before_first: true,
                         ..Unfinished::default()
                     };
                     JobEnd::Died { status, at }

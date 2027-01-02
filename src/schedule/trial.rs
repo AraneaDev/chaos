@@ -451,8 +451,7 @@ mod tests {
     fn after(finished: Vec<TestResult>) -> Unfinished {
         Unfinished {
             finished,
-            lost_process: false,
-            signal: None,
+            ..Unfinished::default()
         }
     }
 
@@ -863,7 +862,7 @@ mod tests {
         halfway.record(Ended::Died(Unfinished {
             finished: vec![pass("a")],
             lost_process: true,
-            signal: None,
+            ..Unfinished::default()
         }));
         halfway.record_check(false);
         halfway.record(done(vec![pass("b")]));

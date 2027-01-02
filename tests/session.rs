@@ -1332,6 +1332,31 @@ async fn job_whose_process_is_stopped_before_its_first_test_says_which_signal() 
     session.close().await;
 }
 
+/// No test did anything yet, so the change did not make one of them hang.
+#[tokio::test]
+async fn job_that_is_cancelled_before_its_first_test_says_that_none_had_started() {
+    let files = Files::with_tests("def test_fine():\n    pass\n");
+    files.write(
+        "conftest.py",
+        "import os, time\n\n\
+         # As a machine that stands still right after the fork of a job.\n\
+         os.register_at_fork(after_in_child=lambda: time.sleep(60))\n",
+    );
+    let world = files.world();
+    let session = world.start().await;
+    let stop = CancellationToken::new();
+    let (end, ()) = tokio::join!(
+        session.run(job(&session, 0, &["test_fine"]), stop.clone()),
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.cancel();
+        }
+    );
+    assert!(matches!(end, JobEnd::Stopped { at: None }), "{end:?}");
+    assert!(!session.ended());
+    session.close().await;
+}
+
 #[tokio::test]
 async fn job_that_is_stopped_halfway_keeps_what_it_knew() {
     let world = Files::with_tests(

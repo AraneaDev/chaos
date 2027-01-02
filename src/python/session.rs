@@ -183,6 +183,8 @@ pub struct Unfinished {
     pub lost_process: bool,
     /// The signal that ended the process, when it was one.
     pub signal: Option<Signal>,
+    /// Not even the first test had started, so its end says nothing of the tests.
+    pub before_first: bool,
 }
 
 /// The status of a process that has ended when nobody knows how. `chaos_warm.py` says it too.
@@ -452,7 +454,9 @@ impl Session {
                 running.cancel();
                 // A pytest that no longer reacts must not keep Chaos waiting.
                 match tokio::time::timeout(JOB_END_TIME, running.end()).await {
-                    Ok(JobEnd::Died { at, .. }) => JobEnd::Stopped { at: Some(at) },
+                    Ok(JobEnd::Died { at, .. }) if !at.before_first => {
+                        JobEnd::Stopped { at: Some(at) }
+                    }
                     // It had just ended, so there is a result after all.
                     Ok(JobEnd::Done(result)) => JobEnd::Done(result),
                     Ok(_) => JobEnd::Stopped { at: None },
