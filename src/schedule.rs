@@ -31,8 +31,6 @@ use beside::ask_beside_others;
 use confirm::{Noticed, ToConfirm, confirm};
 use first_run::first_run;
 use flaky::settle_flaky;
-#[doc(hidden)]
-pub use lane::SAID_WHEN_LOST;
 use lane::{Env, Lane};
 use mutants::Tested;
 use rest::try_rest;
@@ -72,6 +70,9 @@ pub struct Context<'a> {
     pub deadline: Instant,
     /// Asked for often. `Machine::now`, except in tests.
     pub machine: &'a (dyn Fn() -> Machine + Sync),
+    /// Gets all that was said when a start or a job went wrong by itself. Only for the tests of
+    /// Chaos, because it can hold what may not be in a report.
+    pub said_when_lost: Option<&'a Mutex<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

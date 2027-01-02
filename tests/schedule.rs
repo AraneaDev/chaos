@@ -298,6 +298,7 @@ impl Unanswered {
         result: &Result<Results, Failure>,
         mutants: &[Mutant],
         told: &Told<F>,
+        said: Vec<String>,
     ) -> Unanswered {
         let outcomes = result.iter().flat_map(|results| &results.outcomes);
         let changes = outcomes.filter_map(|(id, outcome)| {
@@ -309,15 +310,14 @@ impl Unanswered {
             let name = mutants.iter().find(|m| m.id == *id).map(label);
             let (tries, took) = told.tried(*id);
             Some(format!(
-                "{}: {}, {reason} (tried {tries} times, the last time took {took:?})",
+                "{id}, {}: {}, {reason} (tried {tries} times, the last time took {took:?})",
                 name.unwrap_or_default(),
                 word(outcome),
             ))
         });
-        let lost = chaos::schedule::SAID_WHEN_LOST.take();
         Unanswered {
             audit,
-            changes: changes.chain(lost).collect(),
+            changes: changes.chain(said).collect(),
         }
     }
 }
@@ -498,6 +498,7 @@ impl Sample {
         let sandboxes = self.sandboxes();
         let seen = RefCell::new(Vec::new());
         let began = Instant::now();
+        let said = std::sync::Mutex::new(Vec::new());
         let context = Context {
             project: &project,
             sandbox: &sandbox,
@@ -509,6 +510,7 @@ impl Sample {
             settings: &settings,
             deadline: began + settings.time_limit,
             machine: run.machine,
+            said_when_lost: Some(&said),
         };
         let told = Told::new(|progress| {
             seen.borrow_mut().push(progress);
@@ -516,7 +518,7 @@ impl Sample {
         });
         let result = test_mutants(&context, stop, &told).await;
         let name = format!("{file} with {:?} as warm start", run.warm);
-        let unanswered = Unanswered::of(name, &result, &mutants, &told);
+        let unanswered = Unanswered::of(name, &result, &mutants, &told, said.into_inner().unwrap());
         told.check(&result);
         drop(told);
         let took = began.elapsed();

@@ -237,6 +237,7 @@ pub async fn audit_with(
         settings: &settings,
         deadline: began + settings.time_limit,
         machine: &Machine::now,
+        said_when_lost: None,
     };
     let results = test_mutants(&context, CancellationToken::new(), |_: Progress| {})
         .await

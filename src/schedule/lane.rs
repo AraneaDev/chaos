@@ -72,9 +72,15 @@ impl<'a> Env<'a> {
             false => format!(" ({})", known.join(", ")),
         };
         let lost = format!("{what}{place}{known}. That says nothing about the change.");
-        SAID_WHEN_LOST.keep(|| format!("{lost}\n{text}"));
+        self.keep_said(|| format!("{lost}\n{text}"));
         if mutant != 0 {
             self.lost.lock().unwrap().push(lost);
+        }
+    }
+
+    fn keep_said(&self, text: impl FnOnce() -> String) {
+        if let Some(said) = self.ctx.said_when_lost {
+            said.lock().unwrap().push(text());
         }
     }
 
@@ -121,28 +127,6 @@ impl<'a> Env<'a> {
 
 /// How many of `Env::lost` are told.
 const MOST_LOST_NOTES: usize = 3;
-
-/// All that was said when something was lost, for the tests of Chaos itself. It can hold what may
-/// not be in a report, so a release keeps nothing.
-#[doc(hidden)]
-pub static SAID_WHEN_LOST: Said = Said(Mutex::new(Vec::new()));
-
-#[doc(hidden)]
-pub struct Said(Mutex<Vec<String>>);
-
-impl Said {
-    fn keep(&self, text: impl FnOnce() -> String) {
-        if cfg!(debug_assertions) {
-            let mut all = self.0.lock().unwrap();
-            all.truncate(40);
-            all.insert(0, text());
-        }
-    }
-
-    pub fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.0.lock().unwrap())
-    }
-}
 
 /// The type of the last error in what a process said, without its message, or its number.
 fn type_of_error(text: &str) -> Option<String> {
@@ -391,8 +375,11 @@ impl<'a> Lane<'a> {
         let was_forked = warm.is_some();
         if let Err(error) = &result {
             let way = if was_forked { "forked" } else { "started anew" };
-            SAID_WHEN_LOST.keep(|| {
-                format!("a session with {active} on, {way}, did not start after {took:?}: {error}")
+            self.env.keep_said(|| {
+                format!(
+                    "a session with {active} on, {way}, did not start after {took:?} of {limit:?}: \
+                     {error}"
+                )
             });
         }
         if let Err(SessionError::NotForked(text)) = &result {
@@ -783,10 +770,13 @@ impl<'a> Lane<'a> {
     pub async fn run_open(&mut self, job: Job, limit: Duration) -> Result<Ended, Halt> {
         // The session has ended everything that the job before this one had started.
         self.copy_states(CopyStates::put_back_loaded).await?;
+        let active = job.active;
         let Some(opened) = &self.session else {
+            self.env
+                .keep_said(|| format!("a job with {active} on had no session"));
             return Ok(Ended::Failed { signal: None });
         };
-        let active = job.active;
+        let began = Instant::now();
         let run = self
             .env
             .limited(limit, Some(&opened.session), async |token, _| {
@@ -794,6 +784,14 @@ impl<'a> Lane<'a> {
             })
             .await?;
         self.under_load.others_ran |= run.others_ran;
+        if !matches!(run.result, JobEnd::Done(_)) {
+            let (took, halt) = (began.elapsed(), &run.halt);
+            self.env.keep_said(|| {
+                let end = format!("{:?}", run.result);
+                let end: String = end.chars().take(3000).collect();
+                format!("a job with {active} on ended after {took:?} of {limit:?}, {halt:?}: {end}")
+            });
+        }
         if run.halt == Some(Halt::Memory) {
             // The job was killed, and any other result comes from that.
             return Err(Halt::Memory);
