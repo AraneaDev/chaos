@@ -91,6 +91,9 @@ pub struct Trial {
     jobs: VecDeque<Vec<usize>>,
     /// Waits for `record_check`.
     check: Option<Check>,
+    /// A job went wrong once without a test that failed, by taking too long or not. Only for a
+    /// mutant that is reached while loading.
+    odd: Option<bool>,
     lost: bool,
     /// A test that reached the mutant in the first run no longer does, so it has no valid
     /// result.
@@ -109,6 +112,9 @@ struct Check {
     job: Vec<usize>,
     position: usize,
     hung: bool,
+    /// Set when passing is not enough, and the whole job has to go wrong with the mutant again.
+    /// Holds the tests that had ended.
+    then_again: Option<Vec<TestResult>>,
 }
 
 impl Trial {
@@ -126,6 +132,7 @@ impl Trial {
             mutant,
             while_loading,
             check: None,
+            odd: None,
             lost,
             no_longer_reached: false,
             decided_by: None,
@@ -238,6 +245,7 @@ impl Trial {
         };
         match end {
             Ended::Done(result) => {
+                self.odd = None;
                 self.lost |= result.lost_process;
                 let loading = self.while_loading && result.loading.contains(&self.mutant);
                 if let Some(failed) = self.note_passes(&job, &result.tests, loading) {
@@ -276,9 +284,32 @@ impl Trial {
 
     fn ended_halfway(&mut self, job: Vec<usize>, at: &Unfinished, hung: bool) {
         self.lost |= at.lost_process;
+        let position = at.finished.len();
+        if self.while_loading {
+            // Nothing tries this again later. It can have a cause of its own on a busy machine, so
+            // the same tests have to pass without the mutant and then go wrong with it again.
+            match self.odd.take() {
+                None if position < job.len() => {
+                    self.odd = Some(hung);
+                    self.check = Some(Check {
+                        job,
+                        position,
+                        hung,
+                        then_again: Some(at.finished.clone()),
+                    });
+                    return;
+                }
+                Some(before) if before != hung => {
+                    let reason = reason::TWO_WAYS;
+                    self.outcome = Some(Outcome::NotMeasured { reason });
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.note_passes(&job, &at.finished, false);
         // Nobody knows what the last test had reached, so it can be the mutant.
-        self.went_wrong(job, at.finished.len(), hung);
+        self.went_wrong(job, position, hung);
     }
 
     /// Takes the answer to the question that `next` gave.
@@ -286,9 +317,26 @@ impl Trial {
         let Some(check) = self.check.take() else {
             return;
         };
-        if they_pass {
-            self.decide(&check.job[..=check.position], check.hung);
-            return;
+        match check.then_again {
+            Some(_) if they_pass => {
+                self.jobs.push_front(check.job);
+                return;
+            }
+            Some(finished) => {
+                self.odd = None;
+                if check.position == 0 {
+                    // The first test goes wrong without the mutant too.
+                    let reason = reason::NOT_CONFIRMED;
+                    self.outcome = Some(Outcome::NotMeasured { reason });
+                    return;
+                }
+                self.note_passes(&check.job, &finished, false);
+            }
+            None if they_pass => {
+                self.decide(&check.job[..=check.position], check.hung);
+                return;
+            }
+            None => {}
         }
         self.one_by_one(&check.job[check.position..]);
     }
@@ -340,6 +388,7 @@ impl Trial {
                     job,
                     position,
                     hung,
+                    then_again: None,
                 });
             }
             None => {}
@@ -540,6 +589,45 @@ mod tests {
             ..after(vec![])
         }));
         let reason = reason::NO_JOB;
+        assert_eq!(outcome_of(&trial), Outcome::NotMeasured { reason });
+    }
+
+    #[test]
+    fn while_loading_a_process_that_ends_or_hangs_has_to_do_so_twice() {
+        let died = || Ended::Died(after(vec![]));
+        let hung = || Ended::TimedOut(Some(after(vec![])));
+        let ends: [(fn() -> Ended, Outcome); 2] = [
+            (|| Ended::Died(after(vec![])), killed("a")),
+            (|| Ended::TimedOut(Some(after(vec![]))), Outcome::TimedOut),
+        ];
+        for (end, expected) in ends {
+            let mut trial = loading_trial(&["a"], &["a"]);
+            trial.record(end());
+            assert_eq!(check_of(&trial), ["a"]);
+            trial.record_check(true);
+            assert_eq!(tests_of(&trial), ["a"]);
+            trial.record(end());
+            assert_eq!(outcome_of(&trial), expected);
+
+            // It passes the second time.
+            let mut trial = loading_trial(&["a"], &["a"]);
+            trial.record(end());
+            trial.record_check(true);
+            trial.record(done(vec![pass("a")]));
+            assert_eq!(outcome_of(&trial), Outcome::Survived { tests_run: 1 });
+
+            // The test goes wrong without the mutant too.
+            let mut trial = loading_trial(&["a"], &["a"]);
+            trial.record(end());
+            trial.record_check(false);
+            let reason = reason::NOT_CONFIRMED;
+            assert_eq!(outcome_of(&trial), Outcome::NotMeasured { reason });
+        }
+        let mut trial = loading_trial(&["a"], &["a"]);
+        trial.record(died());
+        trial.record_check(true);
+        trial.record(hung());
+        let reason = reason::TWO_WAYS;
         assert_eq!(outcome_of(&trial), Outcome::NotMeasured { reason });
     }
 

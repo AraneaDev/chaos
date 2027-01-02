@@ -3,9 +3,9 @@
 use super::confirm::Noticed;
 use super::lane::{Halt, Lane, Start};
 use super::reason;
-use super::signals::sent_by_machines;
 use super::trial::{KnownTest, Step, Trial};
 use crate::mutant::Outcome;
+use crate::process::Signal;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
@@ -64,56 +64,85 @@ pub async fn in_shared_session(
 
 /// Starts the session of a mutant, or gives the reason why that proves nothing.
 ///
-/// A start that ends or hangs without a word about what is broken can have a cause of its own on a
-/// busy machine. It is the work of the mutant when a second one goes the same way and one without the
-/// mutant starts right after it. When the second one starts, the tests tell.
+/// A start that a signal ends, or that ends or hangs without a word about what is broken, can have a
+/// cause of its own on a busy machine. It is the work of the mutant when one without the mutant
+/// starts right after it, and the next one with it goes wrong in the same way. In that order, so that
+/// a cause that lasts for some time stops the one without it too. When the second one with the
+/// mutant starts, the tests tell.
 async fn start(
     lane: &mut Lane<'_>,
     mutant: u32,
     limit: Duration,
     reruns_left: &mut usize,
 ) -> Result<Result<Start, &'static str>, Halt> {
-    let first = lane.start_own(mutant, limit, reruns_left).await?;
-    let Some(how) = unexplained(&first) else {
+    let first = lane.start_own(mutant, limit, &mut 0).await?;
+    let Some(how) = Wrong::of(&first) else {
         return Ok(Ok(first));
     };
-    let (what, text) = match &first {
-        Start::Broken { text, .. } => ("pytest ended while it loaded the tests", text.as_str()),
-        _ => ("pytest took too long to load the tests", ""),
-    };
-    // After one of these signals it was started again already, and ended by the same one.
-    let is_twice = matches!(&first, Start::Broken { signal: Some(signal), .. }
-        if sent_by_machines(*signal));
-    let mut is_same = true;
-    if !is_twice {
-        let second = lane.start_own(mutant, limit, reruns_left).await?;
-        match unexplained(&second) {
-            None => {
-                lane.env().note_lost(mutant, what, text);
-                return Ok(Ok(second));
-            }
-            Some(now) => is_same = now == how,
+    if let Wrong::Signal(signal) = how {
+        if *reruns_left == 0 {
+            return Ok(Err(reason::stopped(signal)));
         }
+        *reruns_left -= 1;
     }
-    Ok(match (lane.starts_without_mutant().await?, is_same) {
-        (true, true) => Ok(first),
-        (true, false) => {
-            lane.env().note_lost(mutant, what, text);
-            Err(reason::NO_SESSION)
-        }
-        (false, _) => {
-            lane.env().note_lost(mutant, what, text);
-            Err(reason::NOT_CONFIRMED)
-        }
+    let lost = |lane: &Lane<'_>| {
+        let what = match how {
+            Wrong::Hung => "pytest took too long to load the tests",
+            _ => "pytest ended while it loaded the tests",
+        };
+        let (status, text) = match &first {
+            Start::Broken {
+                unexplained, text, ..
+            } => (unexplained.clone(), text.as_str()),
+            Start::Stopped(Signal::Number(signal)) => (Some(format!("signal {signal}")), ""),
+            _ => (None, ""),
+        };
+        lane.env().note_lost(mutant, what, status.as_deref(), text);
+    };
+    if !lane.starts_without_mutant().await? {
+        lost(lane);
+        return Ok(Err(match how {
+            Wrong::Signal(signal) => reason::stopped(signal),
+            _ => reason::NO_START_WITHOUT,
+        }));
+    }
+    let second = lane.start_own(mutant, limit, &mut 0).await?;
+    let again = Wrong::of(&second);
+    if again.as_ref() == Some(&how) && how != Wrong::Signal(Signal::Unknown) {
+        return Ok(Ok(match second {
+            Start::Stopped(signal) => Start::Broken {
+                text: String::new(),
+                places: Vec::new(),
+                signal: Some(signal),
+                unexplained: None,
+            },
+            second => second,
+        }));
+    }
+    lost(lane);
+    Ok(match again {
+        None => Ok(second),
+        Some(Wrong::Signal(signal)) => Err(reason::stopped(signal)),
+        Some(_) => Err(reason::TWO_WAYS),
     })
 }
 
-/// How a start went wrong when nothing tells what is broken. `None` inside is that it took too long.
-fn unexplained(start: &Start) -> Option<Option<String>> {
-    match start {
-        Start::Broken { status, .. } => status.clone().map(Some),
-        Start::TimedOut => Some(None),
-        Start::Ready | Start::Stopped(_) | Start::Failed(_) => None,
+/// How a start went wrong when nothing tells that the project is broken.
+#[derive(PartialEq, Eq)]
+enum Wrong {
+    Ended(String),
+    Signal(Signal),
+    Hung,
+}
+
+impl Wrong {
+    fn of(start: &Start) -> Option<Wrong> {
+        match start {
+            Start::Broken { unexplained, .. } => unexplained.clone().map(Wrong::Ended),
+            Start::Stopped(signal) => Some(Wrong::Signal(*signal)),
+            Start::TimedOut => Some(Wrong::Hung),
+            Start::Ready | Start::Failed(_) => None,
+        }
     }
 }
 
@@ -149,7 +178,7 @@ pub async fn in_own_session(
         Start::TimedOut => Some(Outcome::TimedOut),
         Start::Failed(text) => {
             let what = "pytest could not be started";
-            lane.env().note_lost(mutant, what, &text);
+            lane.env().note_lost(mutant, what, None, &text);
             return Ok(Tested::not_measured(reason::NO_SESSION));
         }
     };

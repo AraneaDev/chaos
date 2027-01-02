@@ -119,6 +119,8 @@ fn can_differ(outcome: &Outcome, load: UnderLoad) -> bool {
             reason:
                 reason::NO_JOB
                 | reason::NO_SESSION
+                | reason::NO_START_WITHOUT
+                | reason::TWO_WAYS
                 | reason::STOPPED_BY_TERM
                 | reason::STOPPED_BY_KILL
                 | reason::STOPPED_BY_UNKNOWN,

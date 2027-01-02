@@ -2,7 +2,7 @@
 
 pub use super::bounds::Halt;
 use super::bounds::{Bounds, Run};
-use super::signals::{Judge, Verdict};
+use super::signals::{Judge, Verdict, short_of};
 use super::trial::{self, Ended, KnownTest};
 use super::warm::{Plan, why};
 use super::{Context, Failure};
@@ -29,8 +29,8 @@ pub struct Env<'a> {
     tested: HashSet<u32>,
     /// Whether sessions for mutants that work while loading are forked.
     pub warm: Plan,
-    /// What ended by itself with a mutant and proved nothing, with the last that it said.
-    lost: Mutex<BTreeSet<String>>,
+    /// What ended by itself with a mutant and proved nothing, each time.
+    lost: Mutex<Vec<String>>,
 }
 
 impl<'a> Deref for Env<'a> {
@@ -56,25 +56,32 @@ impl<'a> Env<'a> {
         }
     }
 
-    /// `what` happened while `mutant` was tested, and proves nothing about it. `text` is the last
-    /// that was said.
-    pub fn note_lost(&self, mutant: u32, what: &str, text: &str) {
+    /// `what` happened while `mutant` was tested, and proves nothing about it. `status` is how the
+    /// process ended, when that is known. Of `text`, what was said, only the type of the error is
+    /// told: the rest can hold a password or a path, and the notes go into reports.
+    pub fn note_lost(&self, mutant: u32, what: &str, status: Option<&str>, text: &str) {
         let found = self.ctx.mutants.iter().find(|m| m.id == mutant);
         let place = found.map_or(String::new(), |m| {
             format!(", with a change of line {}", m.line)
         });
-        let said = last_lines(text);
-        let lost = format!("{what}{place}. That says nothing about the change. {said}");
-        self.lost
-            .lock()
-            .unwrap()
-            .insert(lost.trim_end().to_string());
+        let mut known: Vec<String> = status.map(str::to_string).into_iter().collect();
+        known.extend(type_of_error(text));
+        known.dedup();
+        let known = match known.is_empty() {
+            true => String::new(),
+            false => format!(" ({})", known.join(", ")),
+        };
+        let lost = format!("{what}{place}{known}. That says nothing about the change.");
+        SAID_WHEN_LOST.keep(format!("{lost}\n{text}"));
+        self.lost.lock().unwrap().push(lost);
     }
 
     /// A note for each of the first of them.
     pub fn lost_notes(&self) -> Vec<String> {
         let lost = self.lost.lock().unwrap();
-        let mut notes: Vec<String> = lost.iter().take(MOST_LOST_NOTES).cloned().collect();
+        let different: BTreeSet<&String> = lost.iter().collect();
+        let first = different.into_iter().take(MOST_LOST_NOTES);
+        let mut notes: Vec<String> = first.cloned().collect();
         if lost.len() > notes.len() {
             notes.push(format!("That happened {} times in all.", lost.len()));
         }
@@ -113,35 +120,69 @@ impl<'a> Env<'a> {
 /// How many of `Env::lost` are told.
 const MOST_LOST_NOTES: usize = 3;
 
-/// The last lines of what a process said, as one.
-fn last_lines(text: &str) -> String {
-    let lines: Vec<&str> = (text.lines().map(str::trim))
-        .filter(|line| !line.is_empty())
-        .collect();
-    let Some((first, rest)) = lines.split_first() else {
-        return String::new();
+/// All that was said when something was lost, for the tests of Chaos itself. It can hold what may
+/// not be in a report.
+#[doc(hidden)]
+pub static SAID_WHEN_LOST: Said = Said(Mutex::new(Vec::new()));
+
+#[doc(hidden)]
+pub struct Said(Mutex<Vec<String>>);
+
+impl Said {
+    fn keep(&self, text: String) {
+        let mut all = self.0.lock().unwrap();
+        all.truncate(20);
+        all.insert(0, text);
+    }
+
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+/// The type of the last error in what a process said, without its message, or its number.
+fn type_of_error(text: &str) -> Option<String> {
+    let number = |line: &str| {
+        let (_, rest) = line.split_once("(os error ")?;
+        let number: u32 = rest.split_once(')')?.0.parse().ok()?;
+        Some(format!("os error {number}"))
     };
-    // The first tells how it ended.
-    let rest = &rest[rest.len().saturating_sub(4)..];
-    let cut = |line: &str| line.chars().take(200).collect::<String>();
-    let said: Vec<String> = std::iter::once(first)
-        .chain(rest)
-        .map(|line| cut(line))
-        .collect();
-    format!("It said: {}", said.join(" | "))
+    text.lines().rev().find_map(|line| {
+        let line = line.strip_prefix("INTERNALERROR>").unwrap_or(line);
+        let line = line.strip_prefix("E ").unwrap_or(line).trim();
+        let name = line.split(':').next()?.rsplit('.').next()?;
+        let is_type = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && ["Error", "Exception", "Exit", "Interrupt"]
+                .iter()
+                .any(|end| name.ends_with(end));
+        is_type.then(|| name.to_string()).or_else(|| number(line))
+    })
+}
+
+/// How pytest ended when it did not say what is broken. It does say so of a `conftest.py`, in its
+/// output only, because it ends before the plugin can tell.
+fn how_it_ended(error: &SessionError) -> Option<String> {
+    let SessionError::Ended { status, output, .. } = error else {
+        return None;
+    };
+    match folder_of_broken_conftest(output) {
+        Some(_) => short_of(output).map(str::to_string),
+        None => Some(status.clone()),
+    }
 }
 
 /// How starting a session went.
 pub enum Start {
     Ready,
     /// The project could not be loaded, or ended the process, with `signal` if that was one.
-    /// `places` as in `SessionError`, empty when pytest did not say. `status` is how pytest ended
-    /// when it did so without a word about what is broken.
+    /// `places` as in `SessionError`, empty when pytest did not say. `unexplained` is how that looked
+    /// when nothing tells that the project itself is broken: how pytest ended, or what the
+    /// machine was short of.
     Broken {
         text: String,
         places: Vec<String>,
         signal: Option<Signal>,
-        status: Option<String>,
+        unexplained: Option<String>,
     },
     /// As `Ended::Stopped`.
     Stopped(Signal),
@@ -374,19 +415,16 @@ impl<'a> Lane<'a> {
                 None => Start::TimedOut,
             },
             Err(SessionError::Collect { text, places }) => Start::Broken {
+                unexplained: short_of(&text).map(str::to_string),
                 text,
                 places,
                 signal: None,
-                status: None,
             },
             Err(error @ SessionError::Ended { signal, .. }) => Start::Broken {
+                unexplained: how_it_ended(&error),
                 text: error.to_string(),
                 places: Vec::new(),
                 signal,
-                status: match error {
-                    SessionError::Ended { status, .. } => Some(status),
-                    _ => None,
-                },
             },
             Err(error) => Start::Failed(error.to_string()),
         };
@@ -560,7 +598,7 @@ impl<'a> Lane<'a> {
     pub async fn starts_without_mutant(&mut self) -> Result<bool, Halt> {
         let files = self.files.clone();
         let (limit, forked) = (self.start_limit(), self.has_warm().await);
-        let (start, _) = self.start(&files, 0, limit, forked, &mut 1).await?;
+        let (start, _) = self.start(&files, 0, limit, forked, &mut 0).await?;
         // The tests without a mutant run in one that is started anew.
         self.close_session().await;
         Ok(matches!(start, Start::Ready))
@@ -764,14 +802,6 @@ impl<'a> Lane<'a> {
                 Ended::Died(at)
             }
             JobEnd::Failed { reason } => {
-                if active != 0 {
-                    let words = match &mut self.session {
-                        Some(opened) if opened.session.ended() => opened.session.last_words().await,
-                        _ => String::new(),
-                    };
-                    let text = format!("{reason}\n{words}");
-                    self.env.note_lost(active, "A job could not be run", &text);
-                }
                 let signal = match &mut self.session {
                     Some(opened) if opened.session.ended() => opened.session.stopped_by().await,
                     _ => None,
@@ -780,6 +810,15 @@ impl<'a> Lane<'a> {
                     // The waiting process is gone or does not react.
                     self.env.warm.turn_off(Some(why::NOT_FORKED));
                     self.close_warm().await;
+                }
+                if active != 0 {
+                    let (status, output) = match &mut self.session {
+                        Some(opened) if opened.session.ended() => opened.session.last_words().await,
+                        _ => (None, String::new()),
+                    };
+                    let text = format!("{reason}\n{output}");
+                    let what = "A job could not be run";
+                    self.env.note_lost(active, what, status.as_deref(), &text);
                 }
                 Ended::Failed { signal }
             }
@@ -932,6 +971,29 @@ fn known_order(orders: &[(Vec<String>, usize)], tests: &[String]) -> Option<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_what_a_process_said_only_the_type_of_the_error_is_told() {
+        for (text, expected) in [
+            (
+                "E   shop.NoPrice: a\nE   ValueError: SECRET=abc /home/me",
+                Some("ValueError"),
+            ),
+            (
+                "INTERNALERROR> OSError: [Errno 24] /home/me\n",
+                Some("OSError"),
+            ),
+            ("E   shop.errors.PriceError: SECRET", Some("PriceError")),
+            (
+                "Cannot start /home/me/python: no (os error 11)",
+                Some("os error 11"),
+            ),
+            ("SECRET Error\n/home/me", None),
+            ("", None),
+        ] {
+            assert_eq!(type_of_error(text).as_deref(), expected, "{text}");
+        }
+    }
 
     #[test]
     fn one_run_answers_for_every_shorter_list() {

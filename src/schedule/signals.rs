@@ -40,6 +40,29 @@ pub fn sent_by_machines(signal: Signal) -> bool {
     )
 }
 
+/// What the machine was short of, by what a program said before it gave up. Then the project or a
+/// mutant need not be the reason. That a word stands there for something else costs another try.
+pub fn short_of(text: &str) -> Option<&'static str> {
+    const SIGNS: [(&str, &str); 14] = [
+        ("MemoryError", "MemoryError"),
+        ("BlockingIOError", "BlockingIOError"),
+        ("can't start new thread", "no new thread"),
+        ("[Errno 11]", "errno 11"),
+        ("[Errno 12]", "errno 12"),
+        ("[Errno 23]", "errno 23"),
+        ("[Errno 24]", "errno 24"),
+        ("[Errno 28]", "errno 28"),
+        ("[Errno 35]", "errno 35"),
+        ("EAGAIN", "EAGAIN"),
+        ("ENOMEM", "ENOMEM"),
+        ("EMFILE", "EMFILE"),
+        ("ENFILE", "ENFILE"),
+        ("ENOSPC", "ENOSPC"),
+    ];
+    let found = SIGNS.iter().find(|(sign, _)| text.contains(sign));
+    found.map(|(_, name)| *name)
+}
+
 /// What the end of a step says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
