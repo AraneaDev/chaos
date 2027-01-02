@@ -485,13 +485,14 @@ impl Session {
 
     /// How pytest ended and the last that it printed, for when `ended` says so after a job.
     pub async fn last_words(&mut self) -> (Option<String>, String) {
-        let words = async {
-            let status = self.pytest.handle.wait().await.ok();
-            let output = self.pytest.output().await;
-            (status.map(|status| status.to_string()), output)
-        };
         let limit = Duration::from_millis(500);
-        tokio::time::timeout(limit, words).await.unwrap_or_default()
+        let status = tokio::time::timeout(limit, self.pytest.handle.wait()).await;
+        let status = status.ok().and_then(Result::ok);
+        let output = tokio::time::timeout(limit, self.pytest.output()).await;
+        (
+            status.map(|status| status.to_string()),
+            output.unwrap_or_default(),
+        )
     }
 
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.

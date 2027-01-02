@@ -1248,9 +1248,12 @@ impl TheMachine {
                  open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            \
                  return number\n        \
                  except FileExistsError:\n            pass\n\n\
+                 def has_been(name):\n    \
+                 return os.path.exists(os.path.join({:?}, f'{{name}}-1'))\n\n\
                  def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
                  if count(name) in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
                  __import__('time').sleep(wait)\n",
+                marks.path(),
                 marks.path()
             ),
         );
@@ -1427,6 +1430,54 @@ async fn error_in_a_conftest_is_explained_unless_the_machine_was_short_of_someth
     let notes = audit.results().notes_of_file.join("\n");
     assert!(notes.contains("(MemoryError)"), "{notes}");
     assert!(!notes.contains("SECRET") && !notes.contains('/'), "{notes}");
+}
+
+#[tokio::test]
+async fn end_of_one_run_without_a_mutant_costs_at_most_one_kill() {
+    // Each mutant ends the process in the second test, and only after the first. So each asks
+    // whether these two pass in this order without it, and the first time that goes wrong.
+    let sample = Sample::with(
+        "def total(a, b):\n    return a + b * 2\n",
+        "import machine, os\nfrom price import total\n\nran = []\n\n\
+         def test_a():\n    total(1, 0)\n    ran.append(1)\n\n\
+         def test_b():\n    is_wrong = total(1, 3) != 7\n    \
+         if ran and is_wrong:\n        machine.count('wrong')\n        os._exit(3)\n    \
+         if ran and machine.has_been('wrong') and machine.count('without') == 1:\n        \
+         os._exit(3)\n",
+    );
+    let machine = TheMachine::of(&sample);
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    let words = audit.words();
+    let killed = words.values().filter(|word| *word == "killed").count();
+    assert!(words.len() > 3 && killed >= words.len() - 1, "{words:#?}");
+    assert!(machine.calls("without") > 1);
+}
+
+#[tokio::test]
+async fn slow_tests_do_not_make_the_start_of_a_mutant_wait_longer() {
+    // All tests together may take over 14 seconds, and a start about 3.
+    let (sample, _machine) =
+        loading_sample("import price, time\nif price.LIMIT != 5:\n    time.sleep(600)\n");
+    sample.write(
+        "tests/test_price.py",
+        "import price, time\n\ndef test_limit():\n    time.sleep(4)\n    assert price.LIMIT\n",
+    );
+    let began = std::time::Instant::now();
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("timed out"), "{:#?}", audit.words());
+    let each = began.elapsed().as_secs_f64() / audit.mutants.len() as f64;
+    assert!(each < 2.0 * 14.0, "{each} seconds for each mutant");
+}
+
+#[tokio::test]
+async fn slow_import_leaves_the_start_and_the_first_job_their_time() {
+    let (sample, _machine) = loading_sample("import time\ntime.sleep(3)\n");
+    sample.write(
+        "tests/test_price.py",
+        "import price, time\n\ndef test_limit():\n    time.sleep(2)\n    assert price.LIMIT\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    assert!(audit.all_are("survived"), "{:#?}", audit.words());
 }
 
 #[tokio::test]

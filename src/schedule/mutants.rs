@@ -8,7 +8,7 @@ use crate::mutant::Outcome;
 use crate::process::Signal;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// What a mutant is killed by when pytest does not say which file could not be loaded.
 const LOADING: &str = "loading the test files";
@@ -72,9 +72,9 @@ pub async fn in_shared_session(
 async fn start(
     lane: &mut Lane<'_>,
     mutant: u32,
-    limit: Duration,
     reruns_left: &mut usize,
 ) -> Result<Result<Start, &'static str>, Halt> {
+    let limit = lane.start_limit();
     let first = lane.start_own(mutant, limit, &mut 0).await?;
     let Some(how) = Wrong::of(&first) else {
         return Ok(Ok(first));
@@ -160,7 +160,7 @@ pub async fn in_own_session(
     // The start and the first job together.
     let limit = normal + 3 * lane.start_time();
     let end = Instant::now() + limit;
-    let started = match start(lane, mutant, limit, trial.reruns_left()).await? {
+    let started = match start(lane, mutant, trial.reruns_left()).await? {
         Ok(started) => started,
         Err(reason) => return Ok(Tested::not_measured(reason)),
     };

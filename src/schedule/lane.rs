@@ -72,7 +72,9 @@ impl<'a> Env<'a> {
             false => format!(" ({})", known.join(", ")),
         };
         let lost = format!("{what}{place}{known}. That says nothing about the change.");
-        SAID_WHEN_LOST.keep(format!("{lost}\n{text}"));
+        if cfg!(debug_assertions) {
+            SAID_WHEN_LOST.keep(format!("{lost}\n{text}"));
+        }
         self.lost.lock().unwrap().push(lost);
     }
 
@@ -121,7 +123,7 @@ impl<'a> Env<'a> {
 const MOST_LOST_NOTES: usize = 3;
 
 /// All that was said when something was lost, for the tests of Chaos itself. It can hold what may
-/// not be in a report.
+/// not be in a report, so a release keeps nothing.
 #[doc(hidden)]
 pub static SAID_WHEN_LOST: Said = Said(Mutex::new(Vec::new()));
 
@@ -872,6 +874,8 @@ impl<'a> Lane<'a> {
         ) {
             return Ok(false);
         }
+        // That can have a cause of its own, and the answer is for the mutants after this one too.
+        let is_odd = matches!(end, Ended::Died(_) | Ended::TimedOut(_));
         let (mut usual, mut took, mut good) = (0, 0, 0);
         for (test, result) in tests.iter().zip(end.results()) {
             usual += test.millis;
@@ -886,7 +890,8 @@ impl<'a> Lane<'a> {
             }
             good += 1;
         }
-        self.orders.push((ids.to_vec(), good));
+        let known = if is_odd { &ids[..good] } else { ids };
+        self.orders.push((known.to_vec(), good));
         Ok(good >= upto)
     }
 
