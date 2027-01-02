@@ -91,8 +91,17 @@ pub struct Ran {
     /// The signal that stopped it, when it could not run again. Then `end` says nothing about a
     /// mutant or about the tests.
     pub stopped_by: Option<Signal>,
-    /// The session of a mutant ended or hung while it started, and nothing said why.
-    is_lost_start: bool,
+    lost: Lost,
+}
+
+/// Whether a session that had its mutant on from the start ended or hung, and nothing said why.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    No,
+    /// While it started.
+    Start,
+    /// In its first job, before a test had ended. jest runs the global setup there.
+    Job,
 }
 
 impl Ran {
@@ -101,13 +110,13 @@ impl Ran {
             end,
             took,
             stopped_by: None,
-            is_lost_start: false,
+            lost: Lost::No,
         }
     }
 
     fn lost_start(end: JobEnd) -> Ran {
         Ran {
-            is_lost_start: true,
+            lost: Lost::Start,
             ..Ran::new(end, Duration::ZERO)
         }
     }
@@ -389,7 +398,7 @@ impl<'a> Lane<'a> {
     ///
     /// When its time is up before a test has ended and before the mutant was reached, something
     /// else can have kept the tests waiting, so that runs again once too. So does a session that
-    /// ends or hangs while it starts with a mutant, and says nothing about it: only when one without
+    /// ends or hangs while it starts with a mutant or before its first test has ended, and says nothing about it: only when one without
     /// the mutant starts right after it and the next one with it does the same, it is the mutant.
     pub async fn run(&mut self, mut job: Job<'_>) -> Result<Ran, Halt> {
         let mut judge = match job.reruns_left {
@@ -413,14 +422,13 @@ impl<'a> Lane<'a> {
                 continue;
             }
             let signal = ran.end.signal();
-            if ran.is_lost_start && signal.is_none() {
+            if ran.lost != Lost::No && signal.is_none() {
                 match &lost {
                     None => {
+                        let now = ran.lost;
                         lost = Some(ran.end);
-                        if !self.starts_without_mutant().await? {
-                            break failed(
-                                "no session starts without the mutant either".to_string(),
-                            );
+                        if !self.works_without_mutant(job, now).await? {
+                            break failed("no session works without the mutant either".to_string());
                         }
                         self.in_new_session(&mut job);
                         continue;
@@ -450,7 +458,7 @@ impl<'a> Lane<'a> {
                 }
                 Verdict::RunAgain => {
                     stops.extend(signal);
-                    if ran.is_lost_start && !self.starts_without_mutant().await? {
+                    if ran.lost != Lost::No && !self.works_without_mutant(job, ran.lost).await? {
                         ran.stopped_by = signal;
                         break ran;
                     }
@@ -471,9 +479,21 @@ impl<'a> Lane<'a> {
         Ok(ran)
     }
 
-    /// Whether a session without a mutant starts now.
-    async fn starts_without_mutant(&mut self) -> Result<bool, Halt> {
-        Ok(matches!(self.open_for(0, Where::New).await?, Start::Ready))
+    /// Whether a session without a mutant comes past the point where that of `job` was lost, now.
+    async fn works_without_mutant(&mut self, job: Job<'_>, lost: Lost) -> Result<bool, Halt> {
+        if lost == Lost::Start {
+            return Ok(matches!(self.open_for(0, Where::New).await?, Start::Ready));
+        }
+        let mut job = Job {
+            mutant: None,
+            from_start: false,
+            more: false,
+            reruns_left: None,
+            ..job
+        };
+        self.in_new_session(&mut job);
+        let ran = self.run_to_failure(job).await?;
+        Ok(matches!(ran.end, JobEnd::Done(_) | JobEnd::Undecided(_)))
     }
 
     /// There everything has to be compiled again, which takes longer.
@@ -507,7 +527,10 @@ impl<'a> Lane<'a> {
                     met,
                 };
                 return Ok(Ran {
-                    is_lost_start: active != 0,
+                    lost: match active {
+                        0 => Lost::No,
+                        _ => Lost::Start,
+                    },
                     ..Ran::new(end, Duration::ZERO)
                 });
             }
@@ -532,7 +555,7 @@ impl<'a> Lane<'a> {
                     met,
                 };
                 return Ok(Ran {
-                    is_lost_start: short_of(&text).is_some(),
+                    lost: short_of(&text).map_or(Lost::No, |_| Lost::Start),
                     ..Ran::new(end, Duration::ZERO)
                 });
             }
@@ -604,7 +627,16 @@ impl<'a> Lane<'a> {
             JobEnd::Cut => {}
             _ => self.close_open().await,
         }
-        Ok(Ran::new(run.result, took))
+        let is_lost = match &run.result {
+            JobEnd::Died { finished, met, .. } | JobEnd::TimedOut { finished, met } => {
+                active != 0 && *met && finished.is_empty()
+            }
+            _ => false,
+        };
+        Ok(Ran {
+            lost: if is_lost { Lost::Job } else { Lost::No },
+            ..Ran::new(run.result, took)
+        })
     }
 
     /// Makes sure that the right session is open, and the files are as they should be.

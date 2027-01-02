@@ -243,6 +243,35 @@ fn with_a_test_that_fails_anyway_the_mutants_share_a_session() {
     }
 }
 
+/// The rule of `Lane::run` for a session that ends while it starts, here in the global setup.
+#[test]
+fn a_mutant_is_caught_by_the_end_of_its_session_only_when_it_ends_again() {
+    for (most, survives) in [(1, true), (99, false)] {
+        let setup = format!(
+            "import fs from 'node:fs';\nimport {{ discount }} from './src/price';\n\
+             export default () => {{\n\
+               if (discount(100) === 100 || discount(99) !== 99) return;\n\
+               fs.appendFileSync('OUTSIDE/starts', '.');\n\
+               if (fs.statSync('OUTSIDE/starts').size <= {most}) process.reallyExit(3);\n\
+             }};\n"
+        );
+        let world = World::new(&[
+            (
+                "jest.config.js",
+                "module.exports = { globalSetup: './setup.ts' };\n",
+            ),
+            ("setup.ts", &setup),
+            ("tests/price.test.ts", TESTS),
+        ]);
+        let json = world.audit();
+        let found = survivors(&json);
+        let has = found.iter().any(|text| text.contains("amount >= 100"));
+        assert_eq!(has, survives, "{most}: {found:?}");
+        let starts = fs::read_to_string(world.base.join("starts")).unwrap();
+        assert_eq!(starts.len(), 2, "{most}");
+    }
+}
+
 /// Also in a session that had no first run: the one after a test that fails anyway, and the one
 /// after a mutant that hangs. So does one that a transformer starts for the first file.
 #[test]
