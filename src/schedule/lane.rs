@@ -14,9 +14,10 @@ use crate::python::session::{
 };
 use crate::sandbox::{CopyStates, PutBackError, Sandbox};
 use crate::skips::SkippedGroup;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +29,8 @@ pub struct Env<'a> {
     tested: HashSet<u32>,
     /// Whether sessions for mutants that work while loading are forked.
     pub warm: Plan,
+    /// What ended by itself with a mutant and proved nothing, with the last that it said.
+    lost: Mutex<BTreeSet<String>>,
 }
 
 impl<'a> Deref for Env<'a> {
@@ -49,7 +52,33 @@ impl<'a> Env<'a> {
             bounds: Bounds::new(ctx.deadline, ctx.machine, stop),
             tested: ctx.mutants.iter().map(|m| m.id).collect(),
             warm: Plan::default(),
+            lost: Mutex::default(),
         }
+    }
+
+    /// `what` happened while `mutant` was tested, and proves nothing about it. `text` is the last
+    /// that was said.
+    pub fn note_lost(&self, mutant: u32, what: &str, text: &str) {
+        let found = self.ctx.mutants.iter().find(|m| m.id == mutant);
+        let place = found.map_or(String::new(), |m| {
+            format!(", with a change of line {}", m.line)
+        });
+        let said = last_lines(text);
+        let lost = format!("{what}{place}. That says nothing about the change. {said}");
+        self.lost
+            .lock()
+            .unwrap()
+            .insert(lost.trim_end().to_string());
+    }
+
+    /// A note for each of the first of them.
+    pub fn lost_notes(&self) -> Vec<String> {
+        let lost = self.lost.lock().unwrap();
+        let mut notes: Vec<String> = lost.iter().take(MOST_LOST_NOTES).cloned().collect();
+        if lost.len() > notes.len() {
+            notes.push(format!("That happened {} times in all.", lost.len()));
+        }
+        notes
     }
 
     /// Whether this mutant is one to test. The others have a switch too.
@@ -81,15 +110,38 @@ impl<'a> Env<'a> {
     }
 }
 
+/// How many of `Env::lost` are told.
+const MOST_LOST_NOTES: usize = 3;
+
+/// The last lines of what a process said, as one.
+fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = (text.lines().map(str::trim))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some((first, rest)) = lines.split_first() else {
+        return String::new();
+    };
+    // The first tells how it ended.
+    let rest = &rest[rest.len().saturating_sub(4)..];
+    let cut = |line: &str| line.chars().take(200).collect::<String>();
+    let said: Vec<String> = std::iter::once(first)
+        .chain(rest)
+        .map(|line| cut(line))
+        .collect();
+    format!("It said: {}", said.join(" | "))
+}
+
 /// How starting a session went.
 pub enum Start {
     Ready,
     /// The project could not be loaded, or ended the process, with `signal` if that was one.
-    /// `places` as in `SessionError`, empty when pytest did not say.
+    /// `places` as in `SessionError`, empty when pytest did not say. `status` is how pytest ended
+    /// when it did so without a word about what is broken.
     Broken {
         text: String,
         places: Vec<String>,
         signal: Option<Signal>,
+        status: Option<String>,
     },
     /// As `Ended::Stopped`.
     Stopped(Signal),
@@ -325,11 +377,16 @@ impl<'a> Lane<'a> {
                 text,
                 places,
                 signal: None,
+                status: None,
             },
             Err(error @ SessionError::Ended { signal, .. }) => Start::Broken {
                 text: error.to_string(),
                 places: Vec::new(),
                 signal,
+                status: match error {
+                    SessionError::Ended { status, .. } => Some(status),
+                    _ => None,
+                },
             },
             Err(error) => Start::Failed(error.to_string()),
         };
@@ -387,6 +444,7 @@ impl<'a> Lane<'a> {
                     text,
                     places,
                     signal,
+                    ..
                 } => (text, places, signal),
             };
             let is_broken = |file: &PathBuf| {
@@ -496,6 +554,16 @@ impl<'a> Lane<'a> {
             .start(&files, mutant, limit, forked, reruns_left)
             .await?
             .0)
+    }
+
+    /// Whether a session with nothing active starts, in the same way as one of a mutant.
+    pub async fn starts_without_mutant(&mut self) -> Result<bool, Halt> {
+        let files = self.files.clone();
+        let (limit, forked) = (self.start_limit(), self.has_warm().await);
+        let (start, _) = self.start(&files, 0, limit, forked, &mut 1).await?;
+        // The tests without a mutant run in one that is started anew.
+        self.close_session().await;
+        Ok(matches!(start, Start::Ready))
     }
 
     /// As `start_own`, forked from the waiting process of this lane, which must be there.
@@ -695,7 +763,15 @@ impl<'a> Lane<'a> {
                 self.env.only_tested(reached_by(&mut at.finished));
                 Ended::Died(at)
             }
-            JobEnd::Failed { .. } => {
+            JobEnd::Failed { reason } => {
+                if active != 0 {
+                    let words = match &mut self.session {
+                        Some(opened) if opened.session.ended() => opened.session.last_words().await,
+                        _ => String::new(),
+                    };
+                    let text = format!("{reason}\n{words}");
+                    self.env.note_lost(active, "A job could not be run", &text);
+                }
                 let signal = match &mut self.session {
                     Some(opened) if opened.session.ended() => opened.session.stopped_by().await,
                     _ => None,

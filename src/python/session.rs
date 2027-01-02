@@ -483,6 +483,16 @@ impl Session {
         self.pytest.stopped_by().await
     }
 
+    /// How pytest ended and the last that it printed, for when `ended` says so after a job.
+    pub async fn last_words(&mut self) -> String {
+        let limit = END_TIME + Duration::from_millis(500);
+        match tokio::time::timeout(limit, self.pytest.handle.wait()).await {
+            Ok(Ok(status)) => format!("{status}\n{}", self.pytest.output().await),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "it is still there and does not react".to_string(),
+        }
+    }
+
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
     /// Then stops what is left, and waits until it is gone. Dropping a session stops
     /// everything as well, and keeps the thread waiting for that.
@@ -736,7 +746,9 @@ impl Pytest {
     /// The end of what it printed. Call it when the process has ended.
     async fn output(&mut self) -> String {
         // A process that pytest left behind can keep the pipe open.
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        if !self.reader.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        }
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
     }
 }

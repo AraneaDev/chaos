@@ -314,9 +314,10 @@ impl Unanswered {
                 word(outcome),
             ))
         });
+        let notes = result.iter().flat_map(|results| &results.notes_of_file);
         Unanswered {
             audit,
-            changes: changes.collect(),
+            changes: changes.chain(notes.cloned()).collect(),
         }
     }
 }
@@ -1242,11 +1243,13 @@ impl TheMachine {
             "machine.py",
             &format!(
                 "import itertools, os\n\n\
-                 def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
+                 def count(name):\n    \
                  for number in itertools.count(1):\n        try:\n            \
-                 open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            break\n        \
-                 except FileExistsError:\n            pass\n    \
-                 if number in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
+                 open(os.path.join({:?}, f'{{name}}-{{number}}'), 'x').close()\n            \
+                 return number\n        \
+                 except FileExistsError:\n            pass\n\n\
+                 def stops(name, numbers, signal=15, pid=None, wait=5):\n    \
+                 if count(name) in numbers:\n        os.kill(pid or os.getpid(), signal)\n        \
                  __import__('time').sleep(wait)\n",
                 marks.path()
             ),
@@ -1319,6 +1322,71 @@ async fn mutant_that_stops_every_start_of_its_session_is_a_kill() {
         let audit = audit_warm(&sample, warm).await;
         assert!(audit.all_are("killed"), "{:#?}", audit.words());
     }
+}
+
+/// Each of these ends or keeps pytest without a word about what is broken.
+const WITHOUT_A_WORD: [&str; 3] = [
+    "os._exit(3)",
+    "os.kill(os.getpid(), 11)",
+    "__import__('time').sleep(600)",
+];
+
+#[tokio::test]
+async fn one_start_that_goes_wrong_without_a_word_is_not_a_kill() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        for end in WITHOUT_A_WORD {
+            let (sample, machine) = loading_sample(&format!(
+                "import machine, os, price\n\
+                 if price.LIMIT != 5 and machine.count('start') == 1:\n    {end}\n"
+            ));
+            let audit = audit_warm(&sample, warm).await;
+            assert!(audit.all_are("survived"), "{end}: {:#?}", audit.words());
+            assert_eq!(machine.calls("start"), audit.mutants.len() + 1, "{end}");
+            // What ended it is told, because it is not the change.
+            let notes = audit.results().notes_of_file.join("\n");
+            assert!(notes.contains("with a change of line 1"), "{end}: {notes}");
+            if end.contains("_exit") {
+                assert!(notes.contains("exit status: 3"), "{notes}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutant_that_ends_every_start_without_a_word_is_caught() {
+    for warm in [WarmStart::Never, WarmStart::Always] {
+        for end in WITHOUT_A_WORD {
+            if end.contains("sleep") && warm == WarmStart::Always {
+                // Each start takes until its limit, and how it was started makes no difference.
+                continue;
+            }
+            let (sample, machine) = loading_sample(&format!(
+                "import machine, os, price\n\
+                 if price.LIMIT != 5:\n    machine.count('start')\n    {end}\n"
+            ));
+            let audit = audit_warm(&sample, warm).await;
+            let word = if end.contains("sleep") {
+                "timed out"
+            } else {
+                "killed"
+            };
+            assert!(audit.all_are(word), "{end}: {:#?}", audit.words());
+            assert_eq!(machine.calls("start"), 2 * audit.mutants.len(), "{end}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn starts_that_end_for_everybody_are_not_a_kill() {
+    // After the first run two starts with the first mutant, and the one without it.
+    let (sample, _machine) = loading_sample(
+        "import machine, os\nif machine.count('start') in (2, 3, 4):\n    os._exit(3)\n",
+    );
+    let audit = audit_warm(&sample, WarmStart::Never).await;
+    let words = audit.words();
+    let count = |word: &str| words.values().filter(|found| **found == word).count();
+    assert_eq!(count("possible"), 1, "{words:#?}");
+    assert_eq!(count("survived"), words.len() - 1, "{words:#?}");
 }
 
 #[tokio::test]
@@ -2942,6 +3010,9 @@ async fn compare_with_plain_pytest(name: &str, file: &str, unknown: &[&str]) {
     });
     let fails = fails.into_inner().unwrap();
     let mut different = Vec::new();
+    for note in &audit.results().notes_of_file {
+        println!("{note}");
+    }
     for m in &audit.mutants {
         let outcome = &audit.results().outcomes[&m.id];
         let plain = if fails[&m.id] { "fails" } else { "passes" };

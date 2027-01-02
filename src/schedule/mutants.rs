@@ -3,11 +3,12 @@
 use super::confirm::Noticed;
 use super::lane::{Halt, Lane, Start};
 use super::reason;
+use super::signals::sent_by_machines;
 use super::trial::{KnownTest, Step, Trial};
 use crate::mutant::Outcome;
 use crate::python::session::Job;
 use std::collections::{BTreeSet, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What a mutant is killed by when pytest does not say which file could not be loaded.
 const LOADING: &str = "loading the test files";
@@ -61,6 +62,61 @@ pub async fn in_shared_session(
     }
 }
 
+/// Starts the session of a mutant, or gives the reason why that proves nothing.
+///
+/// A start that ends or hangs without a word about what is broken can have a cause of its own on a
+/// busy machine. It is the work of the mutant when a second one goes the same way and one without the
+/// mutant starts right after it. When the second one starts, the tests tell.
+async fn start(
+    lane: &mut Lane<'_>,
+    mutant: u32,
+    limit: Duration,
+    reruns_left: &mut usize,
+) -> Result<Result<Start, &'static str>, Halt> {
+    let first = lane.start_own(mutant, limit, reruns_left).await?;
+    let Some(how) = unexplained(&first) else {
+        return Ok(Ok(first));
+    };
+    let (what, text) = match &first {
+        Start::Broken { text, .. } => ("pytest ended while it loaded the tests", text.as_str()),
+        _ => ("pytest took too long to load the tests", ""),
+    };
+    // After one of these signals it was started again already, and ended by the same one.
+    let is_twice = matches!(&first, Start::Broken { signal: Some(signal), .. }
+        if sent_by_machines(*signal));
+    let mut is_same = true;
+    if !is_twice {
+        let second = lane.start_own(mutant, limit, reruns_left).await?;
+        match unexplained(&second) {
+            None => {
+                lane.env().note_lost(mutant, what, text);
+                return Ok(Ok(second));
+            }
+            Some(now) => is_same = now == how,
+        }
+    }
+    Ok(match (lane.starts_without_mutant().await?, is_same) {
+        (true, true) => Ok(first),
+        (true, false) => {
+            lane.env().note_lost(mutant, what, text);
+            Err(reason::NO_SESSION)
+        }
+        (false, _) => {
+            lane.env().note_lost(mutant, what, text);
+            Err(reason::NOT_CONFIRMED)
+        }
+    })
+}
+
+/// How a start went wrong when nothing tells what is broken. `None` inside is that it took too long.
+fn unexplained(start: &Start) -> Option<Option<String>> {
+    match start {
+        Start::Broken { status, .. } => status.clone().map(Some),
+        Start::TimedOut => Some(None),
+        Start::Ready | Start::Stopped(_) | Start::Failed(_) => None,
+    }
+}
+
 /// Tests a mutant that is reached while the project loads, so it has to be active from the
 /// start of a session.
 pub async fn in_own_session(
@@ -75,7 +131,11 @@ pub async fn in_own_session(
     // The start and the first job together.
     let limit = normal + 3 * lane.start_time();
     let end = Instant::now() + limit;
-    let outcome = match lane.start_own(mutant, limit, trial.reruns_left()).await? {
+    let started = match start(lane, mutant, limit, trial.reruns_left()).await? {
+        Ok(started) => started,
+        Err(reason) => return Ok(Tested::not_measured(reason)),
+    };
+    let outcome = match started {
         Start::Ready => None,
         Start::Broken { places, .. } => {
             let test = places.into_iter().next();
@@ -87,7 +147,11 @@ pub async fn in_own_session(
             return Ok(Tested::not_measured(reason::stopped(signal)));
         }
         Start::TimedOut => Some(Outcome::TimedOut),
-        Start::Failed(_) => return Ok(Tested::not_measured(reason::NO_SESSION)),
+        Start::Failed(text) => {
+            let what = "pytest could not be started";
+            lane.env().note_lost(mutant, what, &text);
+            return Ok(Tested::not_measured(reason::NO_SESSION));
+        }
     };
     if let Some(outcome) = outcome {
         return Ok(Tested {

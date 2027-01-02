@@ -462,6 +462,8 @@ async fn audit<P: Listen>(
         || (rest.files_cut_short && !rest.unreached.is_empty())
         || !all_confirmed
         || (outcomes.values()).any(|outcome| matches!(outcome, Outcome::NotRun { .. }));
+    let mut notes_of_file = said_by_failing(&seen.why_broken);
+    notes_of_file.extend(env.lost_notes());
     Ok(Results {
         outcomes,
         tests_used: seen.tests.len(),
@@ -479,7 +481,7 @@ async fn audit<P: Listen>(
         workers: 1,
         one_worker_reason: None,
         fewer_workers_reason: why_one_worker(env.ctx.settings),
-        notes_of_file: said_by_failing(&seen.why_broken),
+        notes_of_file,
         confirm_jobs: board.confirm_jobs(),
         warm_sessions: env.warm.sessions(),
         warm_off: env.warm.off_reason(),

@@ -253,6 +253,12 @@ impl Trial {
                     }
                 }
             }
+            // Nothing of a test has run, so no test can have noticed the mutant.
+            Ended::Died(at) if at.before_first => {
+                self.outcome = Some(Outcome::NotMeasured {
+                    reason: reason::NO_JOB,
+                });
+            }
             Ended::Died(at) => self.ended_halfway(job, &at, false),
             Ended::TimedOut(Some(at)) => self.ended_halfway(job, &at, true),
             Ended::TimedOut(None) | Ended::Failed { .. } => {
@@ -524,6 +530,17 @@ mod tests {
         let mut trial = trial(&["a", "b"]);
         trial.record(Ended::TimedOut(Some(after(vec![]))));
         assert_eq!(outcome_of(&trial), Outcome::TimedOut);
+    }
+
+    #[test]
+    fn end_before_the_first_test_is_not_a_kill() {
+        let mut trial = trial(&["a", "b"]);
+        trial.record(Ended::Died(Unfinished {
+            before_first: true,
+            ..after(vec![])
+        }));
+        let reason = reason::NO_JOB;
+        assert_eq!(outcome_of(&trial), Outcome::NotMeasured { reason });
     }
 
     /// The three ways in which the second of four tests can go wrong.
