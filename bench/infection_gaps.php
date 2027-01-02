@@ -600,7 +600,7 @@ final class File
     }
 
     /**
-     * The program with a change of Chaos typed in, with brackets where the README says, or null
+     * The program with a change of Chaos typed in, with brackets where docs/languages/php.md says, or null
      * when it is none.
      *
      * @param array<string, mixed> $change

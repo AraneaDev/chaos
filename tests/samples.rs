@@ -354,25 +354,31 @@ fn a_mutant_that_spans_lines_belongs_to_the_range_of_its_first_line() {
     assert_eq!(blocks(3, 5), 0, "everything after the first line");
 }
 
+/// A page of the documentation.
+fn docs(page: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    std::fs::read_to_string(path.join(page)).unwrap()
+}
+
 #[test]
 fn the_time_limit_is_the_same_wherever_it_is_named() {
     let seconds = chaos::config::Settings::default().time_limit.as_secs();
     assert_eq!(seconds, 900);
-    let readme =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
-    for part in [
-        format!("survivors, {seconds} seconds"),
-        format!("1 to 86400 | {seconds} |"),
+    for (page, part) in [
+        (
+            "agents/mcp-server.md",
+            format!("survivors, {seconds} seconds"),
+        ),
+        ("reference/settings.md", format!("1 to 86400 | {seconds} |")),
     ] {
-        assert!(readme.contains(&part), "{part}");
+        assert!(docs(page).contains(&part), "{page}: {part}");
     }
 }
 
-/// The README has to list every key that `chaos.toml` and the user's file read.
+/// The page about the settings has to list every key that `chaos.toml` and the user's file read.
 #[test]
-fn the_readme_lists_every_setting() {
-    let readme =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+fn the_settings_page_lists_every_setting() {
+    let settings = docs("reference/settings.md");
     for key in [
         "exclude",
         "tests",
@@ -388,7 +394,7 @@ fn the_readme_lists_every_setting() {
         "allow_project_commands",
     ] {
         assert!(
-            readme.contains(&format!("`{key}`")) || readme.contains(&format!("{key} =")),
+            settings.contains(&format!("`{key}`")) || settings.contains(&format!("{key} =")),
             "{key}"
         );
     }

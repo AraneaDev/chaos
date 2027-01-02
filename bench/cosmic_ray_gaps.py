@@ -6,7 +6,7 @@ Run it with the Python that has cosmic-ray installed. Nothing is tested: both to
 list their changes. Each changed file is read as a syntax tree, and two changes are the same
 when their trees are, after `simplified` has taken away differences that no program can
 notice. A change of cosmic-ray that Chaos does not make is printed, unless it changes
-nothing, does not compile, or is one of the exceptions that the README names: those are
+nothing, does not compile, or is one of the exceptions that docs/languages/python.md names: those are
 counted by their reason. So is one that Chaos leaves out because another change on the same line
 covers it, but only when that other change is made. A change of Chaos is read as it is written into the file, which can differ
 from how it is shown, and one that does not compile there is printed too. The exit code is 1
@@ -295,7 +295,7 @@ def simplified(source):
         return ast.dump(Simplifier(bound_names(tree)).visit(tree))
 
 
-# --- The exceptions that the README names ----------------------------------------------
+# --- The exceptions that docs/languages/python.md names ----------------------------------------------
 
 
 class Places(ast.NodeVisitor):
@@ -402,7 +402,7 @@ class Places(ast.NodeVisitor):
         return is_constant(node, None) or self.is_union(node)
 
     def reason(self, at):
-        """Why Chaos does not make this change at byte `at`, when the README names it."""
+        """Why Chaos does not make this change at byte `at`, when that page names it."""
 
         def inside(spans):
             return any(start <= at < end for start, end in spans)

@@ -7,6 +7,14 @@ multi-ecosystem-groups:
       interval: weekly
 
 updates:
+  # Apart, because a change to the site alone runs one small job.
+  - package-ecosystem: npm
+    directory: /website
+    schedule:
+      interval: weekly
+    groups:
+      site:
+        patterns: ["*"]
   - package-ecosystem: cargo
     directory: /
     patterns: ["*"]

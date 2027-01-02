@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 /results/
+/website/node_modules/
+/website/.vitepress/cache/
+/website/.vitepress/dist/
