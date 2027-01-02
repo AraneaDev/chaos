@@ -1196,12 +1196,13 @@ mod tests {
         put(cache, &whole("aaaaaa", "/p/a.py"), 9000);
         put(cache, &whole("abcdef", "/p/b.py"), 8000);
         let folder = folder_in(cache).unwrap();
-        fs::write(folder.join("ABCDEF.json"), "mine").unwrap();
+        // Not one that only differs in case: on a Mac that can be the same file.
+        fs::write(folder.join("FEDCBA.json"), "mine").unwrap();
         let size = fs::metadata(folder.join("abcdef.json")).unwrap().len();
         clear_to(&folder, &path_in(&folder, &id("aaaaaa")), size * 2);
         assert_eq!(
             names(&folder),
-            ["ABCDEF.json", "aaaaaa.json", "abcdef.json"]
+            ["FEDCBA.json", "aaaaaa.json", "abcdef.json"]
         );
         assert_eq!(ids_in(&folder).count(), 2);
     }
