@@ -282,6 +282,52 @@ struct Audit {
     /// `None` when another audit of the same sample comes after it.
     sandbox: Option<Sandbox>,
     took: Duration,
+    _unanswered: Unanswered,
+}
+
+/// The changes of an audit that were given up or ran out of time. When the test fails it tells why,
+/// also when the test itself only looks at the words.
+struct Unanswered {
+    audit: String,
+    changes: Vec<String>,
+}
+
+impl Unanswered {
+    fn of<F: Fn(Progress)>(
+        audit: String,
+        result: &Result<Results, Failure>,
+        mutants: &[Mutant],
+        told: &Told<F>,
+    ) -> Unanswered {
+        let outcomes = result.iter().flat_map(|results| &results.outcomes);
+        let changes = outcomes.filter_map(|(id, outcome)| {
+            let reason = match outcome {
+                Outcome::NotMeasured { reason } | Outcome::NotRun { reason } => reason,
+                Outcome::TimedOut => "it took too long",
+                _ => return None,
+            };
+            let name = mutants.iter().find(|m| m.id == *id).map(label);
+            let (tries, took) = told.tried(*id);
+            Some(format!(
+                "{}: {}, {reason} (tried {tries} times, the last time took {took:?})",
+                name.unwrap_or_default(),
+                word(outcome),
+            ))
+        });
+        Unanswered {
+            audit,
+            changes: changes.collect(),
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.changes.is_empty() {
+            let changes = self.changes.join("\n  ");
+            eprintln!("given up or out of time in {}:\n  {changes}", self.audit);
+        }
+    }
 }
 
 impl Sample {
@@ -468,6 +514,8 @@ impl Sample {
             on_progress(progress);
         });
         let result = test_mutants(&context, stop, &told).await;
+        let name = format!("{file} with {:?} as warm start", run.warm);
+        let unanswered = Unanswered::of(name, &result, &mutants, &told);
         told.check(&result);
         drop(told);
         let took = began.elapsed();
@@ -493,6 +541,7 @@ impl Sample {
             progress,
             sandbox: Some(sandbox),
             took,
+            _unanswered: unanswered,
         }
     }
 
@@ -3079,7 +3128,12 @@ async fn with_and_without_warm(sample: &Sample, file: &str) -> (Audit, Audit) {
     };
     let cold = sample.audit_as(file, without).await.without_sandbox();
     let warm = sample.audit_as(file, Run::default()).await;
-    assert_eq!(warm.words(), cold.words(), "{file}");
+    let (with, without) = (warm.words(), cold.words());
+    let differs: Vec<String> = (with.iter().zip(&without))
+        .filter(|(one, other)| one != other)
+        .map(|(one, other)| format!("{}: {} with, {} without", one.0, one.1, other.1))
+        .collect();
+    assert!(differs.is_empty(), "{file}: {differs:#?}");
     assert_eq!(cold.results().warm_sessions, 0);
     (warm, cold)
 }
