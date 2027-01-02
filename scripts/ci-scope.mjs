@@ -11,13 +11,13 @@
 //   full       every job
 //   docs       only files that the lists below name as docs: one job with the tests that read them
 //   release    only a new version, as release-please writes it: one job that builds it
-//   same       this exact tree has passed already: nothing
+//   same       the whole suite has passed on this exact tree already: nothing
 //
 // A run is only believed by what GitHub says of it: the workflow file, the repository, the commits
 // and the results of its jobs. Names of branches, authors, labels and titles prove nothing.
 
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const WORKFLOW = '.github/workflows/ci.yml'
@@ -138,42 +138,42 @@ async function runsOf(api, { repo, own }, commit) {
   )
 }
 
-/**
- * What a run has shown: `full` when every job passed, `light` when it passed with the light job
- * only, `same` when it passed on the word of another run, undefined when it did not pass.
- */
-async function shown(api, { repo }, run) {
+/** The jobs of a run in which `all-checks` is green, else undefined. */
+async function passed(api, { repo }, run) {
   // The last job can be green a moment before GitHub closes the run.
   if (run.conclusion !== null && run.conclusion !== 'success') return undefined
   const { total_count: total, jobs } = await api(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`)
-  if (total !== jobs.length) return undefined
-  const result = name => {
-    const found = jobs.filter(job => job.name === name)
-    return found.length === 1 ? found[0].conclusion : undefined
-  }
-  if (result(NAMES.all) !== 'success' || result(NAMES.what) !== 'success') return undefined
-  const names = Object.values(NAMES)
-  const rest = jobs.filter(job => !names.includes(job.name))
-  const [light, small] = [result(NAMES.light), result(NAMES.small)]
-  const every = conclusion => rest.length > 0 && rest.every(job => job.conclusion === conclusion)
-  if (every('success') && small === 'success' && light === 'skipped') return 'full'
-  if (every('skipped') && small === 'success' && light === 'success') return 'light'
-  if (every('skipped') && small === 'skipped' && light === 'skipped') return 'same'
-  return undefined
+  const last = jobs.filter(job => job.name === NAMES.all)
+  return total === jobs.length && last.length === 1 && last[0].conclusion === 'success' ? jobs : undefined
 }
 
-/** The commit that a run tested, with its tree and parents. */
-async function tested(api, { repo }, run) {
-  let commit = run.head_sha
-  if (run.event === 'pull_request') {
-    // It tests the merge of the head with its base. `run-name` in ci.yml ends with that commit.
-    commit = / \(([0-9a-f]{40})\)$/.exec(run.display_title)?.[1]
-    if (!commit) return undefined
-  } else if (run.event !== 'push' && run.event !== 'workflow_dispatch') return undefined
-  const found = await api(`repos/${repo}/git/commits/${commit}`)
-  const parents = found.parents.map(({ sha }) => sha)
-  if (run.event === 'pull_request' && (parents.length !== 2 || parents[1] !== run.head_sha)) return undefined
-  return { tree: found.tree.sha, base: parents[0] }
+/** Whether the whole suite ran: every job passed, and only the light one was skipped. */
+const isWhole = jobs =>
+  jobs.some(job => !Object.values(NAMES).includes(job.name)) &&
+  jobs.every(job => job.conclusion === (job.name === NAMES.light ? 'skipped' : 'success'))
+
+/** The tree that a run tested. */
+async function treeOf(api, { repo }, run) {
+  const merge = run.event === 'pull_request'
+  if (!merge && run.event !== 'push' && run.event !== 'workflow_dispatch') return undefined
+  // A pull request tests the merge of its head with main. `run-name` in ci.yml ends with that commit.
+  const commit = merge ? / \(([0-9a-f]{40})\)$/.exec(run.display_title)?.[1] : run.head_sha
+  if (!commit) return undefined
+  const { tree, parents } = await api(`repos/${repo}/git/commits/${commit}`)
+  return merge && (parents.length !== 2 || parents[1].sha !== run.head_sha) ? undefined : tree.sha
+}
+
+/** A run of the whole suite that passed on this tree, started for one of `heads`. */
+async function earned(api, about, heads, tree) {
+  const oldest = Date.now() - DAYS * 24 * 60 * 60 * 1000
+  for (const head of heads) {
+    for (const run of await runsOf(api, about, head)) {
+      if (!(Date.parse(run.created_at) > oldest)) continue
+      const jobs = await passed(api, about, run)
+      if (jobs && isWhole(jobs) && (await treeOf(api, about, run)) === tree) return run
+    }
+  }
+  return undefined
 }
 
 /**
@@ -186,7 +186,7 @@ async function onMain(api, about, commit) {
     if (run.head_branch !== 'main') continue
     if (run.event !== 'push' && run.event !== 'workflow_dispatch') continue
     if (run.status !== 'completed') state = 'going'
-    if (await shown(api, about, run)) return 'green'
+    if (await passed(api, about, run)) return 'green'
   }
   return state
 }
@@ -199,24 +199,6 @@ async function waitForMain(api, about, commit, sleep) {
     await sleep(times < 10 ? 20 : 120)
   }
   return 'going'
-}
-
-/** A run that tested the tree of `commit`, started for one of `heads`. */
-async function earned(api, about, { heads, tree, base, kind }) {
-  const oldest = Date.now() - DAYS * 24 * 60 * 60 * 1000
-  for (const head of heads) {
-    for (const run of await runsOf(api, about, head)) {
-      if (!(Date.parse(run.created_at) > oldest)) continue
-      const how = await shown(api, about, run)
-      if (how !== 'full' && how !== 'light') continue
-      const on = await tested(api, about, run)
-      if (on?.tree !== tree) continue
-      if (how === 'full') return run
-      // A light run looked at a difference, so it has to be the same one, on a good commit.
-      if (kind !== 'full' && on.base === base && (await onMain(api, about, base)) === 'green') return run
-    }
-  }
-  return undefined
 }
 
 /** The head of the pull request that became this commit, if its branch was in this repository. */
@@ -241,21 +223,23 @@ export async function decide({ git, api, event, payload, sha, ref, repo, own, sl
     const same = run => ({ mode: 'same', why: `this exact tree passed in ${run.html_url}` })
 
     if (event === 'pull_request') {
-      const { head } = payload.pull_request
+      const { head, base } = payload.pull_request
+      // Its checks stay with the head when somebody moves the pull request to main later.
+      if (base.ref !== 'main') return { mode: 'full', why: 'it is not for main' }
       if (parents.length !== 2 || parents[1] !== head.sha) return { mode: 'full', why: 'this is not a merge of the pull request' }
       const change = classify(git, parents[0], commit)
       if (head.repo?.full_name !== repo) return change
-      const run = await earned(api, about, { heads: [head.sha], tree, base: parents[0], kind: change.mode }).catch(() => undefined)
+      const run = change.mode === 'full' && (await earned(api, about, [head.sha], tree))
       return run ? same(run) : change
     }
 
     if (event === 'push' && ref === 'refs/heads/main') {
       if (parents.length !== 1) return { mode: 'full', why: 'this commit has no single parent' }
       const change = classify(git, parents[0], commit)
-      const heads = [commit, ...(await headsOfMerged(api, about, commit, sleep))]
-      const run = await earned(api, about, { heads, tree, base: parents[0], kind: change.mode })
-      if (run) return same(run)
-      if (change.mode === 'full') return { mode: 'full', why: `no run passed on this tree, and ${change.why}` }
+      if (change.mode === 'full') {
+        const run = await earned(api, about, await headsOfMerged(api, about, commit, sleep), tree)
+        return run ? same(run) : { mode: 'full', why: `no run passed on this tree, and ${change.why}` }
+      }
       if (payload.before !== parents[0]) return { mode: 'full', why: 'more than one commit was pushed' }
       const before = await waitForMain(api, about, parents[0], sleep)
       if (before !== 'green') return { mode: 'full', why: `${change.why}, but the commit before it is not green` }
@@ -361,7 +345,7 @@ async function main(command) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   main(process.argv[2]).catch(error => {
     console.error(`ci-scope: ${message(error)}`)
     process.exitCode = 1

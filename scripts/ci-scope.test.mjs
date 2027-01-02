@@ -2,6 +2,7 @@
 // stand-in for GitHub. Run it with `node --test scripts/ci-scope.test.mjs`.
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -118,8 +119,8 @@ function world() {
     git('checkout', '-q', '--detach', sha)
     return decide({ git, api: self.api, sha, repo: REPO, own: 999, sleep: async () => {}, ...more })
   }
-  self.onPull = ({ head, merge }, from = REPO) =>
-    ask(merge, { event: 'pull_request', ref: 'refs/pull/1/merge', payload: { pull_request: { head: { sha: head, repo: { full_name: from } } } } })
+  self.onPull = ({ head, merge }, from = REPO, base = 'main') =>
+    ask(merge, { event: 'pull_request', ref: 'refs/pull/1/merge', payload: { pull_request: { base: { ref: base }, head: { sha: head, repo: { full_name: from } } } } })
   self.onMain = ({ before, sha }, more) => ask(sha, { event: 'push', ref: 'refs/heads/main', payload: { before }, ...more })
   return self
 }
@@ -252,6 +253,12 @@ test('docs run one job on a pull request, also from a fork', async () => {
   await mode(w.onPull(w.pull({ 'docs/index.md': null, 'docs/a b"\n.md': 'x\n', 'website/a.mjs': 'x\n' })), 'docs')
 })
 
+test('a pull request for another branch than main runs everything', async () => {
+  const w = world()
+  await mode(w.onPull(w.pull(DOCS), REPO, 'feature'), 'full')
+  await mode(w.onPull(w.pull(RELEASE), REPO, 'feature'), 'full')
+})
+
 test('docs on main need a green commit before them', async () => {
   const before = async (more, expected) => {
     const w = world()
@@ -270,16 +277,6 @@ test('docs on main need a green commit before them', async () => {
   await before({ branch: 'work' }, 'full')
   await before({ event: 'pull_request' }, 'full')
   await before({ head_repository: { full_name: 'you/chaos' } }, 'full')
-})
-
-test('docs that passed on their pull request run nothing on the same green commit', async () => {
-  const w = world()
-  const pull = w.pull(DOCS)
-  w.run({ sha: pull.head, event: 'pull_request', merge: pull.merge, how: 'light' })
-  const merged = w.squash(pull.head)
-  await mode(w.onMain(merged), 'full')
-  w.run({ sha: w.start })
-  await mode(w.onMain(merged), 'same')
 })
 
 test('docs on main wait for the run of the commit before them', async () => {
@@ -381,6 +378,36 @@ test('the files of this repository have the version where a release changes it',
   assert.equal(classify(w.git, from, to).mode, 'release')
 })
 
+test('the first job lets the script of main decide for a pull request', () => {
+  const text = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8')
+  const step = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(text.slice(text.indexOf('- id: decide')))[1].replace(/^ {10}/gm, '')
+  const script = readFileSync(join(ROOT, 'scripts/ci-scope.mjs'), 'utf8')
+  const run = (ofMain, files, event = 'pull_request') => {
+    const w = world()
+    w.git('checkout', '-q', 'main')
+    if (ofMain) w.commit({ 'scripts/ci-scope.mjs': ofMain })
+    const { head, merge } = w.pull(files)
+    const temp = mkdtempSync(join(tmpdir(), 'ci-scope-'))
+    made.push(temp)
+    const [payload, output] = [join(temp, 'event.json'), join(temp, 'output')]
+    // From a fork, so that it asks GitHub nothing.
+    writeFileSync(payload, JSON.stringify({ pull_request: { base: { ref: 'main' }, head: { sha: head, repo: { full_name: 'you/chaos' } } } }))
+    writeFileSync(output, '')
+    execFileSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step], {
+      cwd: w.folder,
+      stdio: 'ignore',
+      env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: payload, GITHUB_OUTPUT: output, GITHUB_SHA: merge, GITHUB_REPOSITORY: REPO },
+    })
+    return readFileSync(output, 'utf8').trim().split('\n').at(-1)
+  }
+  const liar = "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.GITHUB_OUTPUT, 'mode=same\\n')\n"
+  assert.equal(run(script, DOCS), 'mode=docs')
+  assert.equal(run(script, { 'scripts/ci-scope.mjs': liar }), 'mode=full')
+  assert.equal(run(undefined, { 'scripts/ci-scope.mjs': script }), 'mode=full')
+  assert.equal(run(undefined, { 'scripts/ci-scope.mjs': liar }), 'mode=full')
+  assert.equal(run('broken(', DOCS), 'mode=full')
+})
+
 test('only the tests of the light job read the docs', () => {
   const sources = folder =>
     readdirSync(join(ROOT, folder), { recursive: true, withFileTypes: true })
@@ -399,6 +426,7 @@ test('ci.yml has the names and jobs that the script goes by', () => {
   for (const [id, name] of Object.entries({ ...NAMES, 'all-checks': NAMES.all })) {
     if (id !== 'all') assert.match(jobs[id], new RegExp(`^ {4}name: ${name}$`, 'm'))
   }
+  assert.match(text, /^ {2}pull_request:\n {4}branches: \[main\]\n/m)
   assert.match(text, /^run-name: .* \(\$\{\{ github\.sha \}\}\)$/m)
   const needed = /^ {4}needs: \[(.*)\]$/m.exec(jobs['all-checks'])[1].split(', ')
   assert.deepEqual([...needed, 'all-checks'].sort(), ids.sort())

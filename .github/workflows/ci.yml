@@ -6,7 +6,9 @@ run-name: ${{ github.event.pull_request.title || github.ref_name }} (${{ github.
 on:
   push:
     branches: [main]
+  # Only for main: a green check stays with a commit when its pull request moves to another branch.
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -40,13 +42,24 @@ jobs:
     outputs:
       mode: ${{ steps.decide.outputs.mode }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The commit and its parents.
           fetch-depth: 2
           persist-credentials: false
       - id: decide
-        run: node scripts/ci-scope.mjs decide
+        # For a pull request the script of main decides, so that a change to it has no say in its own
+        # checks. Without that script, or when it fails, everything runs.
+        run: |
+          script=scripts/ci-scope.mjs
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            script="$RUNNER_TEMP/ci-scope.mjs"
+            git show HEAD^1:scripts/ci-scope.mjs > "$script" || echo 'process.exit(1)' > "$script"
+          fi
+          node "$script" decide || {
+            echo "Mode full: the script of main is not there or failed."
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+          }
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -58,10 +71,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
       - run: node --test scripts/*.test.mjs
@@ -80,11 +93,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
@@ -100,7 +113,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The only test file that reads README.md and docs/. scripts/ci-scope.test.mjs looks for others.
       - name: Run the tests that read the docs
@@ -138,9 +151,9 @@ jobs:
           # The oldest pytest that Chaos supports.
           - { os: ubuntu-latest, part: pytest 9.0.3, python: "3.14", pytest: "9.0.3" }
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -158,7 +171,7 @@ jobs:
 
       # The tests for PHP run the real PHPUnit, which Composer installs. The job `php` runs them
       # with the other versions.
-      - uses: shivammathur/setup-php@2.41.0
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: "8.3"
           extensions: mbstring, pcntl
@@ -177,7 +190,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - if: matrix.part == 'rest'
         run: |
@@ -225,10 +238,10 @@ jobs:
     env:
       CHAOS_TEST_PHPUNIT: ${{ matrix.phpunit }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Some tests fork, which needs pcntl. Without it they pass and check nothing.
-      - uses: shivammathur/setup-php@2.41.0
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: ${{ matrix.php }}
           # The config that PHPUnit 13 writes fails a run with any other PHP settings.
@@ -240,7 +253,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo test --no-fail-fast $(scripts/ci-tests.sh php)
 
@@ -259,14 +272,14 @@ jobs:
       # All tests of this job audit with this toolchain.
       CHAOS_TEST_RUST: ${{ matrix.rust }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the pinned Rust toolchain and the audited one
         run: |
           scripts/ci-toolchain.sh
           rustup toolchain install ${{ matrix.rust }} --profile minimal
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo test --no-fail-fast $(scripts/ci-tests.sh rust)
 
@@ -282,7 +295,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install minisign
         run: |
@@ -305,7 +318,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: scripts/ci-toolchain.sh
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo test --test install
 
@@ -316,7 +329,7 @@ jobs:
     if: needs.what.outputs.mode == 'full'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install musl tools
         run: |
@@ -328,7 +341,7 @@ jobs:
           scripts/ci-toolchain.sh
           rustup target add x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - run: cargo build --release --target x86_64-unknown-linux-musl
         env:
@@ -342,7 +355,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: node scripts/ci-scope.mjs verdict
