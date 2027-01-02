@@ -234,6 +234,33 @@ impl App {
         self.misses(from, text);
     }
 
+    /// Opens the question to ignore a mistake, and gives its title. When the
+    /// audit is read again between two keys, the first is refused and the second is not. Then the
+    /// question is about the mistake where the cursor was: no to that one, and once more.
+    #[track_caller]
+    fn ask_to_ignore(&mut self, keys: &str, from: usize, title: &str) -> String {
+        let mut from = from;
+        for _ in 0..PATIENCE.as_secs() {
+            let start = self.press_until(keys, from, "IGNORE MISTAKE #");
+            let end = self.wait_for(start, "\x1b");
+            let output = self.output();
+            let number = output[start..end].trim_end_matches('\x1b').trim();
+            let asked = format!("IGNORE MISTAKE #{number}");
+            if title.is_empty() || asked == title {
+                return asked;
+            }
+            self.press("\x1b");
+            // Two keys that come at once would be one with alt.
+            from = self.wait_for(end, "audit again");
+        }
+        self.misses(from, title);
+    }
+
+    /// Types it in the question, without what a second press has left there.
+    fn answer(&mut self, reason: &str) {
+        self.press(&format!("\x15{reason}\r"));
+    }
+
     fn press(&mut self, keys: &str) {
         let ours = self.keys.as_mut().unwrap();
         ours.write_all(keys.as_bytes()).unwrap();
@@ -524,9 +551,8 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     app.wait_for(0, "no audit yet");
     app.press("a");
     app.wait_for(0, "WHAT THE TESTS MISS");
-    app.press("i");
-    app.wait_for(0, "IGNORE MISTAKE");
-    app.press("Mine.\r");
+    let title = app.ask_to_ignore("i", 0, "");
+    app.answer("Mine.");
     app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let mine = std::fs::read_to_string(&file).unwrap();
@@ -537,9 +563,11 @@ fn a_reason_from_elsewhere_is_shown_before_it_is_replaced() {
     // The question is open when the other one is written.
     let seen = app.output().len();
     // The cursor went on, and the same change is the first again.
-    app.press_until("\x1b[Hi", seen, ".chaos/ignored.json");
+    app.ask_to_ignore("\x1b[Hi", seen, &title);
     std::fs::write(&file, mine.replace("Mine.", "Theirs.")).unwrap();
-    app.press("Mine.\r");
+    app.answer("Mine.");
+    // The list behind the question can show the other reason too, and that is not the answer.
+    app.wait_for(seen, "This is ignored already");
     app.wait_for(seen, "Theirs.");
     assert!(std::fs::read_to_string(&file).unwrap().contains("Theirs."));
     // Now it is known, so another enter replaces it.
@@ -603,9 +631,8 @@ fn a_change_is_ignored_and_comes_back() {
     app.press("a");
     // Its places are there once the run has been read.
     app.wait_for(0, "WHAT THE TESTS MISS");
-    app.press("i");
-    app.wait_for(0, "IGNORE MISTAKE");
-    app.press("Nobody orders for exactly 100.\r");
+    app.ask_to_ignore("i", 0, "");
+    app.answer("Nobody orders for exactly 100.");
     let seen = app.wait_for(0, "Ignored 1 mistake");
     let file = project.repo.join(".chaos/ignored.json");
     let text = std::fs::read_to_string(&file).unwrap();
@@ -775,8 +802,8 @@ fn a_file_that_cannot_be_read_as_code_is_named_with_its_reason() {
     app.wait_for(0, "AUDIT 2 FILES?");
     app.press("y");
     let seen = app.wait_for(0, "could not be audited");
-    app.press("\x1b[F");
-    app.wait_for(seen, "WHY IT FAILED");
+    // The files can still get another order after the first press.
+    app.press_until("\x1b[F", seen, "WHY IT FAILED");
     app.wait_for(seen, "broken.py");
     app.press("q");
     assert_eq!(app.end().0.code(), Some(0));

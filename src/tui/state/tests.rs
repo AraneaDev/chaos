@@ -942,6 +942,30 @@ fn a_reason_that_was_not_on_the_screen_is_asked_about_first() {
     assert_eq!(seen[..], [(number, "Theirs".into())]);
 }
 
+/// The app looks at the file by itself. What the list behind a question says was not in the question.
+#[test]
+fn a_reason_that_is_read_behind_an_open_question_does_not_count_as_seen() {
+    let mut state = with_open("src/Cart/Discount.php");
+    let run = run_of_row(&state);
+    let row = state.row().unwrap().clone();
+    press(&mut state, KeyCode::Char('i'));
+    state.update(Event::Fresh(Fresh {
+        rows: vec![(row.file, row.known, false)],
+        problems: Vec::new(),
+    }));
+    let mut detail = super::super::samples::detail();
+    detail.places[0].kind = super::super::data::Kind::Ignored;
+    detail.places[0].words = vec!["Theirs".into()];
+    state.update(Event::Opened(run, Ok(detail)));
+    assert_eq!(asked(&state), [17], "the question stays");
+    type_in(&mut state, "Mine");
+    let actions = press(&mut state, KeyCode::Enter);
+    let [Action::Order(Order::Ignore { seen, .. })] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(seen[..], []);
+}
+
 #[test]
 fn who_has_not_moved_stays_at_the_top_when_empty_files_go_down() {
     let mut state = with_files();
