@@ -423,6 +423,11 @@ pub(crate) fn test_git(dir: &Path, args: &[&str]) {
                 "commit.gpgsign=false",
                 "-c",
                 "init.defaultBranch=main",
+                // No cleaning up in the background while a test reads the project.
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
             ])
             .args(args)
             .current_dir(dir)

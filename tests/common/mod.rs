@@ -85,6 +85,12 @@ pub fn git(dir: &std::path::Path, args: &[&str]) {
             "protocol.file.allow=always",
             "-c",
             "init.defaultBranch=main",
+            // Git cleans up in the background after a commit, and its files come and go while a
+            // test reads the project.
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .args(args)
         .current_dir(dir)
