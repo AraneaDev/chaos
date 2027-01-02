@@ -466,7 +466,7 @@ def _serve(session):
 
     def leave_parent():
         """What a child does first: let go of everything that belongs to this process."""
-        os.setpgid(0, 0)
+        chaos_warm.own_group()
         _die_with_parent()
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, usual_handler)
@@ -527,7 +527,7 @@ def _start_job(session, items, job, leave_parent):
         return
     if pid == 0:
         _child(session, items, job, leave_parent, parent)
-    # Both sides do this, so that the group exists whoever comes first.
+    # Both sides do this, so that the group exists whoever comes first. The child makes sure.
     with contextlib.suppress(OSError):
         os.setpgid(pid, pid)
     _jobs[pid] = job["job"]

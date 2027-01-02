@@ -927,6 +927,72 @@ async fn job_that_cannot_reach_chaos_tells_which_step_went_wrong() {
     session.close().await;
 }
 
+/// macOS can refuse `setpgid` when a parent and its child ask for the same at once.
+#[tokio::test]
+async fn refused_process_group_is_an_error_only_when_it_is_not_there() {
+    for (refusal, fine) in [
+        ("after it was made", true),
+        ("once", true),
+        ("always", false),
+    ] {
+        let (files, python) = with_environment(|packages, repo| {
+            install_path_file(packages, repo);
+            fs::write(packages.join("refuse.pth"), "import refuse\n").unwrap();
+            let code = REFUSED_GROUP.replace("REFUSAL", refusal);
+            fs::write(packages.join("refuse.py"), code).unwrap();
+        });
+        files.write(
+            "tests/test_group.py",
+            "import os\n\ndef test_group():\n    assert os.getpgrp() == os.getpid()\n    \
+             assert os.getpgid(os.getppid()) == os.getppid()\n",
+        );
+        let world = files.world_for("src/shop/cart.py", python);
+        let session = world.start().await;
+        let end = end_of(&session, 0, &[]).await;
+        session.close().await;
+        if !fine {
+            let JobEnd::Failed { reason } = end else {
+                panic!("it may not run in the group of its parent: {end:?}");
+            };
+            assert!(reason.contains("PermissionError"), "{reason}");
+            continue;
+        }
+        let JobEnd::Done(result) = end else {
+            panic!("refused {refusal}: {end:?}");
+        };
+        assert_eq!(failed(&result), [""; 0], "refused {refusal}: {result:#?}");
+
+        let warm = world.warm().await;
+        let session = world.fork(&warm, 0).await;
+        let result = run(&session, 0, &[]).await;
+        assert_eq!(failed(&result), [""; 0], "refused {refusal}: {result:#?}");
+        session.close().await;
+        warm.close_or_stop(&CancellationToken::new()).await.unwrap();
+    }
+}
+
+/// Runs at the start of every Python process. The parent is always refused, so that only the
+/// child can make the group.
+const REFUSED_GROUP: &str = r#"
+import os
+
+real = os.setpgid
+refused = []
+
+def setpgid(pid, group):
+    if pid != 0:
+        raise PermissionError(1, "Operation not permitted")
+    if "REFUSAL" == "always" or not refused:
+        refused.append(1)
+        if "REFUSAL" == "after it was made":
+            real(pid, group)
+        raise PermissionError(1, "Operation not permitted")
+    real(pid, group)
+
+os.setpgid = setpgid
+os.register_at_fork(after_in_child=refused.clear)
+"#;
+
 #[tokio::test]
 async fn jobs_end_when_the_pytest_process_is_killed() {
     let world = Files::with_tests(ENDLESS).world();

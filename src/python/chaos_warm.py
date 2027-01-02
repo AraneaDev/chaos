@@ -538,7 +538,7 @@ def _fork(waiting, request):
         return None
     if pid == 0:
         try:
-            os.setpgid(0, 0)
+            own_group()
             _die_with(parent, output)
             if seeded is not None:
                 random.setstate(seeded)
@@ -554,7 +554,7 @@ def _fork(waiting, request):
             _say_to(output, traceback.format_exc())
             os._exit(70)
         return 0
-    # Both sides do this, so that the group exists whoever comes first.
+    # Both sides do this, so that the group exists whoever comes first. The child makes sure.
     try:
         os.setpgid(pid, pid)
     except OSError:
@@ -563,6 +563,27 @@ def _fork(waiting, request):
     waiting.sessions.add(pid)
     waiting.send({"started": pid})
     return pid
+
+
+def own_group():
+    """Gives this forked child a process group of its own, which is killed as a whole later.
+
+    The parent asks for the same at the same moment. macOS then refuses one of the two now and
+    then. That is no error when the group is there, and otherwise it may be there a moment later.
+    A child that stays in the group of its parent may not go on.
+    """
+    import time
+
+    for wait in (0.001, 0.01, 0.1, None):
+        try:
+            os.setpgid(0, 0)
+            return
+        except PermissionError:
+            if os.getpgrp() == os.getpid():
+                return
+            if wait is None:
+                raise
+        time.sleep(wait)
 
 
 def _find_prctl():
