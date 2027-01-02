@@ -257,7 +257,7 @@ class File {
     }
   }
 
-  /** The program with a change of Chaos typed in, with brackets where the README says. */
+  /** The program with a change of Chaos typed in, with brackets where docs/languages/typescript.md says. */
   typed(part, change) {
     let { start, end, written } = change
     // A statement without a semicolon is as long as what it consists of.
