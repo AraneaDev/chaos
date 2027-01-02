@@ -150,14 +150,60 @@ impl App {
     }
 
     fn output(&self) -> String {
-        String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+        let seen = self.seen.lock().unwrap();
+        // Without the first bytes of a letter that is still coming, or the length would change.
+        let end = match std::str::from_utf8(&seen) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => seen.len(),
+        };
+        String::from_utf8_lossy(&seen[..end]).into_owned()
     }
 
-    /// Waits for a text after the first `from` bytes, and says where the output ends then.
+    /// Waits for a text after the first `from` bytes, and says where it ends. What was drawn right
+    /// after it can have come at the same time, and a next wait must still find that.
     #[track_caller]
     fn wait_for(&self, from: usize, text: &str) -> usize {
-        let end = self.comes(from, text, PATIENCE);
-        end.unwrap_or_else(|| panic!("no {text:?} in {:?}", self.output().get(from..)))
+        // No closure: a failure has to name the line of the test.
+        match self.comes(from, text, PATIENCE) {
+            Some(end) => end,
+            None => self.misses(from, text),
+        }
+    }
+
+    /// Fails, and tells where it went wrong: whether the app is still there, whether it has read the
+    /// keys, and whether this test still hears what the app writes.
+    #[track_caller]
+    fn misses(&self, from: usize, text: &str) -> ! {
+        let id = self.child.id().to_string();
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "stat=,time=", "-p", &id]);
+        let app = ps.output().unwrap().stdout;
+        let unread = self.terminal.as_ref().map(|terminal| {
+            let mut count: libc::c_int = -1;
+            // SAFETY: the descriptor is open, and the call writes one number.
+            unsafe { libc::ioctl(terminal.as_raw_fd(), libc::FIONREAD as _, &raw mut count) };
+            count
+        });
+        // SAFETY: zeroes are valid for it, and the call only looks: the child stays to be waited for.
+        let end = unsafe {
+            let mut end = std::mem::zeroed::<libc::siginfo_t>();
+            let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, self.child.id(), &raw mut end, how);
+            (end.si_pid() != 0).then(|| (end.si_code, end.si_status()))
+        };
+        let hears = self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| !reader.is_finished());
+        let output = self.output();
+        let before: Vec<char> = output.chars().rev().take(300).collect();
+        panic!(
+            "no {text:?} in {:?}\nthe app in ps: {:?}, its end: {end:?}, keys that it has not read: {unread:?}, \
+             its output is read: {hears}, the last it wrote: {:?}",
+            output.get(from..),
+            String::from_utf8_lossy(&app).trim(),
+            before.iter().rev().collect::<String>()
+        );
     }
 
     /// As `wait_for`, and nothing when it does not come in time.
@@ -165,8 +211,8 @@ impl App {
         let until = Instant::now() + time;
         loop {
             let output = self.output();
-            if output.get(from..).is_some_and(|new| new.contains(text)) {
-                return Some(output.len());
+            if let Some(at) = output.get(from..).and_then(|new| new.find(text)) {
+                return Some(from + at + text.len());
             }
             if Instant::now() >= until {
                 return None;
@@ -185,7 +231,7 @@ impl App {
                 return end;
             }
         }
-        panic!("no {text:?} in {:?}", self.output().get(from..));
+        self.misses(from, text);
     }
 
     fn press(&mut self, keys: &str) {
@@ -747,8 +793,9 @@ fn a_broken_settings_file_is_on_the_screen() {
     app.wait_for(0, "config.toml");
     app.wait_for(0, "press r");
     app.press("r");
-    std::fs::write(&file, good).unwrap();
+    // The first one can still read it, and then the second one has nothing new to draw.
     let seen = app.output().len();
+    std::fs::write(&file, good).unwrap();
     app.press("r");
     app.wait_for(seen, "price.py");
     app.press("q");
