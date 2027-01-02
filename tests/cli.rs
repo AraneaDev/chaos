@@ -2188,11 +2188,8 @@ fn the_ignore_file_keeps_its_mode_and_leaves_no_other_file() {
             & 0o777
     };
     // Read without setting it, which would change it for the other tests for a moment.
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let umask = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Umask:"))
-        .unwrap();
+    let shell = Command::new("sh").args(["-c", "umask"]).output().unwrap();
+    let umask = String::from_utf8(shell.stdout).unwrap();
     let umask = u32::from_str_radix(umask.trim(), 8).unwrap();
     assert_eq!(mode(), 0o666 & !umask, "a new file");
     fs::set_permissions(ignored_file(&project), fs::Permissions::from_mode(0o600)).unwrap();

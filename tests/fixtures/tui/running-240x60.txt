@@ -1,0 +1,60 @@
+
+   乱 chaos  ›  shop  ›  audit of src/Cart/Coupon.php                                                                                                                                                                         running for 44s
+
+   ▌
+   ▌  Trying mistakes   44 of 56                                                                                                                                                                                            about 24s left
+   ▌
+   ▌  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▌
+   ▌  14 caught    8 missed by the tests    22 in code that no test runs    12 to go
+   ▌
+
+
+      SCORE SO FAR                    FOUND SO FAR                                                                                                                                                                            newest first
+
+      ▀▀█ ▀█                       ▌  ×    14   isMember()    $years >= 3 && $user->active() can be true
+       ▀█  █
+      ▀▀▀ ▀▀▀                         ×     9   discount()    this can return 0.0
+
+      was 0 in the last audit         ×     7   discount()    this can return 0.0
+
+                                      ×     7   discount()    * can be /
+      NOW
+                                      ×     7   discount()    this can return nothing
+      line 14, isMember()
+      $years >= 3 && $user->act…      ×     6   discount()    > can be ===
+
+                                      ×     6   discount()    > can be <
+
+                                      ×     6   discount()    $age > 65 can be true
+
+                                      ○    19   refund()      no test gets here                                                                                                                                                22 mistakes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+      Your files are not
+      touched: this happens in
+      a copy.
+
+
+
+
+
+     esc look at other files, this goes on     x stop                                                                                                                                                                              ? all keys
+

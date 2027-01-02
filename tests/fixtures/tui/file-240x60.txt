@@ -1,0 +1,60 @@
+
+   乱 chaos  ›  shop  ›  src/Cart/Discount.php                                                                                                                                                                                 audited 2h ago
+
+   ▀▀█ █▀█   The tests of this file notice 34 of 43 small mistakes
+     █ ▀▀█   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+     ▀ ▀▀▀   34 caught    6 missed by the tests    3 in code that no test runs    1 ignored    1 gone
+
+
+
+      WHAT THE TESTS MISS                                                                   THE MISTAKE                                                                                                    line 23, in Discount.discount()
+
+      Discount.discount()                                                          3        15        public function __construct(
+   ▌  ×   23  exactly 65 goes unnoticed                                                     16            private Clock $clock,
+      ×   24  0.9 can be another number                                                     17            private Prices $prices,
+                                                                                            18        ) {}
+      Discount.isMember()                                                          2        19
+      ×   38  && can be ||                                                                  20        /** Lower price for older customers. */
+      ×   38  && $user->active() can be left out                                            21        public function discount(int $age, float $sum): float
+                                                                                            22        {
+      Discount.refund()                                                            3        23  -         if ($age > 65) {                                                                                                       your code
+      ○   43  no test calls this function                                                       +         if ($age >= 65) {                                                                                                    the mistake
+                                                                                            24                return $sum * 0.9;
+      IGNORED                                                                      1        25            }
+      ·   33  100 can be another number                                                     26
+                                                                                            27            return $sum;
+      GONE SINCE THE AUDIT                                                         1        28        }
+      ·   12  12 can be 13                                                                  29
+                                                                                            30        /** Steps of ten, for the price list. */
+      NOTES                                                                        1        31        public function steps(): array
+      The folder `var` is not copied, because git ignores it.                               32        {
+                                                                                            33            return range(0, 100, 10);
+                                                                                            34        }
+                                                                                            35
+                                                                                            36        public function isMember(User $user): bool
+                                                                                            37        {
+                                                                                            38            return $user->since() && $user->active();
+                                                                                            39        }
+                                                                                            40
+                                                                                            41        public function refund(float $sum): float
+
+                                                                                            With this mistake, 4 tests ran here and still passed.
+
+
+                                                                                         ▌
+                                                                                         ▌  WRITE THIS TEST
+                                                                                         ▌
+                                                                                         ▌  1  Call discount() so that $age is exactly 65, and check what it returns.
+                                                                                         ▌
+                                                                                         ▌  2  Press v here. Only the 9 mistakes that are not caught are tried again.
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+                                                                                         ▌
+
+
+     v verify with a new test     a audit again   i ignore   esc back                                                                                                                                                              ? all keys
+

@@ -183,6 +183,8 @@ pub struct Unfinished {
     pub lost_process: bool,
     /// The signal that ended the process, when it was one.
     pub signal: Option<Signal>,
+    /// Not even the first test had started, so its end says nothing of the tests.
+    pub before_first: bool,
 }
 
 /// The status of a process that has ended when nobody knows how. `chaos_warm.py` says it too.
@@ -313,9 +315,13 @@ impl Session {
 
         let answer = {
             let first = async {
-                let (stream, _) = listener.accept().await?;
+                let step = |step: &str, error: io::Error| {
+                    io::Error::new(error.kind(), format!("{step}: {error}"))
+                };
+                let accepted = listener.accept().await;
+                let (stream, _) = accepted.map_err(|e| step("accepting its connection", e))?;
                 let mut main = MainConnection::new(stream);
-                let message = main.next().await;
+                let message = main.next().await.map_err(|e| step("reading", e));
                 io::Result::Ok((main, message))
             };
             tokio::pin!(first);
@@ -452,7 +458,9 @@ impl Session {
                 running.cancel();
                 // A pytest that no longer reacts must not keep Chaos waiting.
                 match tokio::time::timeout(JOB_END_TIME, running.end()).await {
-                    Ok(JobEnd::Died { at, .. }) => JobEnd::Stopped { at: Some(at) },
+                    Ok(JobEnd::Died { at, .. }) if !at.before_first => {
+                        JobEnd::Stopped { at: Some(at) }
+                    }
                     // It had just ended, so there is a result after all.
                     Ok(JobEnd::Done(result)) => JobEnd::Done(result),
                     Ok(_) => JobEnd::Stopped { at: None },
@@ -477,6 +485,18 @@ impl Session {
     /// sent, and none when pytest is still there.
     pub async fn stopped_by(&mut self) -> Option<Signal> {
         self.pytest.stopped_by().await
+    }
+
+    /// How pytest ended and the last that it printed, for when `ended` says so after a job.
+    pub async fn last_words(&mut self) -> (Option<String>, String) {
+        let limit = Duration::from_millis(500);
+        let status = tokio::time::timeout(limit, self.pytest.handle.wait()).await;
+        let status = status.ok().and_then(Result::ok);
+        let output = tokio::time::timeout(limit, self.pytest.output()).await;
+        (
+            status.map(|status| status.to_string()),
+            output.unwrap_or_default(),
+        )
     }
 
     /// Lets pytest end in the usual way, with at most 5 seconds for the project to clean up.
@@ -732,7 +752,9 @@ impl Pytest {
     /// The end of what it printed. Call it when the process has ended.
     async fn output(&mut self) -> String {
         // A process that pytest left behind can keep the pipe open.
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        if !self.reader.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.reader).await;
+        }
         String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
     }
 }

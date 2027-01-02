@@ -1,6 +1,6 @@
 [package]
 name = "chaos"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Mutation testing for Python, TypeScript, JavaScript, PHP and Rust, written in Rust"
@@ -11,14 +11,14 @@ publish = false
 ruff_python_parser = "=0.0.24"
 ruff_python_ast = "=0.0.24"
 ruff_text_size = "=0.0.24"
-oxc_allocator = "=0.163.0"
-oxc_ast = "=0.163.0"
-oxc_ast_visit = "=0.163.0"
-oxc_parser = { version = "=0.163.0", default-features = false }
-oxc_regular_expression = "=0.163.0"
-oxc_semantic = "=0.163.0"
-oxc_span = "=0.163.0"
-oxc_syntax = "=0.163.0"
+oxc_allocator = "=0.165.1"
+oxc_ast = "=0.165.1"
+oxc_ast_visit = "=0.165.1"
+oxc_parser = { version = "=0.165.1", default-features = false }
+oxc_regular_expression = "=0.165.1"
+oxc_semantic = "=0.165.1"
+oxc_span = "=0.165.1"
+oxc_syntax = "=0.165.1"
 mago-allocator = "=1.69.1"
 mago-database = "=1.69.1"
 mago-span = "=1.69.1"
@@ -34,9 +34,9 @@ toml = "1.2.3"
 # Only for `chaos setup`, which edits the user's settings file and keeps its comments.
 toml_edit = "0.25.21"
 thiserror = "2.0.21"
-libc = "0.2.191"
+libc = "0.2.192"
 serde_json = "1.0.157"
-tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util = "0.7.20"
 clap = { version = "4.6.10", features = ["derive"] }
 schemars = "1.2.3"
@@ -54,4 +54,4 @@ unicode-width = "0.2.3"
 assert_cmd = "2.2.2"
 rmcp = { version = "=3.13.0", features = ["client", "transport-child-process"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread"] }

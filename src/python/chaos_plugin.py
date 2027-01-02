@@ -466,7 +466,7 @@ def _serve(session):
 
     def leave_parent():
         """What a child does first: let go of everything that belongs to this process."""
-        os.setpgid(0, 0)
+        chaos_warm.own_group()
         _die_with_parent()
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, usual_handler)
@@ -523,11 +523,11 @@ def _start_job(session, items, job, leave_parent):
     try:
         pid = _fork()
     except OSError as error:
-        _send_exit(job["job"], f"could not be started: {error}", [])
+        _send_exit(job["job"], f"could not be started, fork: {error}", [])
         return
     if pid == 0:
         _child(session, items, job, leave_parent, parent)
-    # Both sides do this, so that the group exists whoever comes first.
+    # Both sides do this, so that the group exists whoever comes first. The child makes sure.
     with contextlib.suppress(OSError):
         os.setpgid(pid, pid)
     _jobs[pid] = job["job"]
@@ -565,7 +565,24 @@ def _report_ended_jobs():
                 name = f" ({signal.Signals(-code).name})"
             _send_exit(number, f"stopped by signal {-code}{name}", left)
         else:
-            _send_exit(number, f"ended early with exit code {code}", left)
+            _send_exit(number, f"ended early with exit code {code}{_why_ended(number)}", left)
+
+
+def _note_why(number, text):
+    """Keeps why a job could not go on. Its output can be that of a test already."""
+    with contextlib.suppress(Exception):
+        _write(os.path.join(_SESSION, f"why-{number}"), text[-_MESSAGE_LIMIT:])
+
+
+def _why_ended(number):
+    path = os.path.join(_SESSION, f"why-{number}")
+    try:
+        with open(path, encoding="utf-8") as file:
+            text = file.read()
+        os.unlink(path)
+    except (OSError, ValueError):
+        return ""
+    return f":\n{text}"
 
 
 def _send_exit(number, status, left):
@@ -584,6 +601,7 @@ def _child(session, items, job, leave_parent, parent):
         leave_parent()
         if os.getppid() != parent:
             # The parent ended before this child asked to be told.
+            _note_why(job["job"], "pytest was gone before the job had started")
             os._exit(1)
         me = os.getpid()
         chaos = _Chaos(job["job"])
@@ -606,6 +624,7 @@ def _child(session, items, job, leave_parent, parent):
         os._exit(0)
     except BaseException:
         with contextlib.suppress(BaseException):
+            _note_why(job["job"], traceback.format_exc())
             traceback.print_exc()
     finally:
         os._exit(70)

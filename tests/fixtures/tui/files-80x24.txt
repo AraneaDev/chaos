@@ -7,7 +7,7 @@
    ▌  NEXT  src/Cart/Discount.php
    ▌        can do better: 34 of 43 mistakes are caught.
 
-      WEAKEST FILES FIRST              SCORE              MISSED   NOT RUN
+      WEAKEST 1 to 12 of 15            SCORE              MISSED   NOT RUN
       src/Cart/Coupon.php              ×   0  ━━━━━━━━━        -        14
       src/Invoice/Round.php            ×  44  ━━━━━━━━━       17         4
    ▌  src/Cart/Discount.php            ▲  79  ━━━━━━━━━        6         3

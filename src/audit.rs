@@ -1328,6 +1328,7 @@ impl Steps<'_> {
             settings: self.settings,
             deadline,
             machine: self.machine,
+            said_when_lost: None,
         };
         let results = test_mutants(&context, stop, listen).await?;
         Ok((results, instrumented.left_out))

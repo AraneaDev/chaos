@@ -1,16 +1,16 @@
 
-                    乱 chaos  ›  shop  ›  src/Cart/Coupon.php                                                                                                         audited 2h ago
+   乱 chaos  ›  shop  ›  src/Cart/Coupon.php                                                                                                                                           audited 2h ago
 
-                    ▀█  █▀█ █▀█   The tests of this file notice 34 of 34, or of 36 with the possible ones
-                     █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-                    ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
+   ▀█  █▀█ █▀█   The tests of this file notice 34 of 34, or of 36 with the possible ones
+    █  █ █ █ █   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▀▀▀ ▀▀▀ ▀▀▀   34 caught    0 missed by the tests    0 in code that no test runs    2 possible weak spots
 
 
 
-                       WHAT THE TESTS MAY MISS                                         THE MISTAKE                                                  line 43, in Discount.refund()
+      WHAT THE TESTS MAY MISS                                                          THE MISTAKE                                                                   line 43, in Discount.refund()
 
-                       POSSIBLE WEAK SPOTS                                    2        30        /** Steps of ten, for the price list. */
-                    ▌  ?   43  - can be +                                              31        public function steps(): array
+      POSSIBLE WEAK SPOTS                                                     2        30        /** Steps of ten, for the price list. */
+   ▌  ?   43  - can be +                                                               31        public function steps(): array
                                                                                        32        {
                                                                                        33            return range(0, 100, 10);
                                                                                        34        }
@@ -22,8 +22,8 @@
                                                                                        40
                                                                                        41        public function refund(float $sum): float
                                                                                        42        {
-                                                                                       43  -         return $sum - 5;                                                   your code
-                                                                                           +         return $sum + 5;                                                 the mistake
+                                                                                       43  -         return $sum - 5;                                                                    your code
+                                                                                           +         return $sum + 5;                                                                  the mistake
                                                                                        44        }
                                                                                        45    }
 
@@ -36,8 +36,8 @@
                                                                                     ▌
                                                                                     ▌  1  Repair DiscountTest::testRefund first.
                                                                                     ▌
-                                                                                    ▌  2  Press v here. Only the 2 mistakes that are not caught are
-                                                                                    ▌     tried again.
+                                                                                    ▌  2  Press v here. Only the 2 mistakes that are not caught are tried again.
+                                                                                    ▌
                                                                                     ▌
                                                                                     ▌
                                                                                     ▌
@@ -46,5 +46,5 @@
                                                                                     ▌
 
 
-                      v verify with a new test     a audit again   esc back                                                                                               ? all keys
+     v verify with a new test     a audit again   esc back                                                                                                                                 ? all keys
 

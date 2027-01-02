@@ -221,8 +221,17 @@ fn missed_now(job: &Job) -> Option<(&Shown, Worst)> {
 fn parts(state: &State, job: &Job, c: &mut Canvas) {
     let width = c.area().width;
     let (end, bottom) = (width - 2, c.bottom());
-    let (time, missed, count) = (end, end - 9, end - 22);
-    let bar = (width / 5).clamp(8, 40);
+    let is_wide = width >= 140;
+    // Names keep what most of them need, and the rest goes to the bar.
+    let (time, missed) = (end, end - 9);
+    let score = is_wide.then_some(missed - 14);
+    let count = score.map_or(missed - 13, |score| score - 9);
+    let names = job.parts.iter().map(|part| part.name.width()).max();
+    let most = match is_wide {
+        true => (count - 10).saturating_sub(4 + names.unwrap_or(0).clamp(30, 70) + 3),
+        false => 40,
+    };
+    let bar = most.min(if is_wide { 90 } else { width / 5 }).max(8);
     let name = count - 10 - bar;
     let selected = &job.parts[job.row.min(job.parts.len() - 1)];
     let (title, about): (&'static str, Vec<Shown>) = match &selected.part {
@@ -250,10 +259,33 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
     };
     let is_big = width >= 100 && c.area().height >= 32;
     let end_of_list = if is_big {
-        let height = (c.area().height / 3).clamp(11, 16);
+        // The list takes what it needs, with air when that fits, and the panels have the rest.
+        let least = (c.area().height / 3).clamp(11, 16);
+        let list = u16::try_from(job.parts.len() * 2 + 13).unwrap_or(u16::MAX);
+        let left = bottom.checked_sub(list).filter(|left| *left >= 11);
+        let height = left.unwrap_or(least);
         let below = Rect::new(0, bottom - height, width, height);
-        let left = width * 5 / 8;
-        worst(job, c, Rect::new(0, below.y, left - 1, height));
+        let runs = |part: &&FilePart| matches!(part.part, Part::Runs { .. });
+        let running = job
+            .parts
+            .iter()
+            .find(runs)
+            .filter(|_| is_wide && job.is_busy());
+        let found = running.zip(job.live.as_ref());
+        let left = match found {
+            Some((part, live)) => {
+                let (from, left) = (width * 3 / 8 + 1, width * 3 / 4);
+                let middle = Rect::new(from, below.y, left - from - 1, height);
+                live::newest(&part.name, live, c, middle);
+                worst(job, c, Rect::new(0, below.y, from - 1, height));
+                left
+            }
+            None => {
+                let left = width * 5 / 8;
+                worst(job, c, Rect::new(0, below.y, left - 1, height));
+                left
+            }
+        };
         let right = Rect::new(left, below.y, width - left, height);
         text(c, right, title, &about, 0, true);
         below.y - 1
@@ -272,16 +304,21 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
         c.put(name, 10, count - 6, "TRIED", TITLE);
     }
     c.right(4, 10, count, "DONE", TITLE);
+    if let Some(score) = score {
+        c.right(4, 10, score, "SCORE", TITLE);
+    }
     c.right(4, 10, missed, "NOT CAUGHT", TITLE);
     c.right(4, 10, time, "TIME", TITLE);
-    let room = usize::from(end_of_list.saturating_sub(12));
+    let rows = usize::from(end_of_list.saturating_sub(12));
+    let step = 1 + usize::from(is_big && job.parts.len() * 2 <= rows + 1);
+    let room = rows.div_ceil(step);
     let from = scroll(job.row, job.parts.len(), room);
     for (index, part) in job.parts.iter().enumerate().skip(from).take(room) {
-        let y = 12 + (index - from) as u16;
+        let y = 12 + ((index - from) * step) as u16;
         let is_selected = index == job.row;
         if is_selected {
             c.select(Rect::new(0, y, width, 1), true);
-        } else if (index - from) % 2 == 1 {
+        } else if step == 1 && (index - from) % 2 == 1 {
             c.fill(Rect::new(0, y, width, 1), Ground::Stripe);
         }
         let quiet = quiet(is_selected);
@@ -324,10 +361,14 @@ fn parts(state: &State, job: &Job, c: &mut Canvas) {
         }
         match &part.part {
             Part::Done {
+                score: of,
                 missed: number,
                 seconds,
                 ..
             } => {
+                if let (Some(end), Some(of)) = (score, of) {
+                    c.number(y, end, (*of).into(), bold_if(is_selected));
+                }
                 c.number(y, missed, *number, bold_if(is_selected));
                 c.right(missed, y, time, shown(took(*seconds)), quiet);
             }

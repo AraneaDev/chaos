@@ -10,12 +10,12 @@
             ▌  tab        next part, or next folder
             ▌  enter      open, or change
             ▌  esc        back, or close
-            ▌  /          search a file by name
+            ▌  /          search by folder or name
+            ▌  f          weak, changed or no audit
             ▌
             ▌  APP
             ▌  s          settings
             ▌  m          connect to Claude and others
-            ▌  p          progress of the audit
             ▌
             ▌  With an audit running, q asks first. ctrl+c stops
             ▌  it, cleans up and quits.

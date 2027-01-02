@@ -15,7 +15,8 @@ const LEFT: &[(&str, &[Hint])] = &[
             ("tab", "next part, or next folder"),
             ("enter", "open, or change"),
             ("esc", "back, or close"),
-            ("/", "search a file by name"),
+            ("/", "search by folder or name"),
+            ("f", "weak, changed or no audit"),
         ],
     ),
     (

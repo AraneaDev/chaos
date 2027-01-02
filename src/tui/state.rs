@@ -17,6 +17,7 @@ use crate::config::edit::{Draft, Scope};
 use crate::runs::RunId;
 use crate::triage::MAX_FILES;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -79,11 +80,41 @@ pub struct Said {
     pub is_wrong: bool,
 }
 
+/// Which files show, by what is known of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Only {
+    All,
+    /// With a mistake that is missed or that no test runs, or a possible weak spot.
+    Weak,
+    /// Changed since its audit.
+    Edited,
+    NoAudit,
+}
+
+impl Only {
+    const EACH: [Only; 4] = [Only::All, Only::Weak, Only::Edited, Only::NoAudit];
+
+    fn has(self, row: &Row) -> bool {
+        let known = row.known.as_ref();
+        match self {
+            Only::All => true,
+            Only::Weak => known.is_some_and(|known| known.count.open() > 0),
+            Only::Edited => known.is_some_and(|known| known.is_edited),
+            Only::NoAudit => known.is_none() && row.off.is_none(),
+        }
+    }
+}
+
 /// Where the reader is in the list of files.
 #[derive(Debug)]
 pub struct FilesView {
     /// Only the files in this one.
     pub folder: Option<Shown>,
+    pub only: Only,
+    /// How many files showed when they were last drawn, which is how far a page goes.
+    pub page: Cell<usize>,
+    /// The first file that showed then.
+    pub from: Cell<usize>,
     /// In the rows that show.
     pub row: usize,
     pub search: Field,
@@ -272,6 +303,9 @@ impl State {
             listing: None,
             files: FilesView {
                 folder: None,
+                only: Only::All,
+                page: Cell::new(10),
+                from: Cell::new(0),
                 row: 0,
                 search: Field::default(),
                 is_searching: false,
@@ -316,29 +350,42 @@ impl State {
         self.checked.get(&run.to_string())?.get(&number)
     }
 
-    /// The files that show: those of the chosen folder with the searched text in their name. The
-    /// ones without code to test are only counted.
+    /// The files that show: those of the chosen folder and kind with the searched words in their
+    /// name. The ones without code to test are only counted.
     pub fn rows(&self) -> Vec<&Row> {
-        self.asked_for().filter(|row| !row.is_bare).collect()
+        self.shown_rows().collect()
+    }
+
+    fn shown_rows(&self) -> impl Iterator<Item = &Row> {
+        self.asked_for(self.files.only).filter(|row| !row.is_bare)
     }
 
     /// How many files would show if there were code to test in them.
     pub fn bare(&self) -> usize {
-        self.asked_for().filter(|row| row.is_bare).count()
+        let only = self.files.only;
+        self.asked_for(only).filter(|row| row.is_bare).count()
     }
 
-    fn asked_for(&self) -> impl Iterator<Item = &Row> {
+    fn asked_for(&self, only: Only) -> impl Iterator<Item = &Row> {
         let search = self.files.search.text().to_lowercase();
+        let words: Vec<String> = search.split_whitespace().map(str::to_string).collect();
         let rows = self.listing.iter().flat_map(|listing| &listing.rows);
         rows.filter(move |row| {
             let is_here = (self.files.folder.as_ref()).is_none_or(|folder| *folder == row.folder);
-            is_here && row.name.as_str().to_lowercase().contains(&search)
+            if !is_here || !only.has(row) {
+                return false;
+            }
+            if words.is_empty() {
+                return true;
+            }
+            let name = row.name.as_str().to_lowercase();
+            words.iter().all(|word| name.contains(word))
         })
     }
 
     /// The selected file.
     pub fn row(&self) -> Option<&Row> {
-        self.rows().get(self.files.row).copied()
+        self.shown_rows().nth(self.files.row)
     }
 
     pub fn row_of(&self, file: &Path) -> Option<&Row> {
@@ -1345,17 +1392,50 @@ impl State {
                 files.search = Field::default();
                 files.is_searching = false;
             }
-            KeyCode::Enter | KeyCode::Tab => files.is_searching = false,
+            KeyCode::Enter | KeyCode::Tab => {
+                // To the list, and to the file that is selected there.
+                files.is_searching = false;
+                return;
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
-                return self.move_file(moved(key.code).unwrap_or(0));
+                return self.move_file(key.code);
             }
             _ => _ = files.search.key(key),
         }
         self.files.row = 0;
     }
 
-    fn move_file(&mut self, by: isize) {
-        self.files.row = stepped(self.files.row, by, self.rows().len());
+    /// A page is what shows.
+    fn move_file(&mut self, code: KeyCode) {
+        let page = isize::try_from(self.files.page.get().max(1)).unwrap_or(1);
+        let by = match code {
+            KeyCode::PageUp => -page,
+            KeyCode::PageDown => page,
+            _ => moved(code).unwrap_or(0),
+        };
+        if matches!(code, KeyCode::PageUp | KeyCode::PageDown) {
+            // The whole list moves, and the cursor stays on its row of the screen.
+            let from = &self.files.from;
+            from.set(from.get().saturating_add_signed(by));
+        }
+        self.files.row = stepped(self.files.row, by, self.shown_rows().count());
+    }
+
+    /// Shows only the files of the next kind that has some here, and after the last one all.
+    fn next_kind(&mut self) {
+        let at = Only::EACH.iter().position(|only| *only == self.files.only);
+        let after = Only::EACH.iter().cycle().skip(at.unwrap_or(0) + 1);
+        let has_some =
+            |only: &&Only| **only == Only::All || self.asked_for(**only).any(|row| !row.is_bare);
+        let next = *after
+            .take(Only::EACH.len())
+            .find(has_some)
+            .unwrap_or(&Only::All);
+        if next == self.files.only {
+            return self.say("There is nothing to filter here.");
+        }
+        self.files.only = next;
+        self.files.row = 0;
     }
 
     /// Shows only the files of the next folder, and after the last one all of them.
@@ -1372,8 +1452,8 @@ impl State {
     }
 
     fn files_key(&mut self, key: KeyEvent) {
-        if let Some(by) = moved(key.code) {
-            return self.move_file(by);
+        if moved(key.code).is_some() {
+            return self.move_file(key.code);
         }
         match key.code {
             KeyCode::Char('n') => {
@@ -1388,11 +1468,13 @@ impl State {
             KeyCode::Char('/') => {
                 self.files.is_searching = true;
             }
+            KeyCode::Char('f') => self.next_kind(),
             KeyCode::Tab => self.next_folder(1),
             KeyCode::BackTab => self.next_folder(-1),
             KeyCode::Esc => {
                 self.files.search = Field::default();
                 self.files.folder = None;
+                self.files.only = Only::All;
                 self.files.row = 0;
             }
             KeyCode::Enter => {
@@ -1402,7 +1484,24 @@ impl State {
         }
     }
 
+    /// Whether the open file has a run that is read at this moment, as after something else has
+    /// changed what is ignored.
+    fn is_being_read(&self) -> bool {
+        let run = self.open_run();
+        run.is_some_and(|run| self.detail(&run).is_none())
+    }
+
     fn file_key(&mut self, key: KeyEvent) {
+        // There is nothing to move in or to choose from, and the cursor has to stay where it was.
+        let needs_places = moved(key.code).is_some()
+            || matches!(
+                key.code,
+                KeyCode::Left | KeyCode::Right | KeyCode::Char(' ' | 'i' | 'u')
+            );
+        if needs_places && self.is_being_read() {
+            self.say(STILL_READING);
+            return;
+        }
         let places = self.open_detail().map_or(0, |detail| detail.places.len());
         let changes = self.place().map_or(0, |place| place.changes.len());
         let panel = self.panel();
@@ -1535,6 +1634,7 @@ fn moved(code: KeyCode) -> Option<isize> {
 const FAR: isize = 1 << 40;
 /// How many runs are kept as they were read.
 const KEPT: usize = 16;
+const STILL_READING: &str = "This audit is still being read. Press it again in a moment.";
 const READING: &str = "Reading the files and their runs again.";
 
 #[cfg(test)]

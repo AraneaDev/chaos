@@ -11,7 +11,7 @@ use crate::ignored;
 use crate::php;
 use crate::php::runner::Remembered;
 use crate::project::{Language, Project, ask};
-use crate::runs::{RunId, SavedResult, SavedRun};
+use crate::runs::{RunId, SavedResult, SavedRun, has_run_all};
 use crate::rust::build::is_lasting;
 use crate::rust::cargo::{Configs, Workspace, programs_of_variables};
 use crate::rust::lock::names_nothing_from_elsewhere;
@@ -193,7 +193,7 @@ pub(crate) fn reusable(runs: &[SavedRun]) -> HashMap<MutantKey, Earlier> {
     let may_be_used = |result: &SavedResult, run: &SavedRun| match result {
         SavedResult::Killed { .. } | SavedResult::CouldNotBeSwitched { .. } => true,
         SavedResult::Survived { .. } | SavedResult::NotReached => {
-            !run.partial && !run.left_tests_out
+            has_run_all(run.partial, run.left_tests_out)
         }
         SavedResult::NotMeasured { reason } => is_lasting(reason),
         _ => false,

@@ -2,6 +2,8 @@
 //! id together with the moment it started.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long processes that were killed get to disappear.
@@ -114,6 +116,8 @@ pub(crate) struct Usage {
     pub pids: Vec<libc::pid_t>,
     /// The memory of all of them.
     pub memory: u64,
+    /// The most memory that one of its descendants uses, without itself.
+    pub largest_below: u64,
     /// The most that one of them could write to, used or not, which is what a memory limit counts.
     /// 0 when the system does not tell.
     pub writable: u64,
@@ -122,14 +126,23 @@ pub(crate) struct Usage {
 pub(crate) fn usage(root: libc::pid_t) -> Usage {
     let all = list();
     let pids: Vec<libc::pid_t> = below(&all, root).into_iter().chain([root]).collect();
-    let infos = pids.iter().filter_map(|pid| all.get(pid));
-    let memory = infos.map(|info| info.resident).sum();
+    let used = |pid: &libc::pid_t| all.get(pid).map_or(0, |info| info.resident);
+    let memory = pids.iter().map(used).sum();
+    let descendants = pids.iter().filter(|pid| **pid != root);
+    let largest_below = descendants.map(used).max().unwrap_or(0);
     let writable = pids.iter().filter_map(|&pid| system::writable(pid)).max();
     Usage {
         memory,
+        largest_below,
         writable: writable.unwrap_or(0),
         pids,
     }
+}
+
+/// The most memory that the process has used at any moment, as the system has kept it, also after it
+/// has ended and until somebody asks for its exit code. Only macOS tells it.
+pub(crate) fn most_ever(pid: libc::pid_t) -> Option<u64> {
+    system::most_ever(pid).filter(|most| *most > 0)
 }
 
 /// All descendants of `root`, without itself.
@@ -280,6 +293,32 @@ fn end_all(
     }
 }
 
+/// Whether something in this folder is named in an environment.
+fn names(environment: &[u8], folder: &Path) -> bool {
+    let mut inside = folder.as_os_str().as_bytes().to_vec();
+    inside.push(b'/');
+    let mut parts = environment.windows(inside.len());
+    parts.any(|part| part == inside)
+}
+
+/// The environment in what macOS gives of a process: the number of arguments, the path of the
+/// program with zeros after it, the arguments, and then the environment, each with a zero at its
+/// end. Empty when it is not like that.
+#[cfg(any(test, target_os = "macos"))]
+fn after_arguments(all: &[u8]) -> &[u8] {
+    let after = || {
+        let (count, rest) = all.split_first_chunk()?;
+        let path = rest.iter().position(|byte| *byte == 0)?;
+        let rest = &rest[path..];
+        let mut rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+        for _ in 0..i32::from_ne_bytes(*count) {
+            rest = &rest[rest.iter().position(|byte| *byte == 0)? + 1..];
+        }
+        Some(rest)
+    };
+    after().unwrap_or_default()
+}
+
 fn runs(processes: &Processes, process: Process) -> bool {
     (processes.get(&process.pid)).is_some_and(|info| info.start == process.start && !info.ended)
 }
@@ -293,8 +332,8 @@ fn runs(processes: &Processes, process: Process) -> bool {
 pub(crate) fn end_strays(
     processes: &[Process],
     leaders: &[Process],
-    folder: &std::path::Path,
-    warm: Option<(&std::path::Path, Process)>,
+    folder: &Path,
+    warm: Option<(&Path, Process)>,
 ) -> Vec<Process> {
     let of_group = |info: &Info, all: &Processes| {
         leaders.iter().any(|leader| {
@@ -318,17 +357,23 @@ pub(crate) fn end_strays(
         }
     };
     let mut found: HashSet<Process> = processes.iter().copied().collect();
+    if !system::TELLS_EACH_ENVIRONMENT {
+        // While they still run, they lead to what they have started in another group.
+        for leader in leaders.iter().filter(|leader| leader.runs()) {
+            found.extend(end_tree(leader.pid));
+        }
+    }
     add(&mut found, &list());
     end_all(found, add)
 }
 
 /// What was started with `folder` in its environment and has lost the process that started it,
 /// while `root`, which all of it comes from, goes on.
-pub(crate) fn orphans(root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+pub(crate) fn orphans(root: libc::pid_t, folder: &Path) -> HashSet<Process> {
     orphans_in(&list(), root, folder)
 }
 
-fn orphans_in(all: &Processes, root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+fn orphans_in(all: &Processes, root: libc::pid_t, folder: &Path) -> HashSet<Process> {
     let tree = below(all, root);
     all.iter()
         .filter(|&(&pid, info)| pid > 1 && pid != root && pid != own_id() && !info.ended)
@@ -342,7 +387,7 @@ fn orphans_in(all: &Processes, root: libc::pid_t, folder: &std::path::Path) -> H
 
 /// Everything that was started with `folder` in its environment since `root` was, with what still
 /// has the process that started it. What an earlier process with the same folder has left is older.
-pub(crate) fn started_by(root: libc::pid_t, folder: &std::path::Path) -> HashSet<Process> {
+pub(crate) fn started_by(root: libc::pid_t, folder: &Path) -> HashSet<Process> {
     let all = list();
     let Some(began) = all.get(&root).map(|info| info.start) else {
         return HashSet::new();
@@ -360,7 +405,7 @@ pub(crate) fn started_by(root: libc::pid_t, folder: &std::path::Path) -> HashSet
 /// Ends the `orphans` that are not in `keep`. Returns what is still there. Blocking.
 pub(crate) fn end_orphans(
     root: libc::pid_t,
-    folder: &std::path::Path,
+    folder: &Path,
     keep: &HashSet<Process>,
 ) -> Vec<Process> {
     let new = |all: &Processes| -> HashSet<Process> {
@@ -379,7 +424,6 @@ mod system {
     use super::{Info, Process, ThreadTimes};
     use std::fs;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::time::Duration;
 
@@ -442,6 +486,10 @@ mod system {
         Some(pages * page_size())
     }
 
+    pub fn most_ever(_: libc::pid_t) -> Option<u64> {
+        None
+    }
+
     /// Memory that others share counts for its part.
     pub fn own_share(pid: libc::pid_t) -> Option<u64> {
         let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
@@ -450,11 +498,10 @@ mod system {
         Some(kilobytes * 1024)
     }
 
+    pub const TELLS_EACH_ENVIRONMENT: bool = true;
+
     pub fn has_in_environment(pid: libc::pid_t, folder: &Path) -> bool {
-        let mut inside = folder.as_os_str().as_bytes().to_vec();
-        inside.push(b'/');
-        fs::read(format!("/proc/{pid}/environ"))
-            .is_ok_and(|all| all.windows(inside.len()).any(|part| part == inside))
+        fs::read(format!("/proc/{pid}/environ")).is_ok_and(|all| super::names(&all, folder))
     }
 
     /// Through a handle, so that it can never reach a process that got the same id.
@@ -508,20 +555,28 @@ mod system {
         ids
     }
 
-    fn ask<T>(pid: libc::pid_t, what: libc::c_int) -> Option<T> {
+    /// `also` is of `what`. For `PROC_PIDTBSDINFO` 1 asks for one that has ended as well.
+    fn ask<T>(pid: libc::pid_t, what: libc::c_int, also: u64) -> Option<T> {
         // SAFETY: only used for the plain structures below, for which zeroes are valid.
         let mut answer: T = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<T>() as libc::c_int;
         // SAFETY: the buffer has the size that is given.
         let got = unsafe {
-            libc::proc_pidinfo(pid, what, 0, std::ptr::from_mut(&mut answer).cast(), size)
+            libc::proc_pidinfo(
+                pid,
+                what,
+                also,
+                std::ptr::from_mut(&mut answer).cast(),
+                size,
+            )
         };
         (got == size).then_some(answer)
     }
 
     pub fn info(pid: libc::pid_t) -> Option<Info> {
-        let basic: libc::proc_bsdinfo = ask(pid, libc::PROC_PIDTBSDINFO)?;
-        let memory: Option<libc::proc_taskinfo> = ask(pid, libc::PROC_PIDTASKINFO);
+        // One that has ended keeps its group together until somebody asks for its exit code.
+        let basic: libc::proc_bsdinfo = ask(pid, libc::PROC_PIDTBSDINFO, 1)?;
+        let memory: Option<libc::proc_taskinfo> = ask(pid, libc::PROC_PIDTASKINFO, 0);
         Some(Info {
             parent: basic.pbi_ppid as libc::pid_t,
             group: basic.pbi_pgid as libc::pid_t,
@@ -535,6 +590,17 @@ mod system {
         None
     }
 
+    pub fn most_ever(pid: libc::pid_t) -> Option<u64> {
+        // SAFETY: zeroes are valid for this plain structure.
+        let mut used: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is the structure that this version of the call fills.
+        let status = unsafe {
+            let buffer = std::ptr::from_mut(&mut used).cast();
+            libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, buffer)
+        };
+        (status == 0).then_some(used.ri_lifetime_max_phys_footprint)
+    }
+
     pub fn own_share(_: libc::pid_t) -> Option<u64> {
         None
     }
@@ -544,9 +610,26 @@ mod system {
         Vec::new()
     }
 
-    /// macOS does not tell this in a way that is meant for programs.
-    pub fn has_in_environment(_: libc::pid_t, _: &Path) -> bool {
-        false
+    /// Not that of the programs of macOS itself, such as `sleep`, unless its protection is off.
+    pub const TELLS_EACH_ENVIRONMENT: bool = false;
+
+    pub fn has_in_environment(pid: libc::pid_t, folder: &Path) -> bool {
+        // The most that the system gives.
+        let mut all = vec![0u8; 1024 * 1024];
+        let mut size = all.len();
+        let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: the name and the buffer have the sizes that are given.
+        let status = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                all.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        status == 0 && super::names(super::after_arguments(&all[..size.min(all.len())]), folder)
     }
 
     pub fn signal(process: Process, number: libc::c_int) {
@@ -554,5 +637,26 @@ mod system {
             // SAFETY: a plain system call with numbers only.
             unsafe { libc::kill(process.pid, number) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_comes_after_the_arguments() {
+        let all = |count: i32| {
+            let mut all = count.to_ne_bytes().to_vec();
+            all.extend(b"/bin/a\0\0\0a\0\0/t/x\0A=1\0TMPDIR=/t/y/tmp\0");
+            all
+        };
+        let of = |count| after_arguments(&all(count)).to_vec();
+        assert_eq!(of(3), b"A=1\0TMPDIR=/t/y/tmp\0");
+        assert!(names(&of(3), Path::new("/t/y")));
+        assert!(!names(&of(3), Path::new("/t/x")), "an argument");
+        assert!(!names(&of(3), Path::new("/t/y/tmp")), "the folder itself");
+        assert!(of(9).is_empty());
+        assert!(after_arguments(b"ab").is_empty());
     }
 }

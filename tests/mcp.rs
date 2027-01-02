@@ -173,6 +173,39 @@ fn wait_for_sandbox(project: &Project) {
 
 /// Processes other than `except` that run inside the folder, which only a leftover of an
 /// audit can do. The test itself runs elsewhere.
+#[cfg(target_os = "macos")]
+fn processes_in(base: &Path, except: u32) -> Vec<String> {
+    let base = base.canonicalize().unwrap();
+    let base = base.to_str().unwrap();
+    let text = |program: &str, args: &[&str]| {
+        let output = std::process::Command::new(program).args(args).output();
+        String::from_utf8_lossy(&output.unwrap().stdout).into_owned()
+    };
+    // Lines with `p` and the id of a process, each with a line `n` and its folder after it.
+    let folders = text("/usr/sbin/lsof", &["-w", "-d", "cwd", "-F", "pn"]);
+    let (mut inside, mut pid) = (std::collections::BTreeSet::new(), 0);
+    for line in folders.lines() {
+        if let Some(id) = line.strip_prefix('p') {
+            pid = id.parse().unwrap();
+        } else if line
+            .strip_prefix('n')
+            .is_some_and(|it| it.starts_with(base))
+        {
+            inside.insert(pid);
+        }
+    }
+    let all = text("/bin/ps", &["-A", "-ww", "-o", "pid=,command="]);
+    let found = all.lines().filter_map(|line| {
+        let (pid, command) = line.trim_start().split_once(' ')?;
+        let pid: u32 = pid.parse().unwrap();
+        let in_folder = inside.contains(&pid) || command.contains(base);
+        (pid != except && in_folder).then(|| format!("{pid} {command}"))
+    });
+    found.collect()
+}
+
+/// As above.
+#[cfg(not(target_os = "macos"))]
 fn processes_in(base: &Path, except: u32) -> Vec<String> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -1253,7 +1286,23 @@ async fn waiting_does_not_use_up_the_time_limit() {
 async fn stdout_of_the_server_is_stderr() {
     let project = Project::priced();
     let server = Server::start(&project).await;
+    #[cfg(not(target_os = "macos"))]
     let link = |fd: u32| std::fs::read_link(format!("/proc/{}/fd/{fd}", server.pid)).unwrap();
+    // The device and the name, which for a pipe are its two ends.
+    #[cfg(target_os = "macos")]
+    let link = |fd: u32| {
+        let (pid, fd) = (server.pid.to_string(), fd.to_string());
+        let output = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-w", "-a", "-p", &pid, "-d", &fd, "-F", "dn"])
+            .output();
+        let text = String::from_utf8(output.unwrap().stdout).unwrap();
+        let known: Vec<String> = (text.lines())
+            .filter(|line| line.starts_with(['d', 'n']))
+            .map(String::from)
+            .collect();
+        assert!(!known.is_empty(), "{text}");
+        known
+    };
     assert_eq!(link(1), link(2));
     assert_ne!(link(1), link(0));
 }

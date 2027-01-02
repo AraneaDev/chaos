@@ -125,7 +125,8 @@ impl Built {
             target: name.to_string(),
             kind: TargetKind::Test,
             file: self.path().join(name),
-            folder: self.path().to_path_buf(),
+            // Cargo gives it without a link in it.
+            folder: self.path().canonicalize().unwrap(),
             env: Vec::new(),
             runner: Vec::new(),
             harness: name != "plain",
@@ -439,9 +440,9 @@ async fn a_loop_that_takes_memory_ends_alone() {
         "{:?}",
         began.elapsed()
     );
-    assert!(greedy.peak < 700 * MB, "{}", greedy.peak);
-    // macOS does not keep the limit, and there `limits::Watch` has to stop it.
-    #[cfg(target_os = "linux")]
+    // macOS does not keep the limit, and there it goes on until the next look at it.
+    let most = if cfg!(target_os = "macos") { 2000 } else { 700 };
+    assert!(greedy.peak < most * MB, "{}", greedy.peak);
     assert_eq!(greedy.end, ended(None), "{}", greedy.output);
 }
 
@@ -513,7 +514,8 @@ async fn it_ends_when_it_is_cancelled() {
     assert!(!pids.iter().any(|pid| runs(pid)));
 }
 
-/// Linux only: macOS does not show the environment of a process, which is all that leads to it.
+/// Linux only: macOS does not show the environment of its own programs such as `sleep`, and that is
+/// all that leads to it.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_child_in_its_own_session_is_not_left() {
@@ -675,7 +677,7 @@ async fn what_is_left_behind_with_the_output_open_makes_the_end_unclear() {
     // twice, since the first end is unclear.
     let text = format!(
         "rm -f \"{0}\"
-env -i setsid sh -c 'echo > \"{0}\"; exec sleep 4' &
+env -i perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo > \"{0}\"; exec sleep 4' &
 until [ -s \"{0}\" ]; do sleep 0.01; done; echo; echo running 1 test",
         ready.display()
     );

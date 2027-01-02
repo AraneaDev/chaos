@@ -13,24 +13,24 @@
    ▌
 
 
-      WEAKEST FILES FIRST                                    SCORE                    MISSED           NOT RUN
+      WEAKEST FILES FIRST                 SCORE                   MISTAKES   CAUGHT    MISSED   NOT RUN    AUDITED
 
-   ▌  src/Cart/Coupon.php                                                       no audit yet
-      src/Invoice/Round.php                                                     no audit yet
-      src/Cart/Discount.php                                                     no audit yet
-      src/Stock/Reserve.php                                                     no audit yet
-      web/table/sort.ts                                                         no audit yet
-      src/Invoice/Total.php                                                     no audit yet
-      web/forms/address.ts                                                      no audit yet
-      src/Tax/Rates.php                                                         no audit yet
-      src/Cart/Basket.php                                                       no audit yet
-      src/Stock/Level.php                                                       no audit yet
-      web/forms/check.ts                                                        no audit yet
-      src/Mail/Send.php                                                         no audit yet
-      src/index.php                                                             no audit yet
-      web/table/very/long/path/to/a/folder/t…/columns.ts                        no audit yet
-      tools/label.py                                                       cannot be audited
+   ▌  src/Cart/Coupon.php                        no audit yet
+      src/Invoice/Round.php                      no audit yet
+      src/Cart/Discount.php                      no audit yet
+      src/Stock/Reserve.php                      no audit yet
+      web/table/sort.ts                          no audit yet
+      src/Invoice/Total.php                      no audit yet
+      web/forms/address.ts                       no audit yet
+      src/Tax/Rates.php                          no audit yet
+      src/Cart/Basket.php                        no audit yet
+      src/Stock/Level.php                        no audit yet
+      web/forms/check.ts                         no audit yet
+      src/Mail/Send.php                          no audit yet
+      src/index.php                              no audit yet
+      web/table/very/long…/columns.ts            no audit yet
+      tools/label.py                             cannot be audited
 
 
-     a audit this file     / search   q quit                                                               ? all keys
+     a audit this file     / search   f filter   q quit                                                    ? all keys
 

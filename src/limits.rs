@@ -5,7 +5,9 @@ mod starved;
 mod watch;
 
 pub use processes::{Process, stop_tree};
-pub(crate) use processes::{end_orphans, end_strays, end_tree, orphans, started_by, tree, usage};
+pub(crate) use processes::{
+    end_orphans, end_strays, end_tree, most_ever, orphans, started_by, tree, usage,
+};
 pub use starved::Starved;
 pub use watch::{Slot, Waiting, Watch};
 
@@ -47,6 +49,9 @@ pub(crate) fn without_dumps(command: &mut Command) {
     }
 }
 
+/// Whether the system itself keeps what `with_memory_limit` sets.
+pub(crate) const KEEPS_MEMORY_LIMIT: bool = !cfg!(target_os = "macos");
+
 /// Lets this process, and each one that it starts, take no more than this much memory. After that
 /// it gets none, which ends most programs.
 ///
@@ -56,7 +61,13 @@ pub(crate) fn without_dumps(command: &mut Command) {
 /// stacks that nobody touches, since a program can write there. So the limit for a program that has
 /// those must be above them, see `Usage::writable`.
 ///
-/// macOS takes the call and does not keep the limit. There `Watch` is the only guard.
+/// Not on macOS: it counts all addresses of a process here, also the many GB that the system itself
+/// sets aside in each one, and refuses a limit below that. Then the process would not start. So
+/// there the one that started it has to look, see `KEEPS_MEMORY_LIMIT`.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_memory_limit(_: &mut Command, _: u64) {}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn with_memory_limit(command: &mut Command, bytes: u64) {
     let bytes = libc::rlim_t::try_from(bytes).unwrap_or(libc::RLIM_INFINITY);
     // SAFETY: as in `without_dumps`.
@@ -140,9 +151,20 @@ fn least_ceiling(peak: u64) -> u64 {
     if peak == 0 {
         256 * MB
     } else {
-        peak.saturating_mul(2)
+        let twice = peak.saturating_mul(2);
+        if cfg!(target_os = "macos") {
+            twice.max(LEAST_CEILING_ON_A_MAC)
+        } else {
+            twice
+        }
     }
 }
+
+/// On macOS a test that is done before the first look can seem to need next to nothing, and the
+/// pages of the libraries that all share count there as memory of each process. Then twice the peak
+/// can be less than any test uses, and when the machine is short each one would be stopped. To stop
+/// one that uses less than this does not help a machine anyway.
+const LEAST_CEILING_ON_A_MAC: u64 = 32 * MB;
 
 #[cfg(target_os = "linux")]
 mod memory {
@@ -307,6 +329,14 @@ mod tests {
             total: 16 * GB,
             available,
         }
+    }
+
+    #[test]
+    fn a_peak_that_was_hardly_seen_gives_no_ceiling_that_every_test_exceeds_on_a_mac() {
+        assert_eq!(least_ceiling(0), 256 * MB);
+        assert_eq!(least_ceiling(100 * MB), 200 * MB);
+        let small = if cfg!(target_os = "macos") { 32 } else { 2 };
+        assert_eq!(least_ceiling(MB), small * MB);
     }
 
     #[cfg(target_os = "linux")]

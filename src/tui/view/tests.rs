@@ -9,7 +9,7 @@ use super::super::samples::{
     with_settings,
 };
 use super::super::state::Event;
-use super::super::text::shown;
+use super::super::text::{many, shown};
 use super::*;
 use crate::mutant::{Mutant, Mutator};
 use crate::setup::Outcome;
@@ -53,7 +53,7 @@ fn same_as_saved(name: &str, state: &State, size: (u16, u16)) {
     assert!(text == saved, "{file} is now:\n{text}");
 }
 
-const SIZES: [(u16, u16); 3] = [(120, 36), (80, 24), (200, 50)];
+const SIZES: [(u16, u16); 5] = [(120, 36), (80, 24), (200, 50), (200, 54), (240, 60)];
 
 #[test]
 fn the_help_shows_every_key() {
@@ -91,6 +91,347 @@ fn the_files_are_listed_weakest_first() {
     for size in SIZES {
         same_as_saved("files", &state, size);
     }
+}
+
+/// The list of a large project, with the sample files first and then files without an audit.
+fn with_many(count: usize) -> State {
+    let mut state = with_files();
+    let mut listing = listing();
+    for at in listing.rows.len()..count {
+        let name = format!("src/part{:02}/file{at:04}.ts", at % 40);
+        listing.rows.push(super::super::samples::row(&name, None));
+    }
+    let first = listing.rows[0].known.clone().unwrap().run;
+    state.update(Event::Listed(listing));
+    state.update(Event::Opened(first, Ok(detail())));
+    state
+}
+
+#[test]
+fn the_selected_file_has_a_panel_where_there_is_room() {
+    let at = |state: &State, size: (u16, u16), what: &str| {
+        let text = rows(&drawn(state, size));
+        let y = text.iter().position(|row| row.contains(what))?;
+        let x = text[y].find(what)?;
+        Some((shown(&text[y][..x]).width(), y))
+    };
+    let parts = ["WHAT THE TESTS MISS", "THE FIRST ONE", "WRITE THIS TEST"];
+    // Beside a long list, from top to bottom.
+    let mut state = with_many(3214);
+    let list = at(&state, (200, 54), "WEAKEST").unwrap();
+    let places = parts.map(|part| at(&state, (200, 54), part).unwrap());
+    assert!(places.iter().all(|(x, _)| *x == places[0].0 && *x > 100));
+    assert!(places.is_sorted_by_key(|(_, y)| *y) && places[0].1 > list.1);
+    for part in parts {
+        assert_eq!(
+            at(&state, (170, 54), part),
+            None,
+            "the list needs the width"
+        );
+    }
+    // It does not move while searching, and goes when there is no file to tell about.
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "coupon");
+    assert_eq!(at(&state, (200, 54), parts[0]), Some(places[0]));
+    assert_eq!(at(&state, (200, 54), "opens it"), None);
+    super::super::samples::type_in(&mut state, "zzz");
+    assert_eq!(at(&state, (200, 54), parts[0]), None);
+    // Below a short list, with the code at the right.
+    let state = with_files();
+    for size in [(120, 60), (200, 54), (240, 60)] {
+        let last = at(&state, size, "label.py").unwrap();
+        let [list, code, test] = parts.map(|part| at(&state, size, part).unwrap());
+        assert!(
+            list.1 > last.1 && list.1 == code.1 && code.0 > list.0,
+            "{size:?}"
+        );
+        assert!(test.0 == code.0 && test.1 > code.1, "{size:?}");
+    }
+    // What is there to say of the other files.
+    for (name, text) in [
+        ("src/Mail/Send.php", "AN OLDER AUDIT"),
+        ("src/index.php", "NO AUDIT YET"),
+        ("tools/label.py", "IT CANNOT BE AUDITED"),
+    ] {
+        let mut state = with_files();
+        let row = state
+            .rows()
+            .iter()
+            .position(|row| row.name.as_str() == name);
+        state.files.row = row.unwrap();
+        assert!(at(&state, (200, 54), text).is_some(), "{name}");
+    }
+    // What is not open any more is not caught because of that.
+    let run = listing().rows[0].known.clone().unwrap().run;
+    let whole = ["Your tests catch every mistake", "NOTHING IS MISSED"];
+    for (kind, is_edited, is_part, says) in [
+        (
+            Some(Kind::Gone),
+            true,
+            false,
+            "The file has changed since its audit.",
+        ),
+        (None, true, false, "The file has changed since its audit."),
+        (
+            Some(Kind::Gone),
+            false,
+            false,
+            "does not fit the code any more.",
+        ),
+        (
+            Some(Kind::Unknown),
+            false,
+            false,
+            "Some of it cannot be compared any more.",
+        ),
+        (None, false, true, "Only a part of this file was audited."),
+    ] {
+        let mut all = listing();
+        let known = all.rows[0].known.as_mut().unwrap();
+        (known.is_edited, known.is_part) = (is_edited, is_part);
+        let mut old = detail();
+        let mut place = old.places.remove(0);
+        old.places.clear();
+        if let Some(kind) = kind {
+            place.kind = kind;
+            old.places.push(place);
+        }
+        let mut state = with_files();
+        state.update(Event::Listed(all));
+        let row = state
+            .rows()
+            .iter()
+            .position(|row| row.known.as_ref().is_some_and(|known| known.run == run));
+        state.files.row = row.unwrap();
+        state.update(Event::Opened(run.clone(), Ok(old)));
+        let title = match kind {
+            _ if is_part => "NOTHING IS MISSED IN THIS PART",
+            Some(Kind::Unknown) => "NOT ALL OF IT IS KNOWN",
+            _ => "THIS RESULT IS OLD",
+        };
+        assert!(at(&state, (200, 54), says).is_some(), "{kind:?} {says}");
+        assert!(at(&state, (200, 54), title).is_some(), "{kind:?} {title}");
+        assert_eq!(at(&state, (200, 54), whole[0]), None);
+        press(&mut state, KeyCode::Enter);
+        let wanted = if kind.is_some() { title } else { says };
+        assert!(at(&state, (200, 54), wanted).is_some(), "open: {wanted}");
+        assert_eq!(at(&state, (200, 54), whole[0]), None);
+        assert!(is_part || at(&state, (200, 54), whole[1]).is_none());
+    }
+    // Only when there is nothing else is every mistake caught.
+    for (kind, is_all) in [(None, true), (Some(Kind::Ignored), false)] {
+        let mut state = with_files();
+        let mut done = detail();
+        done.places.retain(|place| Some(place.kind) == kind);
+        assert_eq!(done.places.is_empty(), is_all);
+        state.update(Event::Listed(listing()));
+        state.update(Event::Opened(run.clone(), Ok(done)));
+        assert!(at(&state, (200, 54), "NOTHING IS MISSED").is_some());
+        let says = at(&state, (200, 54), "Your tests catch every mistake");
+        assert_eq!(says.is_some(), is_all);
+    }
+    let mut state = with_files();
+    state.update(Event::Listed(listing()));
+    assert_eq!(at(&state, (200, 54), parts[0]), None, "it is being read");
+    assert!(at(&state, (200, 54), "opens it").is_some());
+    state.update(Event::Opened(run, Err("It is gone.".into())));
+    assert!(at(&state, (200, 54), "It is gone.").is_some());
+}
+
+#[test]
+fn the_screen_stays_where_it_is_while_searching() {
+    // The bare file is not among what is found, and its line goes.
+    for (size, count) in [
+        ((120, 60), 0),
+        ((200, 54), 0),
+        ((200, 40), 0),
+        ((200, 54), 3214),
+    ] {
+        let mut state = with_many(count);
+        let mut all = listing();
+        all.rows[3].is_bare = true;
+        // Without these, the line of the bare files is the only one below the list.
+        all.notes.clear();
+        if count == 0 {
+            state.update(Event::Listed(all));
+        }
+        let run = state.row().unwrap().known.clone().unwrap().run;
+        state.update(Event::Opened(run, Ok(detail())));
+        let places = |state: &State| {
+            let text = rows(&drawn(state, size));
+            let y = |what: &str| text.iter().position(|row| row.contains(what));
+            (
+                y("SCORE"),
+                y("WHAT THE TESTS MISS"),
+                y("▌  src/Cart/Coupon.php"),
+            )
+        };
+        let before = places(&state);
+        press(&mut state, KeyCode::Char('/'));
+        for letter in "coupon".chars() {
+            press(&mut state, KeyCode::Char(letter));
+            assert_eq!(places(&state), before, "{size:?} {letter}");
+        }
+    }
+}
+
+#[test]
+fn a_long_reason_goes_on_in_the_next_row() {
+    let shows = |state: &State, size: (u16, u16), text: &str| {
+        // Not the edge of a panel between two rows.
+        let all = rows(&drawn(state, size)).join(" ").replace('▌', " ");
+        let all = all.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(all.contains(text), "{size:?}: no {text:?} in {all}");
+    };
+    let sizes = [(60, 16), (80, 24), (120, 60), (180, 54), (200, 54)];
+    // The longest one there is, also with a single file in the list.
+    for count in [0, 1, 3214] {
+        let mut state = with_many(count);
+        if count == 1 {
+            let mut one = listing();
+            one.rows.drain(..5);
+            one.rows.truncate(1);
+            state.update(Event::Listed(one));
+        }
+        state.files.only = super::super::state::Only::Edited;
+        state.files.folder = Some(listing().rows[5].folder.clone());
+        press(&mut state, KeyCode::Char('/'));
+        super::super::samples::type_in(&mut state, "zz");
+        let says = "No file changed since its audit in this folder has this in its name. Press esc";
+        for size in sizes {
+            shows(&state, size, &format!("{says} to clear the search."));
+        }
+        // The next step says the same of that key.
+        shows(
+            &state,
+            (120, 60),
+            "in this list. Press esc to clear the search.",
+        );
+        press(&mut state, KeyCode::Enter);
+        for size in sizes {
+            shows(&state, size, &format!("{says} to see all files."));
+        }
+        shows(
+            &state,
+            (120, 60),
+            "in this list. Press esc to see all files.",
+        );
+        shows(&state, (120, 60), "esc see all files");
+    }
+    let mut all = listing();
+    let known = all.rows[0].known.as_mut().unwrap();
+    known.is_part = true;
+    let (run, file) = (known.run.clone(), all.rows[0].name.clone());
+    let mut state = with_open(file.as_str());
+    state.update(Event::Listed(all));
+    state.update(Event::Opened(run, Ok(Detail::default())));
+    let says = "No mistake in the audited part has a result. Press a to audit the whole file.";
+    for size in sizes {
+        shows(&state, size, says);
+    }
+}
+
+#[test]
+fn an_empty_list_says_why_and_how_to_leave() {
+    let shows = |state: &State, text: &str| {
+        let all = rows(&drawn(state, (120, 36))).join("\n");
+        assert!(all.contains(text), "no {text:?} in {all}");
+    };
+    let mut state = with_files();
+    press(&mut state, KeyCode::Char('/'));
+    // It is there, and has no audit.
+    super::super::samples::type_in(&mut state, "label");
+    assert_eq!(state.rows().len(), 1);
+    press(&mut state, KeyCode::Enter);
+    press(&mut state, KeyCode::Esc);
+    press(&mut state, KeyCode::Char('f'));
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "label");
+    shows(&state, "WEAK SPOTS / label");
+    shows(
+        &state,
+        "No file with weak spots has this in its name. Press esc to clear the search.",
+    );
+    press(&mut state, KeyCode::Enter);
+    shows(
+        &state,
+        "No file with weak spots has this in its name. Press esc to see all files.",
+    );
+    press(&mut state, KeyCode::Esc);
+    assert_eq!(state.rows().len(), listing().rows.len());
+}
+
+#[test]
+fn a_long_list_has_the_rows_and_says_where_it_is() {
+    let mut state = with_many(3214);
+    for size in SIZES {
+        same_as_saved("files-many", &state, size);
+    }
+    for size in SIZES {
+        press(&mut state, KeyCode::Home);
+        let mut before = 0;
+        for (key, last) in [
+            (KeyCode::Home, None),
+            (KeyCode::PageDown, None),
+            (KeyCode::End, Some(3214)),
+            (KeyCode::PageUp, None),
+        ] {
+            press(&mut state, key);
+            let text = rows(&drawn(&state, size));
+            let ends = [".ts ", ".php ", ".py "];
+            let files = (text.iter()).filter(|row| ends.iter().any(|end| row.contains(end)));
+            let is_title = |row: &&String| row.contains(" to ") && row.contains(" of 3,214 ");
+            let title = text.iter().find(is_title).unwrap();
+            let words: Vec<&str> = title.split_whitespace().collect();
+            let at = words.iter().position(|word| *word == "to").unwrap();
+            let number = |word: &str| word.replace(',', "").parse::<usize>().unwrap();
+            let (from, to) = (number(words[at - 1]), number(words[at + 1]));
+            let selected = state.files.row + 1;
+            assert!((from..=to).contains(&selected), "{selected} in {title}");
+            assert_eq!(to - from + 1, state.files.page.get(), "{title}");
+            assert!(files.count() >= to - from, "{title}");
+            assert!(last.is_none_or(|last| to == last), "{title}");
+            // Nearly all rows are for files.
+            assert!(to - from + 1 + 15 >= usize::from(size.1), "{title}");
+            assert!(key != KeyCode::PageDown || selected > before + 1);
+            before = selected;
+        }
+    }
+    // A page goes on where the last one ended, and a step moves only the cursor.
+    let part = |state: &State| {
+        let text = rows(&drawn(state, SIZES[3]));
+        let title = { text.into_iter() }.find(|row| row.contains("WEAKEST"));
+        let title = title.unwrap();
+        let end = title.find(" of ").unwrap();
+        let words: Vec<&str> = title[..end].split_whitespace().collect();
+        words[words.len() - 3..].concat()
+    };
+    press(&mut state, KeyCode::Home);
+    let first = part(&state);
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::Home);
+    assert_eq!(part(&state), first);
+    press(&mut state, KeyCode::Down);
+    assert_eq!((first.as_str(), part(&state)), ("1to40", first.clone()));
+    press(&mut state, KeyCode::PageDown);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::Down);
+    assert_eq!(part(&state), "41to80");
+    press(&mut state, KeyCode::PageUp);
+    assert_eq!(part(&state), first);
+    // While searching the list stays where it is, also when what is left would fit with air.
+    let title = |state: &State| {
+        let text = rows(&drawn(state, SIZES[3]));
+        text.iter().position(|row| row.contains("AUDITED")).unwrap()
+    };
+    let before = title(&state);
+    press(&mut state, KeyCode::Char('/'));
+    super::super::samples::type_in(&mut state, "part07 99");
+    assert_eq!(title(&state), before);
+    let text = rows(&drawn(&state, SIZES[3]));
+    let count = many(state.rows().len(), "file");
+    assert!(text[before].contains(&count), "{count}: {}", text[before]);
 }
 
 /// Everything else in it is caught, and still no screen says that it is finished.
@@ -301,13 +642,16 @@ fn nothing_leaves_its_place_at_any_size() {
     empty.update(Event::Listed(listing()));
     empty.update(Event::Opened(run, Ok(Detail::default())));
     states.push(empty);
+    states.push(with_many(3214));
     for state in &mut states {
         for is_open in [false, true] {
             if is_open && state.open.is_none() {
                 state.files.is_searching = false;
                 press(state, KeyCode::Enter);
             }
-            for width in [60, 61, 75, 76, 80, 99, 100, 109, 110, 120, 173, 250] {
+            for width in [
+                60, 61, 75, 76, 80, 99, 100, 109, 110, 120, 173, 179, 180, 181, 250,
+            ] {
                 for height in [16, 19, 20, 24, 27, 28, 31, 32, 36, 50, 70] {
                     // The canvas itself stops when a text runs over another one.
                     let buffer = drawn(state, (width, height));

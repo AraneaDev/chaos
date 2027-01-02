@@ -8,7 +8,8 @@ use crate::ignored::{Entry, IgnoredChange, load_ignored};
 use crate::mutant::{Mutant, Outcome};
 use crate::project::locate;
 use crate::report::{
-    Facts, LineRange, NOT_MEASURED, NOT_RUN, ReasonCount, Report, Reused, SWITCH, score_of,
+    Facts, LineRange, NOT_MEASURED, NOT_RUN, ReasonCount, Report, Reused, SWITCH, none_started,
+    score_of,
 };
 use crate::runs::{SavedResult, SavedRun};
 use crate::schedule::{Results, reason};
@@ -220,6 +221,10 @@ fn add_reasons(report: &mut Report, without: BTreeMap<(&'static str, String), us
     }
     let order = |r: &ReasonCount| (r.kind.clone(), r.reason.clone());
     report.not_scored.reasons.sort_by_key(order);
+    let ran = report.killed + report.timed_out + report.survived + report.possible;
+    if none_started(ran > 0, report.not_started() > 0) {
+        report.score = None;
+    }
 }
 
 fn is_missed(result: &SavedResult) -> bool {
@@ -241,6 +246,8 @@ pub struct Count {
     pub ignored: usize,
     /// Not measured, not run or not switched.
     pub no_result: usize,
+    /// Those of `no_result` for which nothing could be started.
+    pub not_started: usize,
 }
 
 impl Count {
@@ -261,6 +268,12 @@ impl Count {
                 | SavedResult::Ignored { .. } => &mut count.no_result,
             };
             *of_kind += 1;
+            if let SavedResult::NotMeasured { reason } = &saved.result
+                && !ignored.contains_key(&saved.key)
+                && reason::is_no_start(reason)
+            {
+                count.not_started += 1;
+            }
         }
         count
     }
@@ -278,12 +291,23 @@ impl Count {
         self.caught + self.timed_out + self.missed()
     }
 
+    fn none_started(&self) -> bool {
+        let ran = self.caught + self.timed_out + self.survived + self.possible;
+        none_started(ran > 0, self.not_started > 0)
+    }
+
     pub fn score(&self) -> Option<u8> {
+        if self.none_started() {
+            return None;
+        }
         score_of((self.caught + self.timed_out) as u64, self.missed() as u64)
     }
 
     /// When all possible weak spots are missed.
     pub fn lowest_score(&self) -> Option<u8> {
+        if self.none_started() {
+            return None;
+        }
         let caught = self.caught + self.timed_out;
         score_of(caught as u64, self.open() as u64)
     }
@@ -296,6 +320,7 @@ impl Count {
         self.possible += other.possible;
         self.ignored += other.ignored;
         self.no_result += other.no_result;
+        self.not_started += other.not_started;
     }
 }
 
@@ -504,6 +529,23 @@ pub(crate) mod tests {
         let detail = crate::tui::detail_for_tests(&sample.reopen());
         let words = format!("{:?}", detail.places);
         assert!(words.contains("another number of times"), "{words}");
+    }
+
+    #[test]
+    fn a_run_of_which_nothing_could_be_started_has_no_score() {
+        let mut sample = python();
+        for (at, saved) in sample.run.mutants.iter_mut().enumerate() {
+            saved.result = match at {
+                0 => SavedResult::NotReached,
+                _ => SavedResult::NotMeasured {
+                    reason: reason::NO_JOB.to_string(),
+                },
+            };
+        }
+        let report = sample.reopen().report;
+        assert_eq!((report.not_reached, report.score), (1, None));
+        let count = Count::of(&sample.run, &BTreeMap::new());
+        assert_eq!((count.score(), count.lowest_score()), (None, None));
     }
 
     #[test]

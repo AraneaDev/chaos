@@ -466,9 +466,12 @@ test("hangs", () => {
             let mut left = running_with(world.repo.parent().unwrap());
             left.retain(|command| command.starts_with("sleep 6"));
             left.sort();
-            left.iter()
-                .map(|c| c.trim_end().to_string())
-                .collect::<Vec<_>>()
+            // On macOS its environment comes after it.
+            let commands = left.iter().map(|all| {
+                let words: Vec<&str> = all.split_whitespace().take(2).collect();
+                words.join(" ")
+            });
+            commands.collect::<Vec<_>>()
         };
         let mut session = world.open(Options::default()).await.unwrap();
         session.know(&first);
@@ -1652,7 +1655,7 @@ const steps = [
   ["a file that is gone", () => fs.rmSync("a/b/d/e"), true],
   ["what Vite writes for itself", sh("mkdir -p node_modules/.vite-temp && echo > node_modules/.vite-temp/x"), false],
   ["reading", sh("cat a/gone/old; ls -R ."), false],
-  ["another copy in its place", sh("cd .. && mv copy old && cp -r old copy"), true],
+  ["another copy in its place", sh("cd .. && mv copy old && cp -R old copy"), true],
   ["a file in that", () => fs.writeFileSync(top + "/a/gone/old", "3"), true],
   // More than the queue of the system holds, so that it loses what comes after.
   ["many files and then a folder in the place of another", sh(`cd ${top}; ${many}; ${again}`), true],

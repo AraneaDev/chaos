@@ -1,0 +1,54 @@
+
+   乱 chaos  ›  shop  ›  audit of 6 files                                                                                                                                          running for 3m 25s
+
+   ▌
+   ▌ Trying mistakes   142 of 175                                                                                                                                                    about 47s left
+   ▌
+   ▌ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   ▌
+   ▌ file 5 of 6 · src/Cart/Discount.php
+   ▌
+
+       FILE                                                    TRIED                                                                                           DONE    SCORE    NOT CAUGHT     TIME
+
+     ▲ web/table/sort.ts                                       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     57/57       78            12      41s
+
+     ● src/Tax/Rates.php                                       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     27/27       85             4      41s
+
+     ✕ src/Mail/Send.php                                                                                                                                                            failed
+
+     · src/index.php                                                                                                                                                       no code to test
+
+   ▌ ▸ src/Cart/Discount.php                                   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━     29/48                      0      41s
+
+     · src/Cart/Coupon.php                                     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━      0/14
+
+
+
+     WORST SO FAR                                                             FOUND IN src/Cart/Discount.php                         newest first     YOU CAN GO ON
+
+     web/table/sort.ts         88   a mistake here is missed                  Nothing was missed in it yet.                                           Press esc to look at other files. The audit
+     src/Tax/Rates.php          6   exactly 65 goes unnoticed                                                                                         goes on, and the first row shows how far it
+                                                                                                                                                      is.
+                                                                                                                                                      Press x to stop. Files that are done keep
+                                                                                                                                                      their result.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+     esc look at other files, this goes on     x stop                                                                                                                                      ? all keys
+

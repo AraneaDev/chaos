@@ -1297,7 +1297,7 @@ impl Reader {
 
 /// True once the child has ended, without collecting it: until it is collected its
 /// process number stays reserved, so what it started can still be stopped safely.
-fn has_exited(pid: u32) -> std::io::Result<bool> {
+pub(crate) fn has_exited(pid: u32) -> std::io::Result<bool> {
     // SAFETY: siginfo_t is plain data that zeroed memory is a valid value of.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: `info` is a valid place to write to for the length of the call.

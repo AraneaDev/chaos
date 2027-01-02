@@ -3,7 +3,7 @@
 use super::super::canvas::{BOLD, Canvas, GOOD, Ink, LOOK, QUIET, TEXT, WRONG};
 use super::super::kit::colours::signs;
 use super::super::look::Role;
-use super::super::text::{Shown, shown};
+use super::super::text::{Shown, grouped, shown};
 use crate::reopen::Count;
 
 /// Under this a file needs a test badly, and from `FINE` on it is fine.
@@ -116,7 +116,7 @@ pub fn numbers(c: &mut Canvas, x: u16, y: u16, count: &Count, more: &[(usize, &'
     parts.extend(Some(possible).filter(|(number, ..)| *number > 0));
     parts.extend(more.iter().filter(|(number, ..)| *number > 0));
     let width =
-        |(number, what, _): &(usize, &str, Ink)| (number.to_string().len() + 1 + what.len()) as u16;
+        |(number, what, _): &(usize, &str, Ink)| (grouped(*number).len() + 1 + what.len()) as u16;
     let shorter = [(1, "missed"), (2, "not run"), (3, "possible")];
     for (at, short) in { shorter }
         .into_iter()
@@ -134,7 +134,7 @@ pub fn numbers(c: &mut Canvas, x: u16, y: u16, count: &Count, more: &[(usize, &'
         }
         let (number, what, ink) = *part;
         let ink = if number == 0 { QUIET } else { Ink(ink.0, true) };
-        x = c.put(x, y, end, shown(number.to_string()), ink) + 1;
+        x = c.put(x, y, end, shown(grouped(number)), ink) + 1;
         x = c.put(x, y, end, what, QUIET) + 4;
     }
 }
@@ -147,12 +147,19 @@ pub fn sentence(before: &'static str, count: &Count, after: &'static str) -> Vec
         0 => after.into(),
         more => shown(format!(
             ", or of {} with the possible ones",
-            count.scored() + more
+            grouped(count.scored() + more)
         )),
     };
     vec![
         (before.into(), TEXT),
-        (shown(format!("{caught} of {}", count.scored())), BOLD),
+        (
+            shown(format!(
+                "{} of {}",
+                grouped(caught),
+                grouped(count.scored())
+            )),
+            BOLD,
+        ),
         (after, TEXT),
     ]
 }
@@ -180,7 +187,7 @@ pub fn summary(
     }
     let x = large(c, 0, y, score, count.possible) + 2;
     c.parts(x, y, end, sentence);
-    bar(c, x, y + 1, (end - x).min(60), count, 0);
+    bar(c, x, y + 1, end - x, count, 0);
     numbers(c, x, y + 2, count, more);
 }
 

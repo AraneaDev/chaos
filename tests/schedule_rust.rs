@@ -473,6 +473,28 @@ async fn a_kill_by_memory_counts() {
     audit.is_killed_by(change, "tests::a");
 }
 
+/// The memory is gone again before the test ends, and nothing else tells of it.
+#[tokio::test]
+async fn a_short_peak_counts_only_when_it_comes_of_the_change() {
+    let code = "pub fn take(a: usize, b: usize) -> bool { vec![1u8; (a - b) << 20][7] == 1 }";
+    let tests = "    #[test] fn a() { assert!(take(310, 300)); }";
+    let change = ("a - b", "a + b");
+    let mut world = World::with(code, tests).await;
+    world
+        .audit(&[change])
+        .await
+        .is_killed_by(change, "tests::a");
+    // Only so many of them can be there at once.
+    drop(world);
+
+    let tests = "    #[test] fn a() { assert_eq!(vec![1u8; 600 << 20][7], 1); add(1, 2); }";
+    let mut world = World::with(ADD, tests).await;
+    world.settings.memory_limit_mb = Some(200);
+    // It fails without a change as well, so it is left out.
+    let audit = world.audit(&[MINUS]).await;
+    audit.is_possible(MINUS, Reach::Only, &["tests::a"]);
+}
+
 #[tokio::test]
 async fn a_change_that_never_ends_is_a_timeout() {
     let code = "pub fn wait(count: i64) -> i64 {

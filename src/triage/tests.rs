@@ -290,6 +290,18 @@ fn a_file_does_not_move_down_when_one_of_its_tests_breaks() {
     assert_eq!(rows[0].file, "broken.py");
 }
 
+#[test]
+fn a_file_that_could_not_be_started_has_no_lowest_score() {
+    let source = "def f(a, b):\n    return a > b\n";
+    let reason = crate::schedule::reason::NO_JOB;
+    let judge = |_: &crate::mutant::Mutant| Outcome::NotMeasured { reason };
+    let mut report = crate::report::tests::all_judged(source, 20, judge, &["test_f"]);
+    report.not_reached = 1;
+    assert_eq!(row_of("f.py", &report).lowest_score, None);
+    report.survived = 1;
+    assert_eq!(row_of("f.py", &report).lowest_score, Some(0));
+}
+
 /// An agent that works until nothing is left looks at the first row.
 #[test]
 fn a_full_score_with_possible_weak_spots_is_not_the_end() {
