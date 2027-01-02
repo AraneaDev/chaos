@@ -237,11 +237,36 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// State, parent, group and command of a process. A `Z` has ended, and nobody has asked how.
+fn described(pid: i32) -> String {
+    let columns = "pid=,ppid=,pgid=,stat=,etime=,wchan=,command=";
+    let told = Command::new("ps")
+        .args(["-o", columns, "-p", &pid.to_string()])
+        .output();
+    let told = told.map(|told| String::from_utf8_lossy(&told.stdout).trim().to_string());
+    // The signals that wait and that are blocked, and what it waits for. Only on Linux.
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let names = ["Threads", "SigPnd", "ShdPnd", "SigBlk", "SigIgn", "SigCgt"];
+    let signals = status
+        .lines()
+        .filter(|line| names.iter().any(|name| line.starts_with(name)));
+    let signals: Vec<&str> = signals.collect();
+    format!(
+        "{} {}",
+        told.unwrap_or_default(),
+        signals.join(" ").replace('\t', " ")
+    )
+}
+
 /// The system has no event for the end of a process that is not a child, so this asks.
 async fn wait_until_gone(pids: &[i32]) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while pids.iter().any(|&pid| alive(pid)) {
-        assert!(Instant::now() < deadline, "still running: {pids:?}");
+        if Instant::now() >= deadline {
+            let left = pids.iter().filter(|&&pid| alive(pid));
+            let left: Vec<String> = left.map(|&pid| described(pid)).collect();
+            panic!("still running of {pids:?}:\n{}", left.join("\n"));
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -1266,7 +1291,15 @@ def test_chain():
     session.close().await;
 }
 
-/// Set to `job` or `loading` in the process that holds a session.
+/// Shuts every socket of this process, as its end would.
+fn close_connections() {
+    for file in 3..1024 {
+        // SAFETY: a plain system call, which refuses what is no socket.
+        unsafe { libc::shutdown(file, libc::SHUT_RDWR) };
+    }
+}
+
+/// Set to the `moment` of `kill_dash_nine` in the process that holds a session.
 const HOLDER: &str = "CHAOS_TEST_HOLDER";
 
 /// Not a test of its own: the process that `kill_dash_nine` kills.
@@ -1290,7 +1323,7 @@ async fn holds_a_session() {
     let world = files.world();
     println!("\nfolder {}", world.repo.parent().unwrap().display());
     let pids = world.sandboxed("pids");
-    let warm = if moment == "warm" {
+    let warm = if ["warm", "closed"].contains(&moment.as_str()) {
         Some(world.warm().await)
     } else {
         None
@@ -1306,6 +1339,11 @@ async fn holds_a_session() {
         },
         async {
             let pids = wait_for_file(&pids).await;
+            if moment == "closed" {
+                // Nothing else of this process runs meanwhile, because there is one thread.
+                close_connections();
+                std::thread::sleep(Duration::from_secs(1));
+            }
             println!("pids {}{}", pids.trim(), waiting.unwrap_or_default());
         }
     );
@@ -1320,6 +1358,13 @@ async fn kill_dash_nine_during_a_job_leaves_nothing_running() {
 async fn kill_dash_nine_with_a_waiting_process_leaves_nothing_running() {
     // The four of a job in a forked session, and the waiting process.
     kill_dash_nine("warm", 5).await;
+}
+
+/// The connections of a process that is killed are closed before Linux tells its children. A
+/// waiting process that saw this first killed the session, which then ended nothing itself.
+#[tokio::test]
+async fn kill_dash_nine_that_closes_the_connections_first_leaves_nothing_running() {
+    kill_dash_nine("closed", 5).await;
 }
 
 #[cfg(target_os = "linux")]

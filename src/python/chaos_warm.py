@@ -655,9 +655,10 @@ def _stop(waiting):
     import signal
     import time
 
-    # Linux ends this process together with Chaos. Elsewhere it gets here at the same moment as a
-    # session notices that Chaos is gone, and only the session can find what its jobs have started.
-    end = time.monotonic() + (0 if sys.platform.startswith("linux") else _SESSION_END_TIME)
+    # It gets here at the same moment as a session notices that Chaos is gone, and only the session
+    # can find what its jobs have started. Linux ends this process together with Chaos, but closes
+    # the connections before that, so there too it can come here first.
+    end = time.monotonic() + _SESSION_END_TIME
     while waiting.sessions and time.monotonic() < end:
         for pid in list(waiting.sessions):
             try:
