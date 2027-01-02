@@ -1,4 +1,7 @@
 name: ci
+# A run for a pull request tests the merge of its head with main, and GitHub names that commit
+# nowhere else. scripts/ci-scope.mjs reads it at the end of this name.
+run-name: ${{ github.event.pull_request.title || github.ref_name }} (${{ github.sha }})
 
 on:
   push:
@@ -9,6 +12,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the older run of that pull request. Any other run has a group
+# of its own, so nothing stops it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pull-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # The test programs with debug info do not fit on the disk of a runner.
@@ -16,11 +25,104 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Decides how much has to run: everything, one job for docs or for a new version, or nothing when
+  # this exact tree has passed before. scripts/ci-scope.mjs has the rules. A new job with tests needs
+  # the same `needs` and `if` as the others, and a place in the `needs` of `all-checks`.
+  what:
+    name: what to run
+    runs-on: ubuntu-latest
+    # It can wait for the run of the commit before it on main.
+    timeout-minutes: 210
+    permissions:
+      contents: read
+      actions: read # the runs that passed before
+      pull-requests: read # the pull request that a commit on main came from
+    outputs:
+      mode: ${{ steps.decide.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # The commit and its parents.
+          fetch-depth: 2
+          persist-credentials: false
+      - id: decide
+        run: node scripts/ci-scope.mjs decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The tests of the scripts for these workflows, and the site and its writing rules if they are there.
+  small:
+    name: scripts and pages
+    needs: what
+    if: needs.what.outputs.mode != 'same'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24"
+      - run: node --test scripts/*.test.mjs
+      - if: hashFiles('scripts/check-doc-kit.mjs') != ''
+        run: node scripts/check-doc-kit.mjs
+      - if: hashFiles('website/package-lock.json') != ''
+        run: |
+          npm --prefix website ci --ignore-scripts
+          npm --prefix website run build
+
+  # Instead of the whole suite, when only docs or only the version changed.
+  light:
+    name: docs or release
+    needs: what
+    if: needs.what.outputs.mode == 'docs' || needs.what.outputs.mode == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Prepare the test interpreter
+        run: |
+          python -m venv "$RUNNER_TEMP/chaos-py"
+          "$RUNNER_TEMP/chaos-py/bin/python" -m pip install \
+            pytest==9.2.0 pytest-asyncio==1.5.0 pytest-cov==7.1.0 \
+            pytest-randomly==5.1.0 pytest-xdist==3.9.0
+          echo "CHAOS_TEST_PYTHON=$RUNNER_TEMP/chaos-py/bin/python" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/chaos-py/bin" >> "$GITHUB_PATH"
+
+      - name: Install the pinned Rust toolchain
+        run: scripts/ci-toolchain.sh
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      # The only test file that reads README.md and docs/. scripts/ci-scope.test.mjs looks for others.
+      - name: Run the tests that read the docs
+        if: needs.what.outputs.mode == 'docs'
+        run: cargo test --locked --no-fail-fast --test samples
+
+      # `--locked` refuses a lock file that does not fit. The tests are those that use the version.
+      - name: Build it and run the tests that use the version
+        if: needs.what.outputs.mode == 'release'
+        run: |
+          cargo build --locked
+          cargo test --locked --no-fail-fast --test plugin --test release_script \
+            --test install --test install_path --test update
+          cargo test --locked --lib update
+
   # The whole test suite takes hours in one job, so it is in parts that run side by side.
   # scripts/ci-tests.sh says which test file is in which part. The parts `php` and `rust` have jobs
   # of their own below.
   check:
     name: ${{ matrix.os }} / ${{ matrix.part }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -103,6 +205,8 @@ jobs:
   # Every supported PHP with every PHPUnit that runs on it.
   php:
     name: ${{ matrix.os }} / php ${{ matrix.php }} / phpunit ${{ matrix.phpunit }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -143,6 +247,8 @@ jobs:
   # The oldest Rust that Chaos supports, and the newest. Chaos itself is built with the pinned one.
   rust:
     name: ${{ matrix.os }} / rust ${{ matrix.rust }}
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -168,6 +274,8 @@ jobs:
   # The other jobs have no minisign, so this one checks the minisign path for real.
   install-with-minisign:
     name: ${{ matrix.os }} / install.sh with minisign
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -204,6 +312,8 @@ jobs:
   # The Linux release binaries are static musl builds.
   musl:
     name: ubuntu-latest / musl build
+    needs: what
+    if: needs.what.outputs.mode == 'full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -224,14 +334,17 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
 
+  # The one check that main asks for. A skipped job is only fine when the first job said so.
   all-checks:
     name: all-checks
     if: always()
-    needs: [check, php, rust, install-with-minisign, musl]
+    needs: [what, small, light, check, php, rust, install-with-minisign, musl]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: node scripts/ci-scope.mjs verdict
+        env:
+          NEEDS: ${{ toJSON(needs) }}
